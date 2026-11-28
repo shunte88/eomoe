@@ -1372,3 +1372,10 @@ Qwen3.6 prefill against Strata's 1308 is still the gap. Remaining kernel time pe
 |---|---|---|
 | Qwen3.6 | 1034.8 (991–1060) | 66.8 |
 | Qwen3-Coder | 1050.5 (1007–1071) | 59.2 |
+
+## 15e-speed (6): expert GEMM skips token subtiles outside the run (2026-11-28)
+- An _ids tile that spans several experts makes one K pass per expert run. Each pass used to run the MMAs over all 64 tokens; now it skips any 8-token subtile with no token in [ts, te).
+- **gemm_q4_k_ids per 5K-token prefill:** Qwen3.6 1255 → 1103 ms; Coder 1404 → 1312 ms.
+- Tried and rejected: 128-token tiles at 256 threads (q4_k_ids slower on both models).
+- **Gates:** phase15 0/109; the mutation that skips subtiles still holding the run's first tokens is red (mean 0.171 > floor 0.145); full regression green.
+- No bench.py figure yet: it will be taken together with the next change.

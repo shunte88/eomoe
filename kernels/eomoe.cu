@@ -443,6 +443,7 @@ __device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long r
             }
 #pragma unroll
         for (int n = 0; n < (NT / 8 / WN); n++) {
+            if (tn + 8 * n + 8 <= ts || tn + 8 * n >= te) continue;  // no token of this run
             const int t = tn + 8 * n + g, tc = tn + 8 * n + 2 * tq;
             uint32_t h[2][2], lo[2][2];
             float xsum[2][2];
