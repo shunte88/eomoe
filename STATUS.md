@@ -1569,3 +1569,39 @@ Qwen3.6 prefill is now 2.4% short of Strata's 1308.
 - Full regression (18 suites, all except phase11b, plus lib): green.
 
 **bench.py** (eomoe, 2 loads × 3 runs, 16K-char prompt): gpt-oss-20b prefill 1710.0 tok/s, decode 51.5 (range 49.0–53.5). Before this work it was 1692 / 32.5.
+
+## Benchmark: gpt-oss-20b and GLM-4.7-Flash vs tuned llama.cpp (2026-11-28, fe727ca)
+
+Same method as the Qwen sweep above (`tools/bench.py`; llama-server fenced at 18G, `-ngl 99 -fa on -ub 2048 -b 2048`; 16 KB prompt, about 4.8K tokens).
+
+**Tuning llama.cpp** (one run each, prefill/decode tok/s):
+
+| Config | gpt-oss | Config | GLM |
+|---|---|---|---|
+| `-ncmoe 8` or `10` | failed to load | `-ncmoe 30` | failed to load |
+| `-ncmoe 11` | 1693/37.8 | `-ncmoe 32` | 862/28.8 |
+| `-ncmoe 12` | 1577/35.8 | `-ncmoe 34` | 785/27.5 |
+| `-ncmoe 14` | 1473/30.9 | `-ncmoe 37` | 791/25.9 |
+| `-ncmoe 16` | 1340/28.6 | `-ncmoe 40` | 751/24.3 |
+| `-cmoe --moe-cache-mib 3000` | 1347/20.2 | `-ncmoe 43` | 709/23.2 |
+| `-cmoe --moe-cache-mib 4000` | 1502/30.1 | `-cmoe --moe-cache-mib 3000` | 753/18.7 |
+| `-cmoe --moe-cache-mib 5000` | 1727/41.0 | `-cmoe --moe-cache-mib 3800` | 792/20.8 |
+| `-cmoe --moe-cache-mib 5500` and up | failed to load | | |
+
+**Full runs** (2 loads × 3 runs, mean (range)):
+
+| Engine | gpt-oss prefill | gpt-oss decode | GLM prefill | GLM decode |
+|---|---|---|---|---|
+| eomoe | 1706.4 (1677–1728) | **51.5** (48.7–53.2) | **977.4** (962–987) | **35.6** (32.7–37.3) |
+| llama.cpp `-cmoe --moe-cache-mib 5000` | 1747.4 (1634–1888) | 44.7 (41.2–49.4) | | |
+| llama.cpp `-ncmoe 11` | **1804.1** (1697–1988) | 38.4 (37.8–38.6) | | |
+| llama.cpp `-ncmoe 32` | | | 862.6 (858–865) | 29.2 (28.8–29.3) |
+| llama.cpp `-ncmoe 34` | | | 834.6 (833–836) | 27.7 (27.5–28.1) |
+| RustingStrata v1.4.2 | does not load | | does not load | |
+
+Strata rejects gpt-oss with "unsupported pre-tokenizer 'gpt-4o'" and GLM with "unsupported architecture 'deepseek2'".
+
+**What it says:**
+- **GLM:** eomoe beats tuned llama.cpp on both prefill (+13%) and decode (+22%).
+- **gpt-oss decode:** eomoe is 15% ahead of llama.cpp's best.
+- **gpt-oss prefill:** eomoe is 5% behind llama.cpp `-ncmoe 11`. That is the one remaining gap on these two models, and the next target.
