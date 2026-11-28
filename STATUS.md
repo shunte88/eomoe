@@ -1530,3 +1530,42 @@ Qwen3.6 prefill is now 2.4% short of Strata's 1308.
 - Full regression (18 suites, all except phase11b, plus lib; phase14 now 7 tests): green.
 
 **bench.py** (eomoe, 2 loads × 3 runs, 16K-char prompt): GLM-4.7-Flash prefill 973.8 tok/s (range 955–983), decode 35.4. Before this work it was 363.4 / 35.5.
+
+## 15e-speed (13): gpt-oss decode 32.5 → 51.5 tok/s — decode attention with sinks + window, lane-per-block MXFP4 matvec (2026-11-28)
+
+- **Profile** (nsys, 256 decode tokens at a 4.8K-token context):
+  - Decode attention fell back to the generic CUDA-core kernel, because `attention_dec` had no sinks or sliding window and no hd 64. It was 23% of decode.
+  - `mm_mxfp4_ids` was one lane per element, with byte loads.
+- **Fix 1, `attention_dec64`:**
+  - `attention_dec_impl` takes `sinks` and `window`.
+  - Windowed layers start at the first tile the window reaches, and mask `p > tr - window`.
+  - The sinks fold into split 0 only, as `attention_tc` does.
+  - hd 64 gets its own wrapper, so gpt-oss decode now uses the split-K kernel. 32.5 → 40.8.
+- **Fix 2, `dot_mxfp4`:**
+  - Lane-per-block, like the prefill path's 17-byte blocks: one `ld16_a1` for the 16 quant bytes, and x in float4s. 40.8 → 46.6.
+- **Fix 3, `mm_mxfp4_ids_r2`** (expert decode, at most 3 tokens):
+  - Each warp does 2 rows of one expert, so every x float4 it loads feeds 2 blocks. x traffic had been about 7.5× the weight bytes. 46.6 → 51.5.
+  - 4 rows per warp measured 51.9 (within noise), so the simpler 2-row version was kept.
+- **Gate strengthened:** `phase13 gpu_long_prefill_matches_cpu_reference` now runs its 16-token follow-up as 8 tokens in a chunk plus 8 token by token, and scores the token-by-token rows on their own: mean ≤ 0.008, max ≤ 0.05.
+  - The old pooled score let the following decode mutations pass:
+    - No window: mean 4.4.
+    - Sinks in every split: 0.24.
+    - Tile start one tile late: mean 0.0116, max 0.062.
+  - All three go red now.
+- **Other mutations, all red:**
+  - `dot_mxfp4`: nibble halves swapped, 121/160; last block dropped, mean 0.39.
+  - `mm_mxfp4_ids_r2`, on `gpu_decode_matches_oracle`:
+    - Second row reads the first: 142/160.
+    - High nibble uses the low x: 116/160.
+    - Last row not stored: 140/160.
+- **Gates:**
+  - phase13 `gpu_matches_oracle` and `gpu_decode_matches_oracle`: 0/160 each (means 0.2325 and 0.2326; floor 0.2588).
+  - Long prefill: p50 0.0007, p99 0.065, mean 0.004.
+  - Decode rows: mean 0.0036, max 0.021.
+- **Gate revision (approved by the user):** `phase5 api_matches_oracle` (Coder) now pins `--cache-mib 3000`.
+  - The default cache is all free VRAM. The larger kernel file cut it from 563 to 562 slots per group, and `chat_tool` then wrote text before the tool call where the oracle doesn't.
+  - Proof that the cache size is the cause: the non-MXFP4 SASS is identical, and the old build fails the same way at 561 slots.
+  - It passes at 3000 MiB (550 slots).
+- Full regression (18 suites, all except phase11b, plus lib): green.
+
+**bench.py** (eomoe, 2 loads × 3 runs, 16K-char prompt): gpt-oss-20b prefill 1710.0 tok/s, decode 51.5 (range 49.0–53.5). Before this work it was 1692 / 32.5.

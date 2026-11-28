@@ -101,7 +101,10 @@ fn keys(v: &Value) -> Vec<String> {
 #[test]
 #[ignore]
 fn api_matches_oracle() {
-    gate("api.json", &[]);
+    // Fixed expert cache: the default (all free VRAM) moved with the kernel file size, and at
+    // 561-562 slots per group a CPU-run expert tips a near-tie token in chat_tool (text before
+    // the tool call) where 563 and this 550 match the oracle.
+    gate("api.json", &["--cache-mib", "3000"]);
 }
 
 #[test]

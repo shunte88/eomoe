@@ -192,24 +192,53 @@ __device__ __forceinline__ void dot_q8_0(const uint8_t* row, const float* xt, in
     for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
 }
 
+// 16 bytes from any p as 4 words: 4 or 5 aligned 32-bit loads, never past p + 16.
+__device__ __forceinline__ void ld16_a1(const uint8_t* p, unsigned* v) {
+    const unsigned* a = (const unsigned*)((size_t)p & ~(size_t)3);
+    const int sh = 8 * ((size_t)p & 3);
+    const unsigned w[5] = {a[0], a[1], a[2], a[3], sh ? a[4] : 0u};
+#pragma unroll
+    for (int l = 0; l < 4; l++) v[l] = __funnelshift_r(w[l], w[l + 1], sh);
+}
+
+// Doubled e2m1 nibble (0 1 2 3 4 6 8 12, sign bit 3), as dot_mxfp4.
+__device__ __forceinline__ float e2m1x2(unsigned q) {
+    const int m = q & 7, v = m < 4 ? m : m < 6 ? 2 * m - 4 : 4 * m - 16;
+    return (float)(q & 8 ? -v : v);
+}
+
 // MXFP4: 17 bytes: e8m0 scale, qs[16] e2m1 nibbles (low: elements 0..15, high: 16..31). Lane l
-// takes element l of every block. Values are doubled e2m1 (0 1 2 3 4 6 8 12, sign bit 3) times
+// takes whole blocks l, l + 32, ...: the 16 quant bytes in one ld16_a1 and x in float4s (byte
+// loads per element were the cost). Values are doubled e2m1 (0 1 2 3 4 6 8 12, sign bit 3) times
 // half the e8m0 scale, 2^(e - 128), as ggml.
 template <int TT>
 __device__ __forceinline__ void dot_mxfp4(const uint8_t* row, const float* xt, int k, int l, int n, float* out) {
     float acc[TT];
 #pragma unroll
     for (int j = 0; j < TT; j++) acc[j] = 0.0f;
-    for (int b = 0; b < k / 32; b++) {
+    for (int b = l; b < k / 32; b += 32) {
         const uint8_t* blk = row + b * 17;
         const unsigned e = blk[0];
         const float d = __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
-        const int q = l < 16 ? blk[1 + l] & 15 : blk[1 + l - 16] >> 4, m = q & 7;
-        const float v = (float)(m < 4 ? m : m < 6 ? 2 * m - 4 : 4 * m - 16);
-        const float w = d * (q & 8 ? -v : v);
+        unsigned v[4];
+        ld16_a1(blk + 1, v);
+        float w[32];
 #pragma unroll
-        for (int j = 0; j < TT; j++)
-            if (j < n) acc[j] += w * xt[(size_t)j * k + b * 32 + l];
+        for (int i = 0; i < 16; i++) {
+            const unsigned u = v[i >> 2] >> (8 * (i & 3));
+            w[i] = d * e2m1x2(u & 15);
+            w[i + 16] = d * e2m1x2((u >> 4) & 15);
+        }
+#pragma unroll
+        for (int j = 0; j < TT; j++) {
+            if (j >= n) break;
+            const float4* xp = (const float4*)(xt + (size_t)j * k + b * 32);
+#pragma unroll
+            for (int c = 0; c < 8; c++) {
+                const float4 x = xp[c];
+                acc[j] += w[4 * c] * x.x + w[4 * c + 1] * x.y + w[4 * c + 2] * x.z + w[4 * c + 3] * x.w;
+            }
+        }
     }
 #pragma unroll
     for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
@@ -270,6 +299,43 @@ MM_QUANT(q8_0, 1, )
 MM_QUANT(q8_0, 8, _t8)
 MM_QUANT(mxfp4, 1, )
 MM_QUANT(mxfp4, 8, _t8)
+
+// MXFP4 expert decode (one token per grid row): each warp does MXR rows of one expert so every x
+// float4 it loads feeds MXR blocks (x traffic was ~7.5x the 17-byte weight blocks). Lanes take
+// whole blocks as dot_mxfp4. grid (ceil(n_rows / (MM_ROWS * MXR)), T), block 32 * MM_ROWS.
+#define MXR 2
+extern "C" __global__ void mm_mxfp4_ids_r2(const unsigned long long* wp, unsigned long long off,
+                                           unsigned long long row_bytes, int k, const float* x,
+                                           float* y, int n_rows, int T) {
+    const int r = (blockIdx.x * MM_ROWS + (threadIdx.x >> 5)) * MXR, t = blockIdx.y, l = threadIdx.x & 31;
+    if (r >= n_rows) return;
+    const uint8_t* w = (const uint8_t*)(wp[t] + off) + (size_t)r * row_bytes;
+    const float* xt = x + (size_t)t * k;
+    float acc[MXR] = {};
+    for (int b = l; b < k / 32; b += 32) {
+        float xf[32];
+#pragma unroll
+        for (int c = 0; c < 8; c++) ((float4*)xf)[c] = ((const float4*)(xt + b * 32))[c];
+#pragma unroll
+        for (int i = 0; i < MXR; i++) {
+            const uint8_t* blk = w + min(i, n_rows - 1 - r) * row_bytes + b * 17;
+            const unsigned e = blk[0];
+            unsigned v[4];
+            ld16_a1(blk + 1, v);
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 16; j++) {
+                const unsigned u = v[j >> 2] >> (8 * (j & 3));
+                s += e2m1x2(u & 15) * xf[j] + e2m1x2((u >> 4) & 15) * xf[j + 16];
+            }
+            acc[i] += __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23) * s;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < MXR; i++) acc[i] = warp_sum(acc[i]);
+    if (l == 0)
+        for (int i = 0; i < MXR && r + i < n_rows; i++) y[(size_t)t * n_rows + r + i] = acc[i];
+}
 
 // Per-head matvec (MLA: q_nope through attn_k_b, the latent output through attn_v_b): head h's
 // weights are the n_rows rows at w + h * w_hs; y[t * y_ts + h * y_hs + r] = W_h[r] . (the k
@@ -361,21 +427,6 @@ __device__ __forceinline__ void ld32_a2(const uint8_t* p, unsigned* v) {
 #pragma unroll
         for (int l = 0; l < 8; l++) v[l] = *(const unsigned*)(p + 4 * l);
     }
-}
-
-// 16 bytes from any p as 4 words: 4 or 5 aligned 32-bit loads, never past p + 16.
-__device__ __forceinline__ void ld16_a1(const uint8_t* p, unsigned* v) {
-    const unsigned* a = (const unsigned*)((size_t)p & ~(size_t)3);
-    const int sh = 8 * ((size_t)p & 3);
-    const unsigned w[5] = {a[0], a[1], a[2], a[3], sh ? a[4] : 0u};
-#pragma unroll
-    for (int l = 0; l < 4; l++) v[l] = __funnelshift_r(w[l], w[l + 1], sh);
-}
-
-// Doubled e2m1 nibble (0 1 2 3 4 6 8 12, sign bit 3), as dot_mxfp4.
-__device__ __forceinline__ float e2m1x2(unsigned q) {
-    const int m = q & 7, v = m < 4 ? m : m < 6 ? 2 * m - 4 : 4 * m - 16;
-    return (float)(q & 8 ? -v : v);
 }
 
 // MXFP4: chunk j is block j (17 bytes, see dot_mxfp4); doubled e2m1 is exact in f16.
@@ -700,14 +751,16 @@ extern "C" __global__ void attention(const float* q, const __half* kc, const __h
 // staged once in shared memory for all rows (GQA sharing). Warp w owns row w (one token's G = 8
 // heads keep all 8 warps busy); scores: lane j = position j of the tile; output: lane owns dims
 // 4*lane..+3. R rows per warp is kept as a constant: the loops are written for R > 1.
-// Requires hd 128 (attention_dec) or 256 (attention_dec256) and 8 % G == 0 (checked on the host).
+// Requires hd 128 (attention_dec), 256 (attention_dec256) or 64 (attention_dec64) and 8 % G == 0
+// (checked on the host). window and sinks as attention_tc below.
 // grid (nkv, ceil(T*G/8), S), block 256.
 // Split-K (decode): with S > 1, block z covers its S-th of the positions and writes its softmax
 // state (m, l, unnormalized acc[hd]) to part[(z * T * nh + row) * (hd + 2)]; attn_merge combines.
 #define FA_KT 32
 template <int HD>
 __device__ __forceinline__ void attention_dec_impl(const float* q, const __half* kc, const __half* vc, const int* pt, float* out,
-                                                   int nh, int nkv, int n_past, int T, float scale, float* part) {
+                                                   int nh, int nkv, int n_past, int T, float scale, float* part,
+                                                   const float* sinks, int window) {
     constexpr int R = 1, NR = 8 * R, D4 = HD / 32, C8 = HD / 8;  // dims per lane, uint4 per row
     __shared__ float sq[NR][HD];
     __shared__ __half2 sk[FA_KT][HD / 2 + 1];  // padded: lane j reads row j conflict-free
@@ -727,8 +780,9 @@ __device__ __forceinline__ void attention_dec_impl(const float* q, const __half*
         for (int d = 0; d < D4; d++) acc[i][d] = 0.0f;
     }
     const int n_pos = n_past + min(t0 + QT, T);
-    const int span = (n_pos + FA_KT * gridDim.z - 1) / (FA_KT * gridDim.z) * FA_KT;
-    const int pb = blockIdx.z * span, pe = min(n_pos, pb + span);
+    const int lo = window > 0 ? max(0, n_past + t0 + 1 - window) / FA_KT * FA_KT : 0;
+    const int span = (n_pos - lo + FA_KT * gridDim.z - 1) / (FA_KT * gridDim.z) * FA_KT;
+    const int pb = lo + blockIdx.z * span, pe = min(n_pos, pb + span);
     const bool live = t0 + R * w / G < T;  // warp has at least one real row
     for (int p0 = pb; p0 < pe; p0 += FA_KT) {
         __syncthreads();  // previous tile fully consumed (and sq written, first time)
@@ -756,7 +810,7 @@ __device__ __forceinline__ void attention_dec_impl(const float* q, const __half*
         }
         const int p = p0 + lane;
         for (int i = 0; i < R; i++) {
-            const float si = p <= tr[i] ? s[i] * scale : -INFINITY;
+            const float si = p <= tr[i] && (window <= 0 || p > tr[i] - window) ? s[i] * scale : -INFINITY;
             float mt = si;
             for (int o = 16; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffff, mt, o));
             const float mn = fmaxf(m[i], mt);  // -inf only if no position seen yet (split-K)
@@ -782,6 +836,12 @@ __device__ __forceinline__ void attention_dec_impl(const float* q, const __half*
         const int r = R * w + i, t = t0 + r / G;
         if (t >= T) continue;
         const size_t row = (size_t)t * nh + hk * G + r % G;
+        if (sinks && blockIdx.z == 0) {  // as attention_tc: folded into split 0 only
+            const float sk = sinks[hk * G + r % G], mn = fmaxf(m[i], sk), c = m[i] == -INFINITY ? 0.0f : expf(m[i] - mn);
+            l[i] = l[i] * c + expf(sk - mn);
+            m[i] = mn;
+            for (int d = 0; d < D4; d++) acc[i][d] *= c;
+        }
         if (gridDim.z > 1) {
             float* pp = part + ((size_t)blockIdx.z * T * nh + row) * (HD + 2);
             if (lane == 0) { pp[0] = m[i]; pp[1] = l[i]; }
@@ -792,12 +852,19 @@ __device__ __forceinline__ void attention_dec_impl(const float* q, const __half*
     }
 }
 extern "C" __global__ void __launch_bounds__(256) attention_dec(const float* q, const __half* kc, const __half* vc, const int* pt,
-                                                                float* out, int nh, int nkv, int n_past, int T, float scale, float* part) {
-    attention_dec_impl<128>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part);
+                                                                float* out, int nh, int nkv, int n_past, int T, float scale, float* part,
+                                                                const float* sinks, int window) {
+    attention_dec_impl<128>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);
 }
 extern "C" __global__ void __launch_bounds__(256) attention_dec256(const float* q, const __half* kc, const __half* vc, const int* pt,
-                                                                   float* out, int nh, int nkv, int n_past, int T, float scale, float* part) {
-    attention_dec_impl<256>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part);
+                                                                float* out, int nh, int nkv, int n_past, int T, float scale, float* part,
+                                                                const float* sinks, int window) {
+    attention_dec_impl<256>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);
+}
+extern "C" __global__ void __launch_bounds__(256) attention_dec64(const float* q, const __half* kc, const __half* vc, const int* pt,
+                                                                float* out, int nh, int nkv, int n_past, int T, float scale, float* part,
+                                                                const float* sinks, int window) {
+    attention_dec_impl<64>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);
 }
 
 

@@ -115,7 +115,8 @@ fn cpu_reference_matches_oracle() {
 /// The oracle cases are ~110 tokens, under one 128-position window, so attention there never
 /// masks by window, skips tiles or splits. Against the f32 CPU reference: an 1100-token prefill
 /// (tensor-core attention in ubatches; windowed layers skip whole tiles, full layers split) and a
-/// 16-token follow-up (split-K, the sinks folded into split 0).
+/// 16-token follow-up (8 as a chunk, 8 token by token through the decode kernels; split-K, the
+/// sinks folded into split 0).
 #[test]
 #[ignore = "needs the gpt-oss-20b model file and a CUDA GPU (CPU reference, minutes)"]
 fn gpu_long_prefill_matches_cpu_reference() {
@@ -127,18 +128,36 @@ fn gpu_long_prefill_matches_cpu_reference() {
     let mut m = GpuModel::new(g, 4096).unwrap();
     let nv = m.n_vocab();
     // |dlogprob| on the CPU's top 5 of every position.
-    let mut d = vec![];
+    let (mut d, mut dec) = (vec![], vec![]);
     for toks in [&all[..N], &all[N..N + FOLLOW]] {
-        for (ra, rb) in c.forward(toks).chunks_exact(nv).zip(m.forward(toks).chunks_exact(nv)) {
+        // The follow-up: half as a prefill chunk, half token by token (the decode kernels, past
+        // the window, split-K).
+        let gpu: Vec<f32> = if toks.len() == FOLLOW {
+            let mut v = m.forward(&toks[..FOLLOW / 2]);
+            toks[FOLLOW / 2..].iter().for_each(|t| v.extend(m.forward(&[*t])));
+            v
+        } else {
+            m.forward(toks)
+        };
+        for (i, (ra, rb)) in c.forward(toks).chunks_exact(nv).zip(gpu.chunks_exact(nv)).enumerate() {
             let (la, lb) = (common::log_softmax(ra), common::log_softmax(rb));
             let mut idx: Vec<usize> = (0..nv).collect();
             idx.select_nth_unstable_by(4, |x, y| la[*y].total_cmp(&la[*x]));
-            d.extend(idx[..5].iter().map(|&i| (la[i] - lb[i]).abs()));
+            let top = idx[..5].iter().map(|&i| (la[i] - lb[i]).abs());
+            if toks.len() == FOLLOW && i >= FOLLOW / 2 { dec.extend(top) } else { d.extend(top) }
         }
     }
+    // The token-by-token rows are scored on their own: diluted in the 1100-row pool, a decode
+    // attention without its window or with the sinks in every split still passed.
+    let dmax = dec.iter().copied().fold(0.0f32, f32::max);
+    let dmean = dec.iter().sum::<f32>() / dec.len() as f32;
+    println!("gpt-oss decode rows GPU vs CPU: mean {dmean:.5}, max {dmax:.4}");
     d.sort_by(f32::total_cmp);
     let (p50, p99, mean) = (d[d.len() / 2], d[d.len() * 99 / 100], d.iter().sum::<f32>() / d.len() as f32);
     println!("gpt-oss long prefill GPU vs CPU: p50 {p50:.5}, p99 {p99:.4}, mean {mean:.5}, max {:.4}", d[d.len() - 1]);
     // Clean: p50 0.0008, p99 0.10, mean 0.005; sinks folded into every split: p99 0.79, mean 0.035.
     assert!(p50 <= 0.02 && p99 <= 0.3 && mean <= 0.02, "p50 {p50}, p99 {p99}, mean {mean}");
+    // Clean: mean 0.0039, max 0.022. No window: mean 4.4; sinks in every split: 0.24; tile start
+    // one tile late: mean 0.0116, max 0.062 (the tight one).
+    assert!(dmean <= 0.008 && dmax <= 0.05, "decode rows: mean {dmean}, max {dmax}");
 }
