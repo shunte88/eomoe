@@ -1283,3 +1283,47 @@ Qwen3-Coder prefill now passes the best tuned llama.cpp (935).
 At a ~20K-token prompt (Coder, ctx 32768), SPAN 8192 gives 672 tok/s and 16384 gives 671. The cost at that length is attention, not uploads, so 8192 stays.
 
 phase6, phase7 and phase15 are green.
+
+## FLAGGED for the user: f16-only GEMM activations (not adopted)
+
+gemm_tile splits each activation into f16 hi + lo and runs two mmas, which gives about f32 accuracy. A probe dropped the lo mma.
+
+**Speed:** Qwen3.6 prefill 870 → 1012 tok/s (+16%).
+
+**Gates that still pass:**
+- Oracle gates: Coder 0/128 (mean 0.1842), gpt-oss 0/160 (mean 0.234, floor 0.259), GLM 0/102 (mean 0.118, floor 0.180).
+- phase4.
+
+**Gates that fail** (these tolerances are tighter than the oracle):
+- phase3 `gpu_matches_cpu_reference`: p50 0.0038 against the limit 0.001, max 1.06.
+- phase3 hybrid batched decode.
+- phase6 `long_context_matches_cpu_reference`.
+
+Adopting it means relaxing the phase3 P50_TOL and the phase6 tolerances to a "same as oracle" bar. That is a gate revision, so it is left for the user to decide. The kernel was restored.
+
+## 15e-speed (3): Qwen3.6 decode 39 → 68.5 tok/s (2026-11-28)
+
+A decode profile and a timing harness (5.2K-token context) showed where the time went:
+
+- **Attention.** hd-256 decode attention ran on the generic kernel, which launches 16 blocks that each walk every position. That cost about 0.85 ms per full-attention layer, or 8.5 ms per token at 5.2K context.
+  - Fix: `attention_dec` is now `attention_dec_impl<HD>`, giving `attention_dec` (128) and `attention_dec256`. It uses the same split-K and attn_merge as before. HD 128 is unchanged arithmetically.
+- **mm_q8_0.** It ran at about 52% of DRAM bandwidth (every token reads 1.94 GB of dense Q8_0), because each lane loaded one byte per block.
+  - Fix: each lane now takes 8 elements of a block, and a warp covers 8 blocks per step. That cut it from 2124 to 1310 ms per 256 tokens, about 84% of bandwidth.
+
+**Gates:**
+- phase15 decode: 0/109 top-1 fails, mean 0.1332 (floor 0.1453).
+- phase15 prefill: 0/109, mean 0.1366.
+- Batched: 0.0017.
+- Mutations (both red):
+  - dec256 reading only K dims < 128: 8/109 fails, mean 1.10.
+  - Q8_0 high byte read unsigned: 109/109 fails, mean 80.9.
+- Full regression (all suites except phase11b, plus lib): green. Clippy is clean.
+
+**bench.py** (eomoe, 1 load × 3 runs):
+
+| Model | Prefill (tok/s) | Decode (tok/s) |
+|---|---|---|
+| Qwen3.6 | 880.0 | 68.5 (62.0–72.6) |
+| Qwen3-Coder | 951.1 | 59.2 |
+
+Qwen3.6 decode now passes Strata (63) and tuned llama.cpp (49.9). Its prefill (880 against Strata's 1308) is the remaining gap.

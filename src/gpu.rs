@@ -111,6 +111,7 @@ struct Kernels {
     qk_norm_rope: CudaFunction,
     attention: CudaFunction,
     attention_dec: CudaFunction,
+    attention_dec256: CudaFunction,
     attention_tc: CudaFunction,
     attention_tc256: CudaFunction,
     attn_merge: CudaFunction,
@@ -330,6 +331,7 @@ impl GpuModel {
             qk_norm_rope: f("qk_norm_rope")?,
             attention: f("attention")?,
             attention_dec: f("attention_dec")?,
+            attention_dec256: f("attention_dec256")?,
             attention_tc: f("attention_tc")?,
             attention_tc256: f("attention_tc256")?,
             attn_merge: f("attn_merge")?,
@@ -961,14 +963,13 @@ impl GpuModel {
                   }
                   let gq = nh / nkv;
                   let small = tc <= 4;
-                  // ponytail: hd 256 decode stays on the generic kernel (no attention_dec256 yet).
-                  if (hd == 128 || (hd == 256 && !small)) && 8 % gq == 0 && l.sinks == 0 && l.window == 0 {
+                  if (hd == 128 || hd == 256) && 8 % gq == 0 && l.sinks == 0 && l.window == 0 {
                     // Decode (<= 4 tokens): attention_dec, one row per warp. Prefill: tensor-core
                     // attention_tc. Both split the positions when blocks are few, partials in s.gu
                     // (idle during attention).
                     let cap = self.gu_len / (tc * nh * (hd + 2));
-                    let tcf = if hd == 128 { &self.k.attention_tc } else { &self.k.attention_tc256 };
-                    let (f, gy, bs) = if small { (&self.k.attention_dec, (tc * gq).div_ceil(8), 256) }
+                    let (tcf, decf) = if hd == 128 { (&self.k.attention_tc, &self.k.attention_dec) } else { (&self.k.attention_tc256, &self.k.attention_dec256) };
+                    let (f, gy, bs) = if small { (decf, (tc * gq).div_ceil(8), 256) }
                         else { (tcf, (tc * gq).div_ceil(64), 128) };
                     // Fill the GPU: split positions until ~240 blocks (decode: every ATT_SPLIT).
                     let want = if small { usize::MAX } else { (240 / (nkv * gy)).max(1) };

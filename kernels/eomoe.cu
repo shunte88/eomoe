@@ -125,18 +125,34 @@ __device__ __forceinline__ void dot_q6_k(const uint8_t* row, const float* xt, in
     for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
 }
 
-// Q8_0: 34 bytes: d f16, qs[32] i8. Lane l takes element l of every block.
+// Q8_0: 34 bytes: d f16, qs[32] i8. Lane l takes elements 8(l%4)..+7 of blocks l/4, l/4 + 8, ...
+// (8 blocks per warp step, so a warp keeps several 272-byte loads in flight; qs is 2-byte aligned).
 template <int TT>
 __device__ __forceinline__ void dot_q8_0(const uint8_t* row, const float* xt, int k, int l, int n, float* out) {
     float acc[TT];
 #pragma unroll
     for (int j = 0; j < TT; j++) acc[j] = 0.0f;
-    for (int b = 0; b < k / 32; b++) {
+    const int e = 8 * (l & 3);
+#pragma unroll 4
+    for (int b = l >> 2; b < k / 32; b += 8) {
         const uint8_t* blk = row + b * 34;
-        const float w = ld_f16(blk) * (float)(int8_t)blk[2 + l];
+        const float d = ld_f16(blk);
+        const unsigned short* p = (const unsigned short*)(blk + 2 + e);
+        float w[8];
 #pragma unroll
-        for (int j = 0; j < TT; j++)
-            if (j < n) acc[j] += w * xt[(size_t)j * k + b * 32 + l];
+        for (int i = 0; i < 4; i++) {
+            const unsigned short u = p[i];
+            w[2 * i] = d * (float)(int8_t)(u & 0xFF);
+            w[2 * i + 1] = d * (float)(int8_t)(u >> 8);
+        }
+#pragma unroll
+        for (int j = 0; j < TT; j++) {
+            if (j < n) {
+                const float* xj = xt + (size_t)j * k + b * 32 + e;
+                const float4 a = *(const float4*)xj, c = *(const float4*)(xj + 4);
+                acc[j] += w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w + w[4] * c.x + w[5] * c.y + w[6] * c.z + w[7] * c.w;
+            }
+        }
     }
 #pragma unroll
     for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
@@ -565,29 +581,31 @@ extern "C" __global__ void attention(const float* q, const __half* kc, const __h
 // staged once in shared memory for all rows (GQA sharing). Warp w owns row w (one token's G = 8
 // heads keep all 8 warps busy); scores: lane j = position j of the tile; output: lane owns dims
 // 4*lane..+3. R rows per warp is kept as a constant: the loops are written for R > 1.
-// Requires hd == 128 and 8 % G == 0 (checked on the host). grid (nkv, ceil(T*G/8), S), block 256.
+// Requires hd 128 (attention_dec) or 256 (attention_dec256) and 8 % G == 0 (checked on the host).
+// grid (nkv, ceil(T*G/8), S), block 256.
 // Split-K (decode): with S > 1, block z covers its S-th of the positions and writes its softmax
-// state (m, l, unnormalized acc[128]) to part[(z * T * nh + row) * 130]; attn_merge combines.
+// state (m, l, unnormalized acc[hd]) to part[(z * T * nh + row) * (hd + 2)]; attn_merge combines.
 #define FA_KT 32
-extern "C" __global__ void attention_dec(const float* q, const __half* kc, const __half* vc, const int* pt, float* out,
-                                         int nh, int nkv, int n_past, int T, float scale, float* part) {
-    constexpr int R = 1, NR = 8 * R;
-    __shared__ float sq[NR][128];
-    __shared__ __half2 sk[FA_KT][65];  // padded: lane j reads row j conflict-free
-    __shared__ __half2 sv[FA_KT][64];
+template <int HD>
+__device__ __forceinline__ void attention_dec_impl(const float* q, const __half* kc, const __half* vc, const int* pt, float* out,
+                                                   int nh, int nkv, int n_past, int T, float scale, float* part) {
+    constexpr int R = 1, NR = 8 * R, D4 = HD / 32, C8 = HD / 8;  // dims per lane, uint4 per row
+    __shared__ float sq[NR][HD];
+    __shared__ __half2 sk[FA_KT][HD / 2 + 1];  // padded: lane j reads row j conflict-free
+    __shared__ __half2 sv[FA_KT][HD / 2];
     __shared__ float sp[NR][FA_KT];
     const int G = nh / nkv, QT = NR / G, hk = blockIdx.x, t0 = blockIdx.y * QT;
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-    for (int i = threadIdx.x; i < NR * 128; i += 256) {
-        const int r = i >> 7, d = i & 127, t = min(t0 + r / G, T - 1);
-        sq[r][d] = q[((size_t)t * nh + hk * G + r % G) * 128 + d];
+    for (int i = threadIdx.x; i < NR * HD; i += 256) {
+        const int r = i / HD, d = i % HD, t = min(t0 + r / G, T - 1);
+        sq[r][d] = q[((size_t)t * nh + hk * G + r % G) * HD + d];
     }
     int tr[R];
-    float m[R], l[R], acc[R][4];
+    float m[R], l[R], acc[R][D4];
     for (int i = 0; i < R; i++) {
         tr[i] = n_past + min(t0 + (R * w + i) / G, T - 1);  // last visible position
         m[i] = -INFINITY; l[i] = 0.0f;
-        for (int d = 0; d < 4; d++) acc[i][d] = 0.0f;
+        for (int d = 0; d < D4; d++) acc[i][d] = 0.0f;
     }
     const int n_pos = n_past + min(t0 + QT, T);
     const int span = (n_pos + FA_KT * gridDim.z - 1) / (FA_KT * gridDim.z) * FA_KT;
@@ -595,11 +613,11 @@ extern "C" __global__ void attention_dec(const float* q, const __half* kc, const
     const bool live = t0 + R * w / G < T;  // warp has at least one real row
     for (int p0 = pb; p0 < pe; p0 += FA_KT) {
         __syncthreads();  // previous tile fully consumed (and sq written, first time)
-        for (int i = threadIdx.x; i < FA_KT * 16; i += 256) {  // 16 x 8 halves per row
-            const int j = i >> 4, c = i & 15, p = p0 + j;
+        for (int i = threadIdx.x; i < FA_KT * C8; i += 256) {  // C8 x 8 halves per row
+            const int j = i / C8, c = i % C8, p = p0 + j;
             uint4 kv4 = make_uint4(0, 0, 0, 0), vv4 = make_uint4(0, 0, 0, 0);
             if (p < pe) {
-                const size_t off = (kv_slot(pt, p) * nkv + hk) * 128 + 8 * c;
+                const size_t off = (kv_slot(pt, p) * nkv + hk) * HD + 8 * c;
                 kv4 = *(const uint4*)(kc + off);
                 vv4 = *(const uint4*)(vc + off);
             }
@@ -610,7 +628,7 @@ extern "C" __global__ void attention_dec(const float* q, const __half* kc, const
         __syncthreads();
         if (!live) continue;
         float s[R] = {};
-        for (int d2 = 0; d2 < 64; d2++) {
+        for (int d2 = 0; d2 < HD / 2; d2++) {
             const float2 kf = __half22float2(sk[lane][d2]);
             for (int i = 0; i < R; i++) {
                 const float2 qf = *(const float2*)&sq[R * w + i][2 * d2];
@@ -626,15 +644,18 @@ extern "C" __global__ void attention_dec(const float* q, const __half* kc, const
             const float c = mn == -INFINITY ? 1.0f : expf(m[i] - mn), e = si == -INFINITY ? 0.0f : expf(si - mn);
             l[i] = l[i] * c + warp_sum(e);
             m[i] = mn;
-            for (int d = 0; d < 4; d++) acc[i][d] *= c;
+            for (int d = 0; d < D4; d++) acc[i][d] *= c;
             sp[R * w + i][lane] = e;
         }
         __syncwarp();
         for (int j = 0; j < FA_KT; j++) {
-            const float2 v01 = __half22float2(sv[j][2 * lane]), v23 = __half22float2(sv[j][2 * lane + 1]);
             for (int i = 0; i < R; i++) {
                 const float e = sp[R * w + i][j];
-                acc[i][0] += e * v01.x; acc[i][1] += e * v01.y; acc[i][2] += e * v23.x; acc[i][3] += e * v23.y;
+#pragma unroll
+                for (int d = 0; d < D4; d += 2) {
+                    const float2 v = __half22float2(sv[j][D4 / 2 * lane + d / 2]);
+                    acc[i][d] += e * v.x; acc[i][d + 1] += e * v.y;
+                }
             }
         }
     }
@@ -643,14 +664,21 @@ extern "C" __global__ void attention_dec(const float* q, const __half* kc, const
         if (t >= T) continue;
         const size_t row = (size_t)t * nh + hk * G + r % G;
         if (gridDim.z > 1) {
-            float* pp = part + ((size_t)blockIdx.z * T * nh + row) * 130;
+            float* pp = part + ((size_t)blockIdx.z * T * nh + row) * (HD + 2);
             if (lane == 0) { pp[0] = m[i]; pp[1] = l[i]; }
-            for (int d = 0; d < 4; d++) pp[2 + 4 * lane + d] = acc[i][d];
+            for (int d = 0; d < D4; d++) pp[2 + D4 * lane + d] = acc[i][d];
             continue;
         }
-        float4 o = make_float4(acc[i][0] / l[i], acc[i][1] / l[i], acc[i][2] / l[i], acc[i][3] / l[i]);
-        *(float4*)(out + ((size_t)t * nh + hk * G + r % G) * 128 + 4 * lane) = o;
+        for (int d = 0; d < D4; d++) out[row * HD + D4 * lane + d] = acc[i][d] / l[i];
     }
+}
+extern "C" __global__ void __launch_bounds__(256) attention_dec(const float* q, const __half* kc, const __half* vc, const int* pt,
+                                                                float* out, int nh, int nkv, int n_past, int T, float scale, float* part) {
+    attention_dec_impl<128>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part);
+}
+extern "C" __global__ void __launch_bounds__(256) attention_dec256(const float* q, const __half* kc, const __half* vc, const int* pt,
+                                                                   float* out, int nh, int nkv, int n_past, int T, float scale, float* part) {
+    attention_dec_impl<256>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part);
 }
 
 
