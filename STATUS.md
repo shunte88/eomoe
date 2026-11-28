@@ -1417,3 +1417,27 @@ Qwen3.6 prefill is now 2.4% short of Strata's 1308.
 | Qwen3-Coder | 1210.5 (1185–1227) | 59.1 |
 
 **Qwen3.6 now beats Strata's 1308 prefill and 63 decode.** Coder already beat both llama.cpp (935 / 40) and Strata. Both benchmarked models now pass the speed bar on the means; gpt-oss and GLM have not been benched against it yet. The Qwen3.6 prefill margin is thin: 0.7% on the means, inside Strata's own 1237–1349 spread. The next lever is the w dequant staging in gemm_q8_0 (see (7)).
+
+## 15e-speed (9): aligned weight loads in Q8_0/Q6_K dequant — Qwen3.6 1318 → 1427, Coder 1211 → 1249 tok/s (2026-11-28)
+- **Finding:** Q8_0 (34-byte) and Q6_K (210-byte) blocks are only 2-aligned, so the GEMM dequant read them with 16-bit loads: 17 per Q8_0 block, 32 per Q6_K chunk. Each warp load touches 32 rows, so the instruction count, not the bytes, set the cost.
+- **Fix:**
+  - `ld32_a2`: reads 32 bytes from a 2-aligned pointer in 8 aligned 32-bit loads, or 9 plus a funnel shift.
+  - Q8_0 int8→f16 now uses the 0x6400 bias trick (`byte_perm` + `hsub2`; exact).
+- **Kernel times per 5K-token prefill:**
+  - gemm_q8_0 1647 → 1346 ms (Qwen3.6).
+  - gemm_q6_k_ids 449 → 332 ms (Coder).
+- **Gates:**
+  - The output is bit-identical: phase15 means 0.1332 / 0.1366 are unchanged.
+  - These mutations go red: the bias 1152→1151, each parity path of the loader, and a Q6_K qh offset. The qh offset is red only on the Coder suites (phase3: 128/128 fails); Qwen3.6's gate has no Q6_K GEMM.
+- Full regression (18 suites, all except phase11b, plus lib): green.
+
+**bench.py** (eomoe, 2 loads × 3 runs, 16K-char prompt):
+
+| Model | Prefill (tok/s) | Decode (tok/s) |
+|---|---|---|
+| Qwen3.6 | 1426.5 (1394–1445) | 69.1 |
+| Qwen3-Coder | 1249.2 (1227–1262) | 59.4 |
+
+- One Q8-only run read 1493.0. Two re-runs read 1421 and 1427, so 1493 was a high outlier.
+- HEAD (61a927d) re-benched at 1318.3 in the same session, so there is no machine drift.
+- Qwen3.6 prefill now clears Strata's 1308 by 9%, which is outside Strata's 1237–1349 spread.

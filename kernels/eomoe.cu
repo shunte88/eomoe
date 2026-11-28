@@ -346,15 +346,36 @@ __device__ __forceinline__ void qdeq32_q4_k(const uint8_t* row, int j, uint32_t*
     }
 }
 
+// 32 bytes from a 2-aligned p as 8 words, in 8 or 9 aligned 32-bit loads (not 16 16-bit ones).
+__device__ __forceinline__ void ld32_a2(const uint8_t* p, unsigned* v) {
+    if ((size_t)p & 2) {
+        unsigned w[9];
+#pragma unroll
+        for (int l = 0; l < 9; l++) w[l] = *(const unsigned*)(p - 2 + 4 * l);
+#pragma unroll
+        for (int l = 0; l < 8; l++) v[l] = __funnelshift_r(w[l], w[l + 1], 16);
+    } else {
+#pragma unroll
+        for (int l = 0; l < 8; l++) v[l] = *(const unsigned*)(p + 4 * l);
+    }
+}
+
 // Q8_0: chunk j is block j (34 bytes: f16 d, int8 qs[32]), 2-byte aligned; int8 is exact in f16.
 __device__ __forceinline__ void qdeq32_q8_0(const uint8_t* row, int j, uint32_t* q, float* sc, float* mn) {
     const uint8_t* b = row + j * 34;
     sc[0] = sc[1] = ld_f16(b);
     mn[0] = mn[1] = 0.0f;
+    // Bias trick: f16 bits 0x64XX are 1024 + XX exactly, and XX = q ^ 0x80 = q + 128, so q = that - 1152.
+    unsigned qv[8];
+    ld32_a2(b + 2, qv);
+    const __half2 bias = __float2half2_rn(1152.0f);
 #pragma unroll
-    for (int l = 0; l < 32; l += 2) {
-        const unsigned short u = *(const unsigned short*)(b + 2 + l);
-        q[l / 2] = h2u((float)(int8_t)(u & 0xFF), (float)(int8_t)(u >> 8));
+    for (int l = 0; l < 8; l++) {
+        const unsigned v = qv[l] ^ 0x80808080u;
+        unsigned lo = __byte_perm(v, 0x64646464u, 0x4140), hi = __byte_perm(v, 0x64646464u, 0x4342);
+        const __half2 a0 = __hsub2(*(const __half2*)&lo, bias), a1 = __hsub2(*(const __half2*)&hi, bias);
+        q[2 * l] = *(const uint32_t*)&a0;
+        q[2 * l + 1] = *(const uint32_t*)&a1;
     }
 }
 
@@ -370,11 +391,13 @@ __device__ __forceinline__ void qdeq32_q6_k(const uint8_t* row, int j, uint32_t*
     sc[1] = d * s[1];
     mn[0] = mn[1] = 0.0f;
     const int sl = (qd >> 1) * 4, sh = 2 * qd;
+    // Q6_K blocks are 210 bytes: 2- but not 4-aligned.
+    unsigned lv[8], hv[8];
+    ld32_a2(ql, lv);
+    ld32_a2(qh, hv);
 #pragma unroll
     for (int l = 0; l < 32; l += 4) {
-        // 16-bit loads: Q6_K blocks are 210 bytes, 2- but not 4-aligned.
-        const unsigned lo = (*(const unsigned short*)(ql + l) | (*(const unsigned short*)(ql + l + 2) << 16)) >> sl;
-        const unsigned hi = (*(const unsigned short*)(qh + l) | (*(const unsigned short*)(qh + l + 2) << 16)) >> sh;
+        const unsigned lo = lv[l / 4] >> sl, hi = hv[l / 4] >> sh;
         int v[4];
 #pragma unroll
         for (int c = 0; c < 4; c++) v[c] = (int)(((lo >> 8 * c) & 0xF) | (((hi >> 8 * c) & 3) << 4)) - 32;
