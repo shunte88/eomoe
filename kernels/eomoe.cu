@@ -327,12 +327,15 @@ __device__ __forceinline__ uint32_t h2u(float a, float b) {
 __device__ __forceinline__ void qdeq32_q4_k(const uint8_t* row, int j, uint32_t* q, float* sc, float* mn) {
     const uint8_t* b = row + (j >> 3) * 144;
     const int is = j & 7;
-    const uint8_t* s = b + 4;
+    // The 16-byte header (d, dmin, scales[12]) in one load; byte i of scales is sb(i).
+    const uint4 hd = *(const uint4*)b;
+    const auto sb = [&](int i) { return (int)(((i < 4 ? hd.y : i < 8 ? hd.z : hd.w) >> 8 * (i & 3)) & 0xFF); };
     int sv, mv;
-    if (is < 4) { sv = s[is] & 63; mv = s[is + 4] & 63; }
-    else { sv = (s[is + 4] & 0xF) | ((s[is - 4] >> 6) << 4); mv = (s[is + 4] >> 4) | ((s[is] >> 6) << 4); }
-    sc[0] = sc[1] = ld_f16(b) * sv;
-    mn[0] = mn[1] = ld_f16(b + 2) * mv;
+    if (is < 4) { sv = sb(is) & 63; mv = sb(is + 4) & 63; }
+    else { sv = (sb(is + 4) & 0xF) | ((sb(is - 4) >> 6) << 4); mv = (sb(is + 4) >> 4) | ((sb(is) >> 6) << 4); }
+    const __half2 dm = *(const __half2*)&hd.x;
+    sc[0] = sc[1] = __low2float(dm) * sv;
+    mn[0] = mn[1] = __high2float(dm) * mv;
     const uint8_t* qs = b + 16 + 32 * (is >> 1);
     const int sh = (is & 1) * 4;
     // 16-byte loads: Q4_K blocks are 144 bytes, so qs is 16-aligned (rows are 144-byte multiples).

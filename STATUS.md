@@ -1441,3 +1441,21 @@ Qwen3.6 prefill is now 2.4% short of Strata's 1308.
 - One Q8-only run read 1493.0. Two re-runs read 1421 and 1427, so 1493 was a high outlier.
 - HEAD (61a927d) re-benched at 1318.3 in the same session, so there is no machine drift.
 - Qwen3.6 prefill now clears Strata's 1308 by 9%, which is outside Strata's 1237–1349 spread.
+
+## 15e-speed (10): Q4_K block header in one load — Qwen3.6 1427 → 1467, Coder 1249 → 1325 tok/s (2026-11-28)
+- **Change:** the Q4_K dequant read d, dmin and its two 6-bit scales with 4–6 scalar loads per step. It now reads the 16-byte header with one `uint4` load and pulls the bytes out of registers.
+- **Kernel times per 5K-token prefill (Coder):**
+  - gemm_q4_k_ids 1312 → 1143 ms.
+  - gemm_q4_k 893 → 832 ms.
+- **Tried and rejected:** the f16 bias trick for the Q4_K nibbles. It was slower: q4_k_ids 1312 → 1396 ms.
+- **Gates:**
+  - Outputs are unchanged: phase15 means 0.1332 / 0.1366; phase3 0/128 with mean 0.1719.
+  - These mutations go red: d/dmin swapped (NaN), a scale byte index off by one (0.384), and the scale words swapped (2.72).
+- Full regression (18 suites, all except phase11b, plus lib): green.
+
+**bench.py** (eomoe, 2 loads × 3 runs, 16K-char prompt):
+
+| Model | Prefill (tok/s) | Decode (tok/s) |
+|---|---|---|
+| Qwen3.6 | 1467.3 (1431–1485) | 69.8 |
+| Qwen3-Coder | 1324.6 (1293–1337) | 59.5 |
