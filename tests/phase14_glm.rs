@@ -110,3 +110,40 @@ fn gpu_decode_matches_oracle() {
     let m = GpuModel::with_cache(Gguf::open(glm_path()).unwrap(), 4096, 1000).unwrap();
     common::greedy_floor_gate(&mut common::Decode(m), "greedy_glm.json", common::GLM_TIE, common::GLM_FLOOR_MEAN);
 }
+
+/// (d) long prefill (the GPU's prefill attention path, past the oracle's short prompts) vs the
+/// CPU reference: |dlogprob| over the CPU's top 5 at every position of 1100 tokens + 16 more.
+#[test]
+#[ignore = "needs the GLM-4.7-Flash model file and a CUDA GPU (CPU reference, minutes)"]
+fn gpu_long_prefill_matches_cpu_reference() {
+    const N: usize = 1100;
+    const FOLLOW: usize = 16;
+    let all = Tokenizer::from_gguf(&Gguf::open(glm_path()).unwrap())
+        .unwrap()
+        .encode(&std::fs::read_to_string("tests/golden/long_prompt.txt").unwrap(), false);
+    let parts = [&all[..N], &all[N..N + FOLLOW]];
+    // CPU first and dropped before the GPU engine maps the file again.
+    let cpu: Vec<Vec<f32>> = {
+        let mut c = glm::CpuModel::new(Gguf::open(glm_path()).unwrap()).unwrap();
+        parts.iter().map(|t| c.forward(t)).collect()
+    };
+    let mut m = GpuModel::new(Gguf::open(glm_path()).unwrap(), 4096).unwrap();
+    let nv = m.n_vocab();
+    let mut d = vec![];
+    for (toks, ca) in parts.iter().zip(&cpu) {
+        for (ra, rb) in ca.chunks_exact(nv).zip(m.forward(toks).chunks_exact(nv)) {
+            let (la, lb) = (common::log_softmax(ra), common::log_softmax(rb));
+            let mut idx: Vec<usize> = (0..nv).collect();
+            idx.select_nth_unstable_by(4, |x, y| la[*y].total_cmp(&la[*x]));
+            d.extend(idx[..5].iter().map(|&i| (la[i] - lb[i]).abs()));
+        }
+    }
+    d.sort_by(f32::total_cmp);
+    let (p50, p99, mean) = (d[d.len() / 2], d[d.len() * 99 / 100], d.iter().sum::<f32>() / d.len() as f32);
+    println!("GLM long prefill GPU vs CPU: p50 {p50:.5}, p99 {p99:.4}, mean {mean:.5}, max {:.4}", d[d.len() - 1]);
+    // GLM's 47 layers amplify rounding: reordering one 4-term f32 sum in the attention moves the
+    // mean 0.032 -> 0.039. Measured across scalar / tensor-core attention and matvec / GEMM
+    // absorption: p50 0.004-0.008, p99 0.34-0.71, mean 0.021-0.047. The bounds sit over that
+    // band; the oracle gates above judge precision, this one catches long-context bugs.
+    assert!(p50 <= 0.015 && p99 <= 1.0 && mean <= 0.07, "p50 {p50}, p99 {p99}, mean {mean}");
+}

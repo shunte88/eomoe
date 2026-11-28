@@ -1497,3 +1497,36 @@ Qwen3.6 prefill is now 2.4% short of Strata's 1308.
 
 - gpt-oss and GLM have no llama.cpp or Strata baseline yet. The sweep (llama-server GPU configs, fenced by bench.py) was blocked by this session's permission classifier while unattended, so it needs the user's OK.
 - gpt-oss decode (32.5) has not been tuned. The decode attention for sinks/window is the generic kernel.
+
+## 15e-speed (12): GLM prefill 363 → 974 tok/s — tensor-core MLA attention, tensor-core per-head absorption (2026-11-28)
+- **Finding (nsys, 4.7K-token prefill, 14.4 s request):**
+  - `attention_mla` (scalar: one warp per head, one position at a time) took 7.6 s.
+  - The per-head absorption matvecs `mm_heads_q8_0` and `mm_heads_q4_k` (one token per warp) took 2.5 s.
+- **Fix 1, `attention_mla_tc`:**
+  - The T × nh query rows all share the one latent K/V, so a block takes 48 consecutive (token, head) rows.
+  - It runs 12 warps. Each warp owns a 16-row group and a quarter of both the 576 score dims (partial scores summed through shared memory) and the 512 V dims.
+  - V fragments come straight from the staged K rows by `ldmatrix.trans`.
+  - The next tile's global loads are issued into registers before the current tile's math.
+  - Q is f16 hi+lo; P is plain f16, as llama.cpp's FA does.
+  - Decode (n ≤ 4, split-K) keeps `attention_mla`.
+- **Fix 2, `gemm_heads_*`:** `gemm_tile` and `gemm_store` take x and y row strides. `GEMM_QUANT` adds a heads grid dimension, and `mm_heads` uses it for ≥ 16 tokens. This cut 2.5 s to under 0.1 s.
+- **Tried and rejected (bench.py):**
+  - Q as plain f16 in the MLA kernel. It doubled the long-prefill error (mean 0.047), and hi+lo was kept.
+  - 64-row blocks at 16 warps. The 128-register cap spilled the Q fragments (593 tok/s against 617 at 48 rows unspilled).
+  - Cluster pairs sharing K tiles through DSMEM: bit-identical, but 880 → 814. The kernel is not L2-bound: across the 47 layers it moves only about 130 GB/s against about 23 TFLOP/s of mma.
+  - hi and lo in separate score accumulators: neutral (920 → 921).
+  - A timing probe without any lo mmas reached 1076, so mma throughput dominates. Dropping P's lo half (the PV mmas) took 920 → 974.
+  - Attention is still about 1.6 s of the request. Next: Q f16 would be the other half, but needs a sharper precision gate.
+- **New gate:** `phase14 gpu_long_prefill_matches_cpu_reference`. It runs 1100 tokens plus 16 against the f32 CPU reference, |dlogprob| over the CPU top 5.
+  - The metric is rounding-chaotic. Reordering one 4-term sum in the attention moved its mean from 0.032 to 0.039. The variants measured spanned p50 0.002–0.008, p99 0.34–0.71 and mean 0.021–0.047.
+  - The scalar kernel at HEAD measures 0.0039 / 0.34 / 0.021.
+  - The bounds were set over that band, before any mutation ran: p50 ≤ 0.015, p99 ≤ 1.0, mean ≤ 0.07. The oracle gates judge precision; this gate catches long-context bugs.
+  - Mutations go red:
+    - Mask sees one future position: mean 1.35.
+    - V ldmatrix halves swapped: mean 6.7.
+    - Block's last position dropped: mean 0.62.
+  - The `gemm_heads` x stride off by 4 goes red on `gpu_matches_oracle` (92/102).
+- **Gates:** phase14 prefill 0/102 (mean 0.1154; it was 0.1178), decode 0/102 (mean 0.1184), long-prefill p50 0.0025, p99 0.54, mean 0.037.
+- Full regression (18 suites, all except phase11b, plus lib; phase14 now 7 tests): green.
+
+**bench.py** (eomoe, 2 loads × 3 runs, 16K-char prompt): GLM-4.7-Flash prefill 973.8 tok/s (range 955–983), decode 35.4. Before this work it was 363.4 / 35.5.

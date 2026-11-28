@@ -274,7 +274,7 @@ MM_QUANT(mxfp4, 8, _t8)
 // Per-head matvec (MLA: q_nope through attn_k_b, the latent output through attn_v_b): head h's
 // weights are the n_rows rows at w + h * w_hs; y[t * y_ts + h * y_hs + r] = W_h[r] . (the k
 // floats at x + t * x_ts + h * x_hs). grid (ceil(n_rows / MM_ROWS), T, heads), block 32 * MM_ROWS.
-// ponytail: one token per warp; tile tokens (strided x) if MLA prefill shows up in profiles.
+// Decode only; prefill uses gemm_heads_* (GEMM_QUANT).
 template <void (*DOT)(const uint8_t*, const float*, int, int, int, float*)>
 __device__ __forceinline__ void mm_heads_tile(const uint8_t* w, unsigned long long row_bytes, unsigned long long w_hs,
                                               int k, const float* x, int x_ts, int x_hs, float* y, int y_ts,
@@ -442,11 +442,12 @@ __device__ __forceinline__ void qdeq32_q6_k(const uint8_t* row, int j, uint32_t*
 
 #define GB_KS 40
 template <void (*DEQ)(const uint8_t*, int, uint32_t*, float*, float*), bool PER32, int NT, int WN>
-__device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long row_bytes, int k, const float* x,
+__device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long row_bytes, int k, const float* x, int xst,
                                           int n_rows, int r0, int t0, int ts, int te, float (*acc)[(NT / 8 / WN)][4],
                                           __half (*wq)[GB_KS], float (*wsc)[2], float (*wmn)[2],
                                           __half (*xh)[GB_KS], __half (*xl)[GB_KS], float (*xs)[2]) {
-    // Accumulates tokens [t0+ts, t0+te) of the tile (others get +0) using weights w. 128 * WN
+    // Accumulates tokens [t0+ts, t0+te) of the tile (others get +0) using weights w; token t's x
+    // row starts at x + t * xst. 128 * WN
     // threads: warp w owns rows 32(w%4).. and tokens NT/WN * (w/4)... WN 2: threads 0..127 decode
     // one weight row each while 128..255 stage x; WN 1: every thread does both.
     const int tid = threadIdx.x, lane = tid & 31, wr = ((tid >> 5) & 3) * 32, tn = (tid >> 7) * (NT / WN);
@@ -467,7 +468,7 @@ __device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long r
         for (int i = tid & 127; i < 8 * NT; i += 128) {
             const int t = i >> 3, l = 4 * (i & 7);
             float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (t >= ts && t < te) v = *(const float4*)&x[(size_t)(t0 + t) * k + 32 * j + l];
+            if (t >= ts && t < te) v = *(const float4*)&x[(size_t)(t0 + t) * xst + 32 * j + l];
             split_h2(v.x, v.y, *(uint32_t*)&xh[t][l], *(uint32_t*)&xl[t][l]);
             split_h2(v.z, v.w, *(uint32_t*)&xh[t][l + 2], *(uint32_t*)&xl[t][l + 2]);
             float sum = (v.x + v.y) + (v.z + v.w);
@@ -481,7 +482,7 @@ __device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long r
             if ((WN == 1 || tid < GB_R) && r0 + (tid & 127) < n_rows)
                 asm volatile("prefetch.global.L1 [%0];" ::"l"(w + (size_t)(r0 + (tid & 127)) * row_bytes + (size_t)(j + 1) * row_bytes / (k / 32)));
             if ((WN == 1 || tid >= GB_R) && (tid & 127) >= ts && (tid & 127) < te && (tid & 127) < NT)
-                asm volatile("prefetch.global.L1 [%0];" ::"l"(x + (size_t)(t0 + (tid & 127)) * k + 32 * (j + 1)));
+                asm volatile("prefetch.global.L1 [%0];" ::"l"(x + (size_t)(t0 + (tid & 127)) * xst + 32 * (j + 1)));
         }
         // Q4_K's scale covers all 32 (PER32: one fold per 32); Q6_K's changes every 16.
         uint32_t a[2][2][4];
@@ -534,7 +535,7 @@ __device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long r
 }
 
 template <int NT, int WN>
-__device__ __forceinline__ void gemm_store(float* y, int n_rows, int r0, int t0, int T, float (*acc)[(NT / 8 / WN)][4]) {
+__device__ __forceinline__ void gemm_store(float* y, int yst, int n_rows, int r0, int t0, int T, float (*acc)[(NT / 8 / WN)][4]) {
     const int lane = threadIdx.x & 31, wr = ((threadIdx.x >> 5) & 3) * 32, g = lane >> 2, tq = lane & 3;
     const int tn = (threadIdx.x >> 7) * (NT / WN);
 #pragma unroll
@@ -544,7 +545,7 @@ __device__ __forceinline__ void gemm_store(float* y, int n_rows, int r0, int t0,
 #pragma unroll
             for (int c = 0; c < 4; c++) {
                 const int row = r0 + wr + 16 * m + g + 8 * (c >> 1), t = t0 + tn + 8 * n + 2 * tq + (c & 1);
-                if (row < n_rows && t < T) y[(size_t)t * n_rows + row] = acc[m][n][c];
+                if (row < n_rows && t < T) y[(size_t)t * yst + row] = acc[m][n][c];
             }
 }
 
@@ -556,8 +557,19 @@ __device__ __forceinline__ void gemm_store(float* y, int n_rows, int r0, int t0,
         __shared__ float wsc[GB_R][2], wmn[GB_R][2], xs[GB_T][2];                                  \
         const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_T;                                  \
         float acc[2][GB_T / 16][4] = {};                                                                \
-        gemm_tile<qdeq32_##name, per32, GB_T, 2>(w, row_bytes, k, x, n_rows, r0, t0, 0, min(GB_T, T - t0), acc, wq, wsc, wmn, xh, xl, xs); \
-        gemm_store<GB_T, 2>(y, n_rows, r0, t0, T, acc);                                                     \
+        gemm_tile<qdeq32_##name, per32, GB_T, 2>(w, row_bytes, k, x, k, n_rows, r0, t0, 0, min(GB_T, T - t0), acc, wq, wsc, wmn, xh, xl, xs); \
+        gemm_store<GB_T, 2>(y, n_rows, n_rows, r0, t0, T, acc);                                                     \
+    }                                                                                              \
+    /* Per-head weights (MLA absorption), as mm_heads: grid z = head h. */                        \
+    extern "C" __global__ void __launch_bounds__(256) gemm_heads_##name(const uint8_t* w, unsigned long long row_bytes, \
+                                           unsigned long long w_hs, int k, const float* x, int x_ts, int x_hs, \
+                                           float* y, int y_ts, int y_hs, int n_rows, int T) {      \
+        __shared__ __align__(16) __half wq[GB_R][GB_KS], xh[GB_T][GB_KS], xl[GB_T][GB_KS];                   \
+        __shared__ float wsc[GB_R][2], wmn[GB_R][2], xs[GB_T][2];                                  \
+        const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_T, h = blockIdx.z;                   \
+        float acc[2][GB_T / 16][4] = {};                                                                \
+        gemm_tile<qdeq32_##name, per32, GB_T, 2>(w + h * w_hs, row_bytes, k, x + (size_t)h * x_hs, x_ts, n_rows, r0, t0, 0, min(GB_T, T - t0), acc, wq, wsc, wmn, xh, xl, xs); \
+        gemm_store<GB_T, 2>(y + (size_t)h * y_hs, y_ts, n_rows, r0, t0, T, acc);                                \
     }                                                                                              \
     /* Gathered rows grouped by expert: each run of equal wp in the tile is one pass. */           \
     extern "C" __global__ void __launch_bounds__(128) gemm_##name##_ids(const unsigned long long* wp, unsigned long long off, \
@@ -570,10 +582,10 @@ __device__ __forceinline__ void gemm_store(float* y, int n_rows, int r0, int t0,
         for (int s = 0; s < n;) {                                                                  \
             int e = s + 1;                                                                         \
             while (e < n && wp[t0 + e] == wp[t0 + s]) e++;                                         \
-            gemm_tile<qdeq32_##name, per32, GB_TI, 1>((const uint8_t*)(wp[t0 + s] + off), row_bytes, k, x, n_rows, r0, t0, s, e, acc, wq, wsc, wmn, xh, xl, xs); \
+            gemm_tile<qdeq32_##name, per32, GB_TI, 1>((const uint8_t*)(wp[t0 + s] + off), row_bytes, k, x, k, n_rows, r0, t0, s, e, acc, wq, wsc, wmn, xh, xl, xs); \
             s = e;                                                                                 \
         }                                                                                          \
-        gemm_store<GB_TI, 1>(y, n_rows, r0, t0, T, acc);                                                     \
+        gemm_store<GB_TI, 1>(y, n_rows, n_rows, r0, t0, T, acc);                                                     \
     }
 GEMM_QUANT(q4_k, true)
 GEMM_QUANT(q6_k, false)
@@ -977,7 +989,7 @@ extern "C" __global__ void attn_merge(const float* part, float* out, int rows, i
 // same staged tile of MLA_KT cache rows. Lane owns dims lane + 32d. Split z covers positions
 // [z * per, (z + 1) * per) of the n_past + t + 1 visible; with S > 1 it writes (m, l, acc) to
 // part[((z * T + t) * nh + h) * (MLA_LAT + 2)] for attn_merge.
-// ponytail: CUDA cores, one position at a time per warp; a long prefill wants a tensor-core tile.
+// Decode only (n <= 4); prefill uses attention_mla_tc below.
 #define MLA_ROW 576
 #define MLA_LAT 512
 #define MLA_KT 16
@@ -1025,6 +1037,142 @@ extern "C" __global__ void attention_mla(const float* q, const __half* kc, const
     }
 }
 
+
+// Tensor-core MLA attention (prefill). The T * nh query rows (row r = token r / nh, head r % nh)
+// all share the single latent K/V, so a block takes MLA_RB = 48 consecutive rows. 12 warps: warp w
+// owns row group rg = w % 3 (rows 16rg..+15) and quarter kq = w / 3, which is both its slice of the
+// 576 score dims (QK partial scores summed through shared memory) and of the 512 V dims (PV).
+// Tiles of MLA_TK positions are staged once per block as rows of MLA_ROW halves; V fragments come
+// straight from them with ldmatrix.trans. Q is f16 hi + lo (the score dims need it), P plain f16 in
+// [0, 1] as llama.cpp's FA (the PV mmas are half the kernel's time); 12 warps leave 170 registers, so Q and the accumulator fit unspilled.
+// No split-K: decode keeps attention_mla. grid ceil(T * nh / MLA_RB), block 384.
+#define MLA_TK 16
+#define MLA_RB 48
+__device__ __forceinline__ void ldsm_x4_t(uint32_t* r, const __half* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((uint32_t)__cvta_generic_to_shared(p)));
+}
+extern "C" __global__ void __launch_bounds__(384) attention_mla_tc(const float* q, const __half* kc, const int* pt, float* out,
+                                                                   int nh, int n_past, int T, float scale) {
+    constexpr int QK = MLA_ROW / 4 / 16, NO = MLA_LAT / 4 / 8, NS = MLA_TK / 8;
+    __shared__ __align__(16) __half sk[MLA_TK][MLA_ROW + 8];
+    __shared__ float sp[3][4][16][MLA_TK + 1];
+    const int rows = T * nh, r0 = blockIdx.x * MLA_RB;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, g = lane >> 2, tq = lane & 3, rg = w % 3, kq = w / 3;
+    int tr[2];
+    uint32_t qh[QK][4], ql[QK][4];
+    {
+        const float* qp[2];
+        for (int i = 0; i < 2; i++) {
+            const int r = min(r0 + 16 * rg + g + 8 * i, rows - 1);
+            tr[i] = n_past + r / nh;  // last visible position
+            qp[i] = q + (size_t)r * MLA_ROW + MLA_ROW / 4 * kq;
+        }
+#pragma unroll
+        for (int kk = 0; kk < QK; kk++) {
+            const int c = 16 * kk + 2 * tq;
+            split_h2(qp[0][c], qp[0][c + 1], qh[kk][0], ql[kk][0]);
+            split_h2(qp[1][c], qp[1][c + 1], qh[kk][1], ql[kk][1]);
+            split_h2(qp[0][c + 8], qp[0][c + 9], qh[kk][2], ql[kk][2]);
+            split_h2(qp[1][c + 8], qp[1][c + 9], qh[kk][3], ql[kk][3]);
+        }
+    }
+    float o[NO][4];
+#pragma unroll
+    for (int n = 0; n < NO; n++) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+    const int n_pos = n_past + (min(r0 + MLA_RB - 1, rows - 1)) / nh + 1;
+    // The next tile's loads are issued into registers before this tile's math (MLA_LD per thread).
+    constexpr int MLA_LD = MLA_TK * (MLA_ROW / 8) / 384;
+    uint4 nx[MLA_LD];
+    auto fetch = [&](int p0) {
+#pragma unroll
+        for (int u = 0; u < MLA_LD; u++) {
+            const int i = threadIdx.x + 384 * u, j = i / (MLA_ROW / 8), c = i % (MLA_ROW / 8), p = p0 + j;
+            nx[u] = p < n_pos ? ((const uint4*)(kc + kv_slot(pt, p) * MLA_ROW))[c] : make_uint4(0, 0, 0, 0);
+        }
+    };
+    fetch(0);
+    for (int p0 = 0; p0 < n_pos; p0 += MLA_TK) {
+        __syncthreads();  // previous tile and scores consumed
+#pragma unroll
+        for (int u = 0; u < MLA_LD; u++) {
+            const int i = threadIdx.x + 384 * u;
+            *(uint4*)&sk[i / (MLA_ROW / 8)][8 * (i % (MLA_ROW / 8))] = nx[u];
+        }
+        __syncthreads();
+        if (p0 + MLA_TK < n_pos) fetch(p0 + MLA_TK);
+        float sc[NS][4];
+#pragma unroll
+        for (int n = 0; n < NS; n++) {
+            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+#pragma unroll
+            for (int kk = 0; kk < QK; kk++) {
+                const __half* kr = &sk[8 * n + g][MLA_ROW / 4 * kq + 16 * kk + 2 * tq];
+                mma16816(sc[n], qh[kk], *(const uint32_t*)kr, *(const uint32_t*)(kr + 8));
+                mma16816(sc[n], ql[kk], *(const uint32_t*)kr, *(const uint32_t*)(kr + 8));
+            }
+            for (int e = 0; e < 4; e++) sp[rg][kq][g + 8 * (e >> 1)][8 * n + 2 * tq + (e & 1)] = sc[n][e];
+        }
+        __syncthreads();
+        float mx[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+        for (int n = 0; n < NS; n++)
+            for (int e = 0; e < 4; e++) {
+                const int r = e >> 1, j = 8 * n + 2 * tq + (e & 1), p = p0 + j;
+                float s = 0.0f;
+                for (int k = 0; k < 4; k++) s += sp[rg][k][g + 8 * r][j];
+                const float v = p <= tr[r] ? s * scale : -INFINITY;
+                sc[n][e] = v;
+                mx[r] = fmaxf(mx[r], v);
+            }
+        float c[2], sum[2] = {0.0f, 0.0f};
+        for (int r = 0; r < 2; r++) {
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffff, mx[r], 1));
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffff, mx[r], 2));
+            const float mn = fmaxf(m[r], mx[r]);
+            c[r] = mn == -INFINITY ? 1.0f : expf(m[r] - mn);
+            m[r] = mn;
+        }
+#pragma unroll
+        for (int n = 0; n < NS; n++)
+            for (int e = 0; e < 4; e++) {
+                const int r = e >> 1;
+                const float v = sc[n][e] == -INFINITY ? 0.0f : expf(sc[n][e] - m[r]);
+                sc[n][e] = v;
+                sum[r] += v;
+            }
+        for (int r = 0; r < 2; r++) {
+            sum[r] += __shfl_xor_sync(0xffffffff, sum[r], 1);
+            sum[r] += __shfl_xor_sync(0xffffffff, sum[r], 2);
+            l[r] = l[r] * c[r] + sum[r];
+        }
+#pragma unroll
+        for (int n = 0; n < NO; n++) { o[n][0] *= c[0]; o[n][1] *= c[0]; o[n][2] *= c[1]; o[n][3] *= c[1]; }
+#pragma unroll
+        for (int kk = 0; kk < MLA_TK / 16; kk++) {
+            const uint32_t ph[4] = {h2u(sc[2 * kk][0], sc[2 * kk][1]), h2u(sc[2 * kk][2], sc[2 * kk][3]),
+                                    h2u(sc[2 * kk + 1][0], sc[2 * kk + 1][1]), h2u(sc[2 * kk + 1][2], sc[2 * kk + 1][3])};
+            // ldmatrix.trans: lanes 0-7 / 8-15 address positions 0-7 / 8-15 of dims d..d+7,
+            // lanes 16-31 the same for d+8..d+15: b0, b1 of two adjacent n tiles.
+            const __half* vb = &sk[16 * kk + (lane & 15)][MLA_LAT / 4 * kq + 8 * (lane >> 4)];
+#pragma unroll
+            for (int n = 0; n < NO; n += 2) {
+                uint32_t b[4];
+                ldsm_x4_t(b, vb + 8 * n);
+                mma16816(o[n], ph, b[0], b[1]);
+                mma16816(o[n + 1], ph, b[2], b[3]);
+            }
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        const int r = r0 + 16 * rg + g + 8 * i;
+        if (r >= rows) continue;
+        for (int n = 0; n < NO; n++)
+            *(float2*)(out + (size_t)r * MLA_LAT + MLA_LAT / 4 * kq + 8 * n + 2 * tq) = make_float2(o[n][2 * i] / l[i], o[n][2 * i + 1] / l[i]);
+    }
+}
 // KV cache store: dst[i] = (f16) src[i].
 extern "C" __global__ void store_f16(__half* dst, const float* src, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

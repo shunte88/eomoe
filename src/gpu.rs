@@ -120,11 +120,15 @@ struct Kernels {
     attention_tc64: CudaFunction,
     attn_merge: CudaFunction,
     attention_mla: CudaFunction,
+    attention_mla_tc: CudaFunction,
     rmsnorm_strided: CudaFunction,
     rope_norm: CudaFunction,
     mm_heads_q4_k: CudaFunction,
+    gemm_heads_q4_k: CudaFunction,
     mm_heads_q6_k: CudaFunction,
+    gemm_heads_q6_k: CudaFunction,
     mm_heads_q8_0: CudaFunction,
+    gemm_heads_q8_0: CudaFunction,
     store_f16: CudaFunction,
     add_inplace: CudaFunction,
     gather_rows: CudaFunction,
@@ -348,11 +352,15 @@ impl GpuModel {
             attention_tc64: f("attention_tc64")?,
             attn_merge: f("attn_merge")?,
             attention_mla: f("attention_mla")?,
+            attention_mla_tc: f("attention_mla_tc")?,
             rmsnorm_strided: f("rmsnorm_strided")?,
             rope_norm: f("rope_norm")?,
             mm_heads_q4_k: f("mm_heads_q4_k")?,
+            gemm_heads_q4_k: f("gemm_heads_q4_k")?,
             mm_heads_q6_k: f("mm_heads_q6_k")?,
+            gemm_heads_q6_k: f("gemm_heads_q6_k")?,
             mm_heads_q8_0: f("mm_heads_q8_0")?,
+            gemm_heads_q8_0: f("gemm_heads_q8_0")?,
             store_f16: f("store_f16")?,
             add_inplace: f("add_inplace")?,
             gather_rows: f("gather_rows")?,
@@ -683,14 +691,25 @@ impl GpuModel {
     /// x + t * x_ts + h * x_hs, into y[t * y_ts + h * y_hs + r].
     #[allow(clippy::too_many_arguments)]
     fn mm_heads(&self, m: &Mat, n_rows: usize, x: Ptr, x_ts: usize, x_hs: usize, y: Ptr, y_ts: usize, y_hs: usize, ntok: usize, heads: usize) {
+        let (p, rb, hs, k, nr) = (m.p, m.row_bytes as u64, (n_rows * m.row_bytes) as u64, m.k as i32, n_rows as i32);
+        let (xt, xh, yt, yh) = (x_ts as i32, x_hs as i32, y_ts as i32, y_hs as i32);
+        if ntok >= GEMM_MIN {
+            let f = match m.ty {
+                GgmlType::Q4_K => &self.k.gemm_heads_q4_k,
+                GgmlType::Q6_K => &self.k.gemm_heads_q6_k,
+                GgmlType::Q8_0 => &self.k.gemm_heads_q8_0,
+                t => unreachable!("checked at load: {t:?}"),
+            };
+            let t = ntok as i32;
+            launch!(self, f, (n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_T) as u32, heads as u32), 256, [p, rb, hs, k, x, xt, xh, y, yt, yh, nr, t]);
+            return;
+        }
         let f = match m.ty {
             GgmlType::Q4_K => &self.k.mm_heads_q4_k,
             GgmlType::Q6_K => &self.k.mm_heads_q6_k,
             GgmlType::Q8_0 => &self.k.mm_heads_q8_0,
             t => unreachable!("checked at load: {t:?}"),
         };
-        let (p, rb, hs, k, nr) = (m.p, m.row_bytes as u64, (n_rows * m.row_bytes) as u64, m.k as i32, n_rows as i32);
-        let (xt, xh, yt, yh) = (x_ts as i32, x_hs as i32, y_ts as i32, y_hs as i32);
         launch!(self, f, (n_rows.div_ceil(4) as u32, ntok as u32, heads as u32), 128, [p, rb, hs, k, x, xt, xh, y, yt, yh, nr]);
     }
 
@@ -737,6 +756,10 @@ impl GpuModel {
             let sk = if n <= 4 { (pos + n).div_ceil(ATT_SPLIT).min(self.gu_len / (n * nh * (lat + 2))).max(1) } else { 1 };
             let (q, out, part) = (at(s.q, r0 * nh * row), at(s.attn, r0 * nh * lat), s.gu);
             let (pos0, ni, per, ski, rows) = (pos as i32, n as i32, (pos + n).div_ceil(sk) as i32, sk as i32, (n * nh) as i32);
+            if n > 4 {
+                launch!(self, self.k.attention_mla_tc, ((n * nh).div_ceil(48) as u32, 1, 1), 384, [q, kc, pt, out, nhi, pos0, ni, scale]);
+                continue;
+            }
             launch!(self, self.k.attention_mla, (n as u32, sk as u32, 1), (32 * nh) as u32, [q, kc, pt, out, nhi, pos0, ni, scale, per, part]);
             if sk > 1 {
                 launch!(self, self.k.attn_merge, ((n * nh) as u32, 1, 1), lat as u32, [part, out, rows, ski]);
