@@ -247,6 +247,10 @@ pub struct GpuModel {
     /// the resident ones and a share of the misses (ADMIT_NUM/ADMIT_DEN), uploaded to become
     /// resident. Off: misses are uploaded and run on the GPU, batch-invariant.
     hybrid: bool,
+    /// Page-locked router logits, two ubatch halves: one is routed on the CPU while the GPU
+    /// runs the next ubatch and copies its logits into the other (`rl_ready`).
+    rl_host: std::cell::RefCell<PinnedHostSlice<f32>>,
+    rl_ready: [CudaEvent; 2],
     /// Page-locked staging for the CPU experts' output rows.
     cpu_out: std::cell::RefCell<PinnedHostSlice<f32>>,
     s: Scratch,
@@ -513,6 +517,7 @@ impl GpuModel {
                 None => 0,
             },
         };
+        let rl_host = unsafe { ctx.alloc_pinned_with_flags::<f32>(2 * (b + 1) * hp.n_expert, 0) }.map_err(err)?;
         let cpu_out = unsafe { ctx.alloc_pinned_with_flags::<f32>(CACHE_MAX_BATCH * e, 0) }.map_err(err)?;
         let meta_host = unsafe { ctx.alloc_pinned_with_flags::<u8>(meta_bytes(span, b, kk, hp.n_expert), 0) }.map_err(err)?;
         // The expert banks get what is left: the requested MiB, capped by free VRAM.
@@ -544,6 +549,8 @@ impl GpuModel {
             ready: [ev()?, ev()?],
             free: [ev()?, ev()?],
             pf_ready: ev()?,
+            rl_ready: [ev()?, ev()?],
+            rl_host: rl_host.into(),
             stream,
             k,
             layers,
@@ -923,7 +930,20 @@ impl GpuModel {
             let mut pred: Vec<usize> = vec![];
             let mut hrows: Vec<f32> = vec![];
             let mut cpu_ex: Vec<usize> = vec![];
-            for (&(c0, tc), ps) in chunks.iter().zip(&pieces) {
+            // Route a ubatch whose logits were copied into rl_host half `hb` (see below).
+            let hn = (self.max_batch + 1) * n_expert;
+            let mut route = |(hb, tc, predict): (usize, usize, bool)| {
+                self.rl_ready[hb].synchronize().expect("sync");
+                let buf = self.rl_host.borrow();
+                let rl = &buf.as_slice().expect("pinned")[hb * hn..];
+                let r = self.w.route(li, &rl[..tc * n_expert]);
+                if predict {
+                    pred = self.w.route(li + 1, &rl[tc * n_expert..][..n_expert]).pop().unwrap().iter().take(PREFETCH_TOP).map(|p| p.0).collect();
+                }
+                sels.push(r);
+            };
+            let mut pending = None;
+            for (ui, (&(c0, tc), ps)) in chunks.iter().zip(&pieces).enumerate() {
                 let (x, h, o) = (at(s.x, c0, e), at(s.h, c0, e), s.o);
                 let tn = tc as u32;
                 let (ks, vs) = (s.kvs, s.kvs + (tc * kvd * F) as u64);
@@ -1030,18 +1050,20 @@ impl GpuModel {
                     self.mm(nr, o, rl2, 1);
                     self.bias(nl.bias[4], rl2, n_expert, 1);
                 }
-                let rl = self.dtoh(s.rl, (tc + predict as usize) * n_expert);
-                let mut r = self.w.route(li, &rl[..tc * n_expert]);
-                if predict {
-                    r.extend(self.w.route(li + 1, &rl[tc * n_expert..]));
+                // Copy the logits out async; route the previous ubatch while this one computes.
+                let hb = ui % 2;
+                let nr = (tc + predict as usize) * n_expert;
+                unsafe { result::memcpy_dtoh_async(&mut self.rl_host.borrow_mut().as_mut_slice().expect("pinned")[hb * hn..][..nr], s.rl, self.stream.cu_stream()) }.expect("dtoh async");
+                self.rl_ready[hb].record(&self.stream).expect("record");
+                if let Some(p) = pending.replace((hb, tc, predict)) {
+                    route(p);
                 }
-                if self.hybrid && t <= CACHE_MAX_BATCH {
-                    hrows = self.dtoh(h, t * e); // the CPU experts' input (stream just synced)
-                }
-                if predict {
-                    pred = r.pop().unwrap().iter().take(PREFETCH_TOP).map(|p| p.0).collect();
-                }
-                sels.push(r);
+            }
+            if let Some(p) = pending {
+                route(p);
+            }
+            if l.router.is_some() && self.hybrid && t <= CACHE_MAX_BATCH {
+                hrows = self.dtoh(s.h, t * e); // the CPU experts' input
             }
 
             if l.router.is_none() {

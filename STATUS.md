@@ -1401,3 +1401,19 @@ Qwen3.6 prefill is now 2.4% short of Strata's 1308.
 - int8 MMA path (x as int16 hi/lo): slower, so the GEMM is not tensor-bound.
 - Double-buffered shared memory: slower; it cut blocks per SM.
 - 128-token expert tiles: slower.
+- Eager expert uploads (start every miss upload at layer start): neutral (1271.7 / 1175.6). Changing the wave composition also moved the phase15 mean from 0.1366 to 0.1400, so reverted.
+- Staging cost of gemm_q8_0, from mutations: without the w dequant staging 1110 ms, without the x staging 1409 ms, both against 1647 ms. The w dequant is the larger lever.
+
+## 15e-speed (8): router readback deferred one ubatch — Qwen3.6 1277 → 1318, Coder 1179 → 1211 tok/s (2026-11-28)
+- **Change:** each ubatch's router logits now go to the host by an async copy into one half of a pinned double buffer, and an event is recorded. The CPU routes ubatch u−1 (it waits on u−1's event) while the GPU runs ubatch u. The last ubatch is routed after the loop. Decode (a single ubatch) behaves as before.
+- Numerics are unchanged: phase15 GPU gates are 0/109 with mean 0.1366, as before.
+- Full regression (18 suites, all except phase11b, plus lib): green.
+
+**bench.py** (eomoe, 2 loads × 3 runs, 16K-char prompt):
+
+| Model | Prefill (tok/s) | Decode (tok/s) |
+|---|---|---|
+| Qwen3.6 | 1317.5 (1291–1331) | 69.0 |
+| Qwen3-Coder | 1210.5 (1185–1227) | 59.1 |
+
+**Qwen3.6 now beats Strata's 1308 prefill and 63 decode.** Coder already beat both llama.cpp (935 / 40) and Strata. Both benchmarked models now pass the speed bar on the means; gpt-oss and GLM have not been benched against it yet. The Qwen3.6 prefill margin is thin: 0.7% on the means, inside Strata's own 1237–1349 spread. The next lever is the w dequant staging in gemm_q8_0 (see (7)).
