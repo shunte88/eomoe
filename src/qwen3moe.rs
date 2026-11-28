@@ -309,53 +309,64 @@ impl Weights {
     }
 }
 
+/// Indices of the k largest `key`s, largest first, ties to the lower index (as a stable sort):
+/// a partial select, then a sort of the k.
+fn top_k(n: usize, k: usize, key: impl Fn(usize) -> f32) -> Vec<usize> {
+    let cmp = |a: &usize, b: &usize| key(*b).total_cmp(&key(*a)).then(a.cmp(b));
+    let mut idx: Vec<usize> = (0..n).collect();
+    if k < n {
+        idx.select_nth_unstable_by(k - 1, cmp);
+        idx.truncate(k);
+    }
+    idx.sort_by(cmp);
+    idx
+}
+
+type Sel = Vec<(usize, f32)>;
+
+/// `f` over each token's row of router logits; rows split across threads for prefill-sized
+/// batches (decode stays on the calling thread: a pool handoff per layer would cost more).
+fn per_token(logits: &[f32], n: usize, f: impl Fn(&[f32]) -> Sel + Sync + Send) -> Vec<Sel> {
+    use rayon::prelude::*;
+    if logits.len() < 64 * n {
+        logits.chunks_exact(n).map(f).collect()
+    } else {
+        logits.par_chunks_exact(n).map(f).collect()
+    }
+}
+
 /// Router logits (T x n_expert) -> per token, the selected (expert, weight) pairs:
 /// softmax, top-k, renormalised over the selected experts (norm_w = true, no scale).
 pub fn route(logits: &[f32], n_expert: usize, k: usize) -> Vec<Vec<(usize, f32)>> {
-    logits
-        .chunks_exact(n_expert)
-        .map(|lr| {
-            let m = lr.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let p: Vec<f32> = lr.iter().map(|v| (v - m).exp()).collect();
-            let s: f32 = p.iter().sum();
-            let mut idx: Vec<usize> = (0..n_expert).collect();
-            idx.sort_by(|a, b| p[*b].total_cmp(&p[*a]));
-            let top = &idx[..k];
-            let wsum: f32 = top.iter().map(|&i| p[i] / s).sum::<f32>().max(6.103_515_6e-5);
-            top.iter().map(|&i| (i, p[i] / s / wsum)).collect()
-        })
-        .collect()
+    per_token(logits, n_expert, |lr| {
+        let m = lr.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let p: Vec<f32> = lr.iter().map(|v| (v - m).exp()).collect();
+        let s: f32 = p.iter().sum();
+        let top = top_k(n_expert, k, |i| p[i]);
+        let wsum: f32 = top.iter().map(|&i| p[i] / s).sum::<f32>().max(6.103_515_6e-5);
+        top.iter().map(|&i| (i, p[i] / s / wsum)).collect()
+    })
 }
 
 /// GLM routing (llama.cpp build_moe_ffn: SIGMOID, exp_probs_b, norm_w, scale): top-k by
 /// sigmoid + selection bias; weights the plain sigmoids, renormalised over the k, times `scale`.
 pub fn route_sigmoid(logits: &[f32], bias: &[f32], k: usize, scale: f32) -> Vec<Vec<(usize, f32)>> {
-    logits
-        .chunks_exact(bias.len())
-        .map(|lr| {
-            let p: Vec<f32> = lr.iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect();
-            let mut idx: Vec<usize> = (0..p.len()).collect();
-            idx.sort_by(|&a, &b| (p[b] + bias[b]).total_cmp(&(p[a] + bias[a])));
-            let top = &idx[..k];
-            let sum = top.iter().map(|&i| p[i]).sum::<f32>().max(6.103_515_6e-5);
-            top.iter().map(|&i| (i, p[i] / sum * scale)).collect()
-        })
-        .collect()
+    per_token(logits, bias.len(), |lr| {
+        let p: Vec<f32> = lr.iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect();
+        let top = top_k(p.len(), k, |i| p[i] + bias[i]);
+        let sum = top.iter().map(|&i| p[i]).sum::<f32>().max(6.103_515_6e-5);
+        top.iter().map(|&i| (i, p[i] / sum * scale)).collect()
+    })
 }
 
 /// gpt-oss routing (SOFTMAX_WEIGHT): top-k by router logit, softmax over the chosen k.
 pub fn route_oai(logits: &[f32], n_expert: usize, k: usize) -> Vec<Vec<(usize, f32)>> {
-    logits
-        .chunks_exact(n_expert)
-        .map(|lr| {
-            let mut idx: Vec<usize> = (0..n_expert).collect();
-            idx.sort_by(|a, b| lr[*b].total_cmp(&lr[*a]));
-            let top = &idx[..k];
-            let m = lr[top[0]];
-            let s: f32 = top.iter().map(|&i| (lr[i] - m).exp()).sum();
-            top.iter().map(|&i| (i, (lr[i] - m).exp() / s)).collect()
-        })
-        .collect()
+    per_token(logits, n_expert, |lr| {
+        let top = top_k(n_expert, k, |i| lr[i]);
+        let m = lr[top[0]];
+        let s: f32 = top.iter().map(|&i| (lr[i] - m).exp()).sum();
+        top.iter().map(|&i| (i, (lr[i] - m).exp() / s)).collect()
+    })
 }
 
 /// gpt-oss clamped SwiGLU (swiglu_oai: alpha 1.702, limit 7, up + 1); `silu(g) * u` otherwise.
@@ -365,5 +376,19 @@ pub fn glu(oai: bool, g: f32, u: f32) -> f32 {
         g / (1.0 + (-1.702 * g).exp()) * (u + 1.0)
     } else {
         g / (1.0 + (-g).exp()) * u
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn top_k_matches_stable_sort() {
+        // Coarse values force ties; the old stable descending sort is the reference.
+        let v: Vec<f32> = (0..256u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 27) as f32).collect();
+        let mut idx: Vec<usize> = (0..v.len()).collect();
+        idx.sort_by(|a, b| v[*b].total_cmp(&v[*a]));
+        for k in [1, 8, 37, 256] {
+            assert_eq!(super::top_k(v.len(), k, |i| v[i]), idx[..k]);
+        }
     }
 }

@@ -1379,3 +1379,25 @@ Qwen3.6 prefill against Strata's 1308 is still the gap. Remaining kernel time pe
 - Tried and rejected: 128-token tiles at 256 threads (q4_k_ids slower on both models).
 - **Gates:** phase15 0/109; the mutation that skips subtiles still holding the run's first tokens is red (mean 0.171 > floor 0.145); full regression green.
 - No bench.py figure yet: it will be taken together with the next change.
+
+## 15e-speed (7): CPU routing off the critical path — Qwen3.6 1035 → 1277, Coder 1051 → 1179 tok/s (2026-11-28)
+- **Finding:** the nsys timeline showed the GPU idle for 1063 ms per 5K-token prefill, between each ubatch's router GEMM and the next ubatch's first kernel (40 layers × 10 ubatches, about 2.7 ms each). The router readback took 0.1 ms; the other 2.6 ms was CPU `route()` fully sorting 256 experts for each of 512 tokens.
+- **Fix:**
+  - `top_k`: a partial select, then a sort of the k, with a total order of key descending then index ascending. The selection is identical to the old stable sort; the `top_k_matches_stable_sort` unit test covers it, and dropping the index tie-break turns it red.
+  - Batches of 64 or more tokens route across rayon threads; decode stays on the calling thread.
+- **Gaps:** 1063 → 152 ms. Prefill window: 4967 → 4055 ms.
+- Full regression (18 suites, all except phase11b, plus lib): green.
+
+**bench.py** (eomoe, 2 loads × 3 runs, 16K-char prompt):
+
+| Model | Prefill (tok/s) | Decode (tok/s) |
+|---|---|---|
+| Qwen3.6 | 1277.4 (1256–1287) | 68.2 |
+| Qwen3-Coder | 1178.5 (1147–1193) | 59.1 |
+
+Qwen3.6 prefill is now 2.4% short of Strata's 1308.
+
+**Tried and rejected this session:**
+- int8 MMA path (x as int16 hi/lo): slower, so the GEMM is not tensor-bound.
+- Double-buffered shared memory: slower; it cut blocks per SM.
+- 128-token expert tiles: slower.
