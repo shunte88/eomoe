@@ -101,6 +101,7 @@ struct Kernels {
     mm_q8_0: CudaFunction,
     mm_q8_0_t8: CudaFunction,
     gemm_q8_0: CudaFunction,
+    gemm_f32: CudaFunction,
     mm_q8_0_ids: CudaFunction,
     mm_q8_0_ids_t8: CudaFunction,
     mm_mxfp4: CudaFunction,
@@ -321,6 +322,7 @@ impl GpuModel {
             mm_q8_0: f("mm_q8_0")?,
             mm_q8_0_t8: f("mm_q8_0_t8")?,
             gemm_q8_0: f("gemm_q8_0")?,
+            gemm_f32: f("gemm_f32")?,
             mm_q8_0_ids: f("mm_q8_0_ids")?,
             mm_q8_0_ids_t8: f("mm_q8_0_ids_t8")?,
             mm_mxfp4: f("mm_mxfp4")?,
@@ -615,6 +617,9 @@ impl GpuModel {
         // Quantized kernels: one warp per row, MM_ROWS (= 4) rows per block; tiles of 8 tokens
         // (prefill) or one token (decode) per grid row.
         let (p, rb, k, n, ti) = (m.p, m.row_bytes as u64, m.k as i32, m.n_rows as i32, ntok as i32);
+        if m.ty == GgmlType::F32 && ntok >= GEMM_MIN && m.k.is_multiple_of(16) {
+            return launch!(self, self.k.gemm_f32, (m.n_rows.div_ceil(64) as u32, ntok.div_ceil(64) as u32, 1), 256, [p, rb, k, x, y, n, ti]);
+        }
         if m.ty == GgmlType::F32 {
             return launch!(self, self.k.mm_f32, (m.n_rows as u32, ntok as u32, 1), 256, [p, rb, k, x, y, n]);
         }
@@ -633,7 +638,8 @@ impl GpuModel {
             (GgmlType::MXFP4, _) => (&self.k.mm_mxfp4_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
             (t, _) => unreachable!("checked at load: {t:?}"),
         };
-        launch!(self, f, (gx as u32, gy as u32, 1), 128, [p, rb, k, x, y, n, ti]);
+        let bs = if ntok >= GEMM_MIN && m.ty != GgmlType::MXFP4 { 256 } else { 128 }; // gemm_*: 256 threads
+        launch!(self, f, (gx as u32, gy as u32, 1), bs, [p, rb, k, x, y, n, ti]);
     }
 
     /// Grouped expert matvec: gathered row j reads the weights at wp[j] + off. The kernel is
@@ -809,7 +815,7 @@ impl GpuModel {
             launch!(self, self.k.ssm_conv, (ch.div_ceil(256) as u32, 1, 1), 256, [c, dnr, wdi, cst, conv, chi, ni, kc]);
             let (qk_heads, l2eps) = ((2 * q.nk) as i32, hp.eps);
             launch!(self, self.k.l2norm_heads, ((n * 2 * q.nk) as u32, 1, 1), q.dk as u32, [c, chi, qk_heads, dk, l2eps]);
-            launch!(self, self.k.gated_delta, ((q.dk / 4) as u32, q.nv as u32, 1), 128, [c, chi, dnr, wdi, boff, aoff, dt, a, sst, out, vdi, nki, nvi, ni]);
+            launch!(self, self.k.gated_delta, ((q.dk / 32) as u32, q.nv as u32, 1), 128, [c, chi, dnr, wdi, boff, aoff, dt, a, sst, out, vdi, nki, nvi, ni]);
         }
         let (attn, z) = (s.attn, s.dn + (ch * F) as u64);
         launch!(self, self.k.gated_rmsnorm, ((tc * q.nv) as u32, 1, 1), q.dk as u32, [attn, z, wdi, norm, nvi, dk, eps]);

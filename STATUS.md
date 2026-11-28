@@ -1327,3 +1327,27 @@ A decode profile and a timing harness (5.2K-token context) showed where the time
 | Qwen3-Coder | 951.1 | 59.2 |
 
 Qwen3.6 decode now passes Strata (63) and tuned llama.cpp (49.9). Its prefill (880 against Strata's 1308) is the remaining gap.
+
+## 15e-speed (4): prefill GEMM rework — Qwen3.6 880 → 986, Coder 951 → 1007 tok/s (2026-11-28)
+- **gemm_f32** (64×64 tile, 256 threads) replaces the mm_f32 matvec loop for the F32 router at prefill (Qwen3.6 `ffn_gate_inp`, Coder's F32 tensors): 273 ms → 46 ms per 5K-token prefill on Coder.
+- **Dense GEMM at 256 threads** (`gemm_tile<…, WN=2>`): threads 0..127 dequantize the weight rows while 128..255 stage x, so the two load streams overlap. gemm_q8_0 drops from 255 registers with a spill to 128 with none.
+- **The _ids (expert) GEMMs stay at 128 threads** (`WN=1`). With 256 threads, Coder's gemm_q4_k_ids went 1427 → 1904 ms; at 128 threads it is 1387 ms on Coder and 1238 ms on Qwen3.6 (was 1614).
+- **gated_delta:** each warp owns 8 state rows (GD_R), so k, q, decay and b load once per token instead of once per row: 460 → 266 ms.
+
+**Gates:**
+- phase15 (9 tests): prefill 0/109 top-1 fails, mean 0.1366; decode 0/109, mean 0.1332 (floor 0.1453).
+- Mutations, all red:
+  - Dense GEMM tn=0: 33/109 fails.
+  - gemm_f32 staging the wrong x element: 4/109 fails, mean 1.03.
+  - gated_delta writing only o[0]: 109/109 fails.
+  - WN=1 staging only half of x: 43/109 fails, mean NaN.
+- Full regression (all suites except phase11b, plus lib): green. Clippy is clean.
+
+**bench.py** (eomoe, 2 loads × 3 runs, 16K-char prompt):
+
+| Model | Prefill (tok/s) | Decode (tok/s) |
+|---|---|---|
+| Qwen3.6 | 986.2 (942–1017) | 66.9 |
+| Qwen3-Coder | 1006.7 (973–1024) | 58.7 |
+
+Qwen3.6 prefill against Strata's 1308 is still the gap. Remaining kernel time per 5K-token prefill: gemm_q8_0 1876 ms, gemm_q4_k_ids 1238 ms, gated_delta 266 ms, attention_tc256 222 ms, moe_combine 193 ms.

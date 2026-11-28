@@ -39,6 +39,40 @@ extern "C" __global__ void mm_f32(const uint8_t* w, unsigned long long row_bytes
     if (threadIdx.x == 0) y[(size_t)t * n_rows + r] = acc;
 }
 
+// Prefill f32 matmul (routers): 64 rows x 64 tokens per block, k steps of 16 staged in shared
+// memory, 4 x 4 outputs per thread, plain f32 FMAs. Requires k % 16 == 0 (checked on the host).
+// grid (ceil(n_rows / 64), ceil(T / 64)), block 256.
+extern "C" __global__ void __launch_bounds__(256) gemm_f32(const uint8_t* w, unsigned long long row_bytes, int k,
+                                                           const float* x, float* y, int n_rows, int T) {
+    __shared__ float ws[16][68], xs[16][68];
+    const int r0 = blockIdx.x * 64, t0 = blockIdx.y * 64, tid = threadIdx.x;
+    const int tr = (tid & 15) * 4, tt = (tid >> 4) * 4, lr = tid >> 2, kq = (tid & 3) * 4;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < k; k0 += 16) {
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f), u = v;
+        if (r0 + lr < n_rows) v = *(const float4*)((const float*)(w + (size_t)(r0 + lr) * row_bytes) + k0 + kq);
+        if (t0 + lr < T) u = *(const float4*)(x + (size_t)(t0 + lr) * k + k0 + kq);
+        __syncthreads();  // the previous step's tiles are consumed
+        ws[kq][lr] = v.x; ws[kq + 1][lr] = v.y; ws[kq + 2][lr] = v.z; ws[kq + 3][lr] = v.w;
+        xs[kq][lr] = u.x; xs[kq + 1][lr] = u.y; xs[kq + 2][lr] = u.z; xs[kq + 3][lr] = u.w;
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 16; kk++) {
+            const float4 a = *(const float4*)&ws[kk][tr], b = *(const float4*)&xs[kk][tt];
+            const float av[4] = {a.x, a.y, a.z, a.w}, bv[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+#pragma unroll
+                for (int j = 0; j < 4; j++) acc[i][j] += av[i] * bv[j];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            if (r0 + tr + i < n_rows && t0 + tt + j < T) y[(size_t)(t0 + tt + j) * n_rows + r0 + tr + i] = acc[i][j];
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
     return v;
@@ -350,24 +384,30 @@ __device__ __forceinline__ void qdeq32_q6_k(const uint8_t* row, int j, uint32_t*
 }
 
 #define GB_KS 40
-template <void (*DEQ)(const uint8_t*, int, uint32_t*, float*, float*), bool PER32, int NT>
+template <void (*DEQ)(const uint8_t*, int, uint32_t*, float*, float*), bool PER32, int NT, int WN>
 __device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long row_bytes, int k, const float* x,
-                                          int n_rows, int r0, int t0, int ts, int te, float (*acc)[(NT / 8)][4],
+                                          int n_rows, int r0, int t0, int ts, int te, float (*acc)[(NT / 8 / WN)][4],
                                           __half (*wq)[GB_KS], float (*wsc)[2], float (*wmn)[2],
                                           __half (*xh)[GB_KS], __half (*xl)[GB_KS], float (*xs)[2]) {
-    // Accumulates tokens [t0+ts, t0+te) of the tile (others get +0) using weights w.
-    const int tid = threadIdx.x, lane = tid & 31, wr = (tid >> 5) * 32, g = lane >> 2, tq = lane & 3;
+    // Accumulates tokens [t0+ts, t0+te) of the tile (others get +0) using weights w. 128 * WN
+    // threads: warp w owns rows 32(w%4).. and tokens NT/WN * (w/4)... WN 2: threads 0..127 decode
+    // one weight row each while 128..255 stage x; WN 1: every thread does both.
+    const int tid = threadIdx.x, lane = tid & 31, wr = ((tid >> 5) & 3) * 32, tn = (tid >> 7) * (NT / WN);
+    const int g = lane >> 2, tq = lane & 3;
     for (int j = 0; j < k / 32; j++) {
         __syncthreads();
-        uint32_t q[16] = {};
-        float sc2[2] = {0.0f, 0.0f}, mn2[2] = {0.0f, 0.0f};
-        if (r0 + tid < n_rows) DEQ(w + (size_t)(r0 + tid) * row_bytes, j, q, sc2, mn2);
+        if (WN == 1 || tid < GB_R) {
+            uint32_t q[16] = {};
+            float sc2[2] = {0.0f, 0.0f}, mn2[2] = {0.0f, 0.0f};
+            if (r0 + tid < n_rows) DEQ(w + (size_t)(r0 + tid) * row_bytes, j, q, sc2, mn2);
 #pragma unroll
-        for (int l = 0; l < 16; l += 4) *(uint4*)&wq[tid][2 * l] = make_uint4(q[l], q[l + 1], q[l + 2], q[l + 3]);
-        wsc[tid][0] = sc2[0]; wsc[tid][1] = sc2[1];
-        wmn[tid][0] = mn2[0]; wmn[tid][1] = mn2[1];
+            for (int l = 0; l < 16; l += 4) *(uint4*)&wq[tid][2 * l] = make_uint4(q[l], q[l + 1], q[l + 2], q[l + 3]);
+            wsc[tid][0] = sc2[0]; wsc[tid][1] = sc2[1];
+            wmn[tid][0] = mn2[0]; wmn[tid][1] = mn2[1];
+        }
         // x: 4 lanes per (token, 16-half); each loads 4 floats, splits hi/lo, sums the half.
-        for (int i = tid; i < 8 * NT; i += 128) {
+        if (WN == 1 || tid >= GB_R)
+        for (int i = tid & 127; i < 8 * NT; i += 128) {
             const int t = i >> 3, l = 4 * (i & 7);
             float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (t >= ts && t < te) v = *(const float4*)&x[(size_t)(t0 + t) * k + 32 * j + l];
@@ -395,8 +435,8 @@ __device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long r
                 mn[hk][m][0] = wmn[r][hk]; mn[hk][m][1] = wmn[r + 8][hk];
             }
 #pragma unroll
-        for (int n = 0; n < (NT / 8); n++) {
-            const int t = 8 * n + g, tc = 8 * n + 2 * tq;
+        for (int n = 0; n < (NT / 8 / WN); n++) {
+            const int t = tn + 8 * n + g, tc = tn + 8 * n + 2 * tq;
             uint32_t h[2][2], lo[2][2];
             float xsum[2][2];
 #pragma unroll
@@ -428,33 +468,34 @@ __device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long r
     }
 }
 
-template <int NT>
-__device__ __forceinline__ void gemm_store(float* y, int n_rows, int r0, int t0, int T, float (*acc)[(NT / 8)][4]) {
-    const int lane = threadIdx.x & 31, wr = (threadIdx.x >> 5) * 32, g = lane >> 2, tq = lane & 3;
+template <int NT, int WN>
+__device__ __forceinline__ void gemm_store(float* y, int n_rows, int r0, int t0, int T, float (*acc)[(NT / 8 / WN)][4]) {
+    const int lane = threadIdx.x & 31, wr = ((threadIdx.x >> 5) & 3) * 32, g = lane >> 2, tq = lane & 3;
+    const int tn = (threadIdx.x >> 7) * (NT / WN);
 #pragma unroll
     for (int m = 0; m < 2; m++)
 #pragma unroll
-        for (int n = 0; n < (NT / 8); n++)
+        for (int n = 0; n < (NT / 8 / WN); n++)
 #pragma unroll
             for (int c = 0; c < 4; c++) {
-                const int row = r0 + wr + 16 * m + g + 8 * (c >> 1), t = t0 + 8 * n + 2 * tq + (c & 1);
+                const int row = r0 + wr + 16 * m + g + 8 * (c >> 1), t = t0 + tn + 8 * n + 2 * tq + (c & 1);
                 if (row < n_rows && t < T) y[(size_t)t * n_rows + row] = acc[m][n][c];
             }
 }
 
-// grid (ceil(n_rows / 128), ceil(T / GB_T)) (_ids: ceil(T / GB_TI)), block 128.
+// grid (ceil(n_rows / 128), ceil(T / GB_T)) (_ids: ceil(T / GB_TI)), block 256 (_ids: 128).
 #define GEMM_QUANT(name, per32)                                                                          \
-    extern "C" __global__ void gemm_##name(const uint8_t* w, unsigned long long row_bytes, int k,  \
+    extern "C" __global__ void __launch_bounds__(256) gemm_##name(const uint8_t* w, unsigned long long row_bytes, int k,  \
                                            const float* x, float* y, int n_rows, int T) {          \
         __shared__ __align__(16) __half wq[GB_R][GB_KS], xh[GB_T][GB_KS], xl[GB_T][GB_KS];                   \
         __shared__ float wsc[GB_R][2], wmn[GB_R][2], xs[GB_T][2];                                  \
         const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_T;                                  \
-        float acc[2][GB_T / 8][4] = {};                                                                \
-        gemm_tile<qdeq32_##name, per32, GB_T>(w, row_bytes, k, x, n_rows, r0, t0, 0, min(GB_T, T - t0), acc, wq, wsc, wmn, xh, xl, xs); \
-        gemm_store<GB_T>(y, n_rows, r0, t0, T, acc);                                                     \
+        float acc[2][GB_T / 16][4] = {};                                                                \
+        gemm_tile<qdeq32_##name, per32, GB_T, 2>(w, row_bytes, k, x, n_rows, r0, t0, 0, min(GB_T, T - t0), acc, wq, wsc, wmn, xh, xl, xs); \
+        gemm_store<GB_T, 2>(y, n_rows, r0, t0, T, acc);                                                     \
     }                                                                                              \
     /* Gathered rows grouped by expert: each run of equal wp in the tile is one pass. */           \
-    extern "C" __global__ void gemm_##name##_ids(const unsigned long long* wp, unsigned long long off, \
+    extern "C" __global__ void __launch_bounds__(128) gemm_##name##_ids(const unsigned long long* wp, unsigned long long off, \
                                                  unsigned long long row_bytes, int k, const float* x, \
                                                  float* y, int n_rows, int T) {                    \
         __shared__ __align__(16) __half wq[GB_R][GB_KS], xh[GB_TI][GB_KS], xl[GB_TI][GB_KS];                   \
@@ -464,10 +505,10 @@ __device__ __forceinline__ void gemm_store(float* y, int n_rows, int r0, int t0,
         for (int s = 0; s < n;) {                                                                  \
             int e = s + 1;                                                                         \
             while (e < n && wp[t0 + e] == wp[t0 + s]) e++;                                         \
-            gemm_tile<qdeq32_##name, per32, GB_TI>((const uint8_t*)(wp[t0 + s] + off), row_bytes, k, x, n_rows, r0, t0, s, e, acc, wq, wsc, wmn, xh, xl, xs); \
+            gemm_tile<qdeq32_##name, per32, GB_TI, 1>((const uint8_t*)(wp[t0 + s] + off), row_bytes, k, x, n_rows, r0, t0, s, e, acc, wq, wsc, wmn, xh, xl, xs); \
             s = e;                                                                                 \
         }                                                                                          \
-        gemm_store<GB_TI>(y, n_rows, r0, t0, T, acc);                                                     \
+        gemm_store<GB_TI, 1>(y, n_rows, r0, t0, T, acc);                                                     \
     }
 GEMM_QUANT(q4_k, true)
 GEMM_QUANT(q6_k, false)
@@ -996,41 +1037,64 @@ extern "C" __global__ void l2norm_heads(float* x, int stride, int heads, int d, 
 
 // Gated delta rule over n tokens of one sequence. c: conv rows (ch wide) [q (nk x 128) | k | v
 // (nv x 128)], q/k L2-normed; raw beta / alpha at dn + t * dn_stride + {beta_off, alpha_off} + h.
-// state: nv x 128 x 128, row j of head h = S[:, j] (ggml's transposed layout). One warp per row
-// j (lane owns i = lane + 32 m): S[:, j] *= exp(g); d = (v[j] - S[:, j].k) beta; S[:, j] += d k;
-// out[t][h][j] = S[:, j].q / sqrt(128). Rows are independent, so a warp never syncs.
-// grid (128 / 4, nv), block 128.
+// state: nv x 128 x 128, row j of head h = S[:, j] (ggml's transposed layout). Each warp owns
+// GD_R rows j (lane owns i = lane + 32 m): S[:, j] *= exp(g); d = (v[j] - S[:, j].k) beta;
+// S[:, j] += d k; out[t][h][j] = S[:, j].q / sqrt(128). Rows are independent, so a warp never
+// syncs; its rows share the q / k loads and the gate math, and their chains interleave.
+// grid (128 / (4 GD_R), nv), block 128.
+#define GD_R 8
 extern "C" __global__ void gated_delta(const float* c, int ch, const float* dn, int dn_stride,
                                        int beta_off, int alpha_off, const float* dt, const float* a,
                                        float* state, float* out, int out_stride, int nk, int nv, int n) {
-    const int lane = threadIdx.x & 31, j = blockIdx.x * 4 + (threadIdx.x >> 5), h = blockIdx.y, kh = h % nk;
-    float* row = state + ((size_t)h * 128 + j) * 128;
-    float m[4];
-    for (int i = 0; i < 4; i++) m[i] = row[lane + 32 * i];
+    const int lane = threadIdx.x & 31, j0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * GD_R, h = blockIdx.y, kh = h % nk;
+    float* rows = state + ((size_t)h * 128 + j0) * 128;
+    float m[GD_R][4];
+#pragma unroll
+    for (int r = 0; r < GD_R; r++)
+#pragma unroll
+        for (int i = 0; i < 4; i++) m[r][i] = rows[r * 128 + lane + 32 * i];
     for (int t = 0; t < n; t++) {
         const float* ct = c + (size_t)t * ch;
-        const float *q = ct + kh * 128, *k = ct + (nk + kh) * 128;
-        const float v = ct[(2 * nk + h) * 128 + j];
+        const float *q = ct + kh * 128, *k = ct + (nk + kh) * 128, *v = ct + (2 * nk + h) * 128 + j0;
         const float* dr = dn + (size_t)t * dn_stride;
         const float x = dr[alpha_off + h] + dt[h];
         const float decay = expf((x > 20.0f ? x : log1pf(expf(x))) * a[h]);
         const float b = 1.0f / (1.0f + expf(-dr[beta_off + h]));
-        float kv[4], s = 0.0f;
-        for (int i = 0; i < 4; i++) {
-            kv[i] = k[lane + 32 * i];
-            m[i] *= decay;
-            s += m[i] * kv[i];
+        float kv[4], qv[4], s[GD_R] = {};
+#pragma unroll
+        for (int i = 0; i < 4; i++) { kv[i] = k[lane + 32 * i]; qv[i] = q[lane + 32 * i]; }
+#pragma unroll
+        for (int r = 0; r < GD_R; r++)
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                m[r][i] *= decay;
+                s[r] += m[r][i] * kv[i];
+            }
+#pragma unroll
+        for (int r = 0; r < GD_R; r++) s[r] = warp_sum(s[r]);
+        float o[GD_R] = {};
+#pragma unroll
+        for (int r = 0; r < GD_R; r++) {
+            const float d = (v[r] - s[r]) * b;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                m[r][i] += d * kv[i];
+                o[r] += m[r][i] * qv[i];
+            }
         }
-        const float d = (v - warp_sum(s)) * b;
-        float o = 0.0f;
-        for (int i = 0; i < 4; i++) {
-            m[i] += d * kv[i];
-            o += m[i] * q[lane + 32 * i];
+#pragma unroll
+        for (int r = 0; r < GD_R; r++) o[r] = warp_sum(o[r]);
+        if (lane < GD_R) {
+            float ol = o[0];
+#pragma unroll
+            for (int r = 1; r < GD_R; r++) ol = lane == r ? o[r] : ol;
+            out[(size_t)t * out_stride + h * 128 + j0 + lane] = ol * 0.08838834764831845f;  // 1/sqrt(128)
         }
-        o = warp_sum(o);
-        if (lane == 0) out[(size_t)t * out_stride + h * 128 + j] = o * 0.08838834764831845f;  // 1/sqrt(128)
     }
-    for (int i = 0; i < 4; i++) row[lane + 32 * i] = m[i];
+#pragma unroll
+    for (int r = 0; r < GD_R; r++)
+#pragma unroll
+        for (int i = 0; i < 4; i++) rows[r * 128 + lane + 32 * i] = m[r][i];
 }
 
 // x (rows of heads x d) = rmsnorm(x, w) * silu(z) per d-wide head; z rows `z_stride` apart.
