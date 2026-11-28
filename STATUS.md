@@ -1459,3 +1459,41 @@ Qwen3.6 prefill is now 2.4% short of Strata's 1308.
 |---|---|---|
 | Qwen3.6 | 1467.3 (1431–1485) | 69.8 |
 | Qwen3-Coder | 1324.6 (1293–1337) | 59.5 |
+
+## 15e-speed (11): gpt-oss prefill 178 → 1692 tok/s — MXFP4 tensor-core GEMM, attention_tc with sinks + sliding window (2026-11-28)
+- **Finding:** eomoe's first bench.py run on gpt-oss read 178.5 prefill / 32.2 decode. Its prefill bypassed every fast path:
+  - The MXFP4 experts ran the 8-token matvec `mm_mxfp4_ids_t8`: 20.0 s of 28.8 s.
+  - Attention (hd 64, sinks, a 128-token window on alternate layers) ran the generic per-head kernel: 6.4 s.
+- **Fix:**
+  - `qdeq32_mxfp4` decodes into the shared tensor-core `gemm_tile`, giving `gemm_mxfp4` and `gemm_mxfp4_ids`. Doubled e2m1 values are exact in f16, with scale 2^(e−128) as ggml.
+  - The 17-byte blocks are 1-aligned, so `ld16_a1` reads 16 bytes in 4 or 5 aligned words plus a funnel shift, never past the block.
+  - `attention_tc_impl` gains:
+    - hd 64 (`attention_tc64`, Q as hi+lo).
+    - A window mask, plus a tile-loop start at the block's first visible tile, so windowed layers skip the rest.
+    - Sinks, folded into split 0's (m, l, o): one fold, so `attn_merge` is unchanged.
+  - Prefill uses it for hd 64/128/256 with any sinks/window. Decode keeps attention_dec (hd 128/256, no sinks/window) or the generic kernel.
+- **Kernel times per 4.8K-token prefill:**
+  - The MoE went from 20.0 s to 1.6 s.
+  - Attention went from 6.4 s to 0.17 s (tc64), plus 0.26 s of decode-path generic attention.
+  - The request went from 28.8 s to 4.4 s.
+- **New gate:** `phase13 gpu_long_prefill_matches_cpu_reference`. The oracle cases (~110 tokens) never reach the window, tile skipping or a split. This gate runs an 1100-token prefill and a 16-token follow-up against the f32 CPU reference.
+  - Clean: p50 0.0008, p99 0.10, mean 0.005.
+  - Gate: p50 ≤ 0.02, p99 ≤ 0.3, mean ≤ 0.02.
+  - These mutations go red:
+    - No window mask: mean 0.27.
+    - Tile start one tile late: mean 0.14.
+    - Sinks folded into every split: p99 0.79, mean 0.035. This one passed the first draft of the gate (mean ≤ 0.1), so the gate was tightened before commit.
+    - No sinks: mean 5.0.
+  - MXFP4 mutations go red on phase13 gpu_matches_oracle: high-nibble pair swapped (65/160), the shift from p & 1 instead of p & 3 (100/160), and the 5th word dropped (9/160).
+- **Gates:** phase13 0/160 (mean 0.2325 against 0.2324 before); phase15 and phase3 are unchanged.
+- Full regression (18 suites, all except phase11b, plus lib; phase13 now 7 tests): green.
+
+**bench.py** (eomoe, 2 loads × 3 runs, 16K-char prompt):
+
+| Model | Prefill (tok/s) | Decode (tok/s) |
+|---|---|---|
+| gpt-oss-20b | 1692.4 (1677–1704) | 32.5 |
+| GLM-4.7-Flash | 363.4 (362–365), not yet worked | 35.5 |
+
+- gpt-oss and GLM have no llama.cpp or Strata baseline yet. The sweep (llama-server GPU configs, fenced by bench.py) was blocked by this session's permission classifier while unattended, so it needs the user's OK.
+- gpt-oss decode (32.5) has not been tuned. The decode attention for sinks/window is the generic kernel.

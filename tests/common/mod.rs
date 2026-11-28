@@ -55,7 +55,7 @@ pub const GLM_FLOOR_MEAN: f64 = 0.1795;
 pub const QWEN36_TIE: f32 = 0.1;
 pub const QWEN36_FLOOR_MEAN: f64 = 0.1453;
 
-fn log_softmax(l: &[f32]) -> Vec<f32> {
+pub fn log_softmax(l: &[f32]) -> Vec<f32> {
     let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let lse = m + l.iter().map(|x| ((x - m) as f64).exp()).sum::<f64>().ln() as f32;
     l.iter().map(|x| x - lse).collect()

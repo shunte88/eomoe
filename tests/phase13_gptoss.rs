@@ -111,3 +111,34 @@ fn cpu_reference_matches_oracle() {
     let mut m = gptoss::CpuModel::new(Gguf::open(gptoss_path()).unwrap()).unwrap();
     common::greedy_floor_gate(&mut m, "greedy_gpt-oss.json", common::GPTOSS_TIE, common::GPTOSS_FLOOR_MEAN);
 }
+
+/// The oracle cases are ~110 tokens, under one 128-position window, so attention there never
+/// masks by window, skips tiles or splits. Against the f32 CPU reference: an 1100-token prefill
+/// (tensor-core attention in ubatches; windowed layers skip whole tiles, full layers split) and a
+/// 16-token follow-up (split-K, the sinks folded into split 0).
+#[test]
+#[ignore = "needs the gpt-oss-20b model file and a CUDA GPU (CPU reference, minutes)"]
+fn gpu_long_prefill_matches_cpu_reference() {
+    const N: usize = 1100;
+    const FOLLOW: usize = 16;
+    let g = Gguf::open(gptoss_path()).unwrap();
+    let all = Tokenizer::from_gguf(&g).unwrap().encode(&std::fs::read_to_string("tests/golden/long_prompt.txt").unwrap(), false);
+    let mut c = gptoss::CpuModel::new(Gguf::open(gptoss_path()).unwrap()).unwrap();
+    let mut m = GpuModel::new(g, 4096).unwrap();
+    let nv = m.n_vocab();
+    // |dlogprob| on the CPU's top 5 of every position.
+    let mut d = vec![];
+    for toks in [&all[..N], &all[N..N + FOLLOW]] {
+        for (ra, rb) in c.forward(toks).chunks_exact(nv).zip(m.forward(toks).chunks_exact(nv)) {
+            let (la, lb) = (common::log_softmax(ra), common::log_softmax(rb));
+            let mut idx: Vec<usize> = (0..nv).collect();
+            idx.select_nth_unstable_by(4, |x, y| la[*y].total_cmp(&la[*x]));
+            d.extend(idx[..5].iter().map(|&i| (la[i] - lb[i]).abs()));
+        }
+    }
+    d.sort_by(f32::total_cmp);
+    let (p50, p99, mean) = (d[d.len() / 2], d[d.len() * 99 / 100], d.iter().sum::<f32>() / d.len() as f32);
+    println!("gpt-oss long prefill GPU vs CPU: p50 {p50:.5}, p99 {p99:.4}, mean {mean:.5}, max {:.4}", d[d.len() - 1]);
+    // Clean: p50 0.0008, p99 0.10, mean 0.005; sinks folded into every split: p99 0.79, mean 0.035.
+    assert!(p50 <= 0.02 && p99 <= 0.3 && mean <= 0.02, "p50 {p50}, p99 {p99}, mean {mean}");
+}

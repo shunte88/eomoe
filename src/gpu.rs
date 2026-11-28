@@ -108,6 +108,8 @@ struct Kernels {
     mm_mxfp4_t8: CudaFunction,
     mm_mxfp4_ids: CudaFunction,
     mm_mxfp4_ids_t8: CudaFunction,
+    gemm_mxfp4: CudaFunction,
+    gemm_mxfp4_ids: CudaFunction,
     rmsnorm: CudaFunction,
     qk_norm_rope: CudaFunction,
     attention: CudaFunction,
@@ -115,6 +117,7 @@ struct Kernels {
     attention_dec256: CudaFunction,
     attention_tc: CudaFunction,
     attention_tc256: CudaFunction,
+    attention_tc64: CudaFunction,
     attn_merge: CudaFunction,
     attention_mla: CudaFunction,
     rmsnorm_strided: CudaFunction,
@@ -333,6 +336,8 @@ impl GpuModel {
             mm_mxfp4_t8: f("mm_mxfp4_t8")?,
             mm_mxfp4_ids: f("mm_mxfp4_ids")?,
             mm_mxfp4_ids_t8: f("mm_mxfp4_ids_t8")?,
+            gemm_mxfp4: f("gemm_mxfp4")?,
+            gemm_mxfp4_ids: f("gemm_mxfp4_ids")?,
             rmsnorm: f("rmsnorm")?,
             qk_norm_rope: f("qk_norm_rope")?,
             attention: f("attention")?,
@@ -340,6 +345,7 @@ impl GpuModel {
             attention_dec256: f("attention_dec256")?,
             attention_tc: f("attention_tc")?,
             attention_tc256: f("attention_tc256")?,
+            attention_tc64: f("attention_tc64")?,
             attn_merge: f("attn_merge")?,
             attention_mla: f("attention_mla")?,
             rmsnorm_strided: f("rmsnorm_strided")?,
@@ -637,15 +643,15 @@ impl GpuModel {
             (GgmlType::Q6_K, ..GEMM_MIN) => (&self.k.mm_q6_k_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q4_K, _) => (&self.k.gemm_q4_k, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
             (GgmlType::Q6_K, _) => (&self.k.gemm_q6_k, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
-            // ponytail: no tensor-core GEMM for MXFP4 yet; its prefill runs the 8-token tiles.
             (GgmlType::Q8_0, 1) => (&self.k.mm_q8_0, m.n_rows.div_ceil(4), 1),
             (GgmlType::MXFP4, 1) => (&self.k.mm_mxfp4, m.n_rows.div_ceil(4), 1),
             (GgmlType::Q8_0, ..GEMM_MIN) => (&self.k.mm_q8_0_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q8_0, _) => (&self.k.gemm_q8_0, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
-            (GgmlType::MXFP4, _) => (&self.k.mm_mxfp4_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
+            (GgmlType::MXFP4, ..GEMM_MIN) => (&self.k.mm_mxfp4_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
+            (GgmlType::MXFP4, _) => (&self.k.gemm_mxfp4, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
             (t, _) => unreachable!("checked at load: {t:?}"),
         };
-        let bs = if ntok >= GEMM_MIN && m.ty != GgmlType::MXFP4 { 256 } else { 128 }; // gemm_*: 256 threads
+        let bs = if ntok >= GEMM_MIN { 256 } else { 128 }; // gemm_*: 256 threads
         launch!(self, f, (gx as u32, gy as u32, 1), bs, [p, rb, k, x, y, n, ti]);
     }
 
@@ -665,7 +671,8 @@ impl GpuModel {
             (GgmlType::Q8_0, ..4) => (&self.k.mm_q8_0_ids, n_rows.div_ceil(4), ntok),
             (GgmlType::MXFP4, ..4) => (&self.k.mm_mxfp4_ids, n_rows.div_ceil(4), ntok),
             (GgmlType::Q8_0, _) => (&self.k.mm_q8_0_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
-            (GgmlType::MXFP4, _) => (&self.k.mm_mxfp4_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
+            (GgmlType::MXFP4, ..GEMM_MIN) => (&self.k.mm_mxfp4_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
+            (GgmlType::MXFP4, _) => (&self.k.gemm_mxfp4_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
             (t, _) => unreachable!("checked at load: {t:?}"),
         };
         let (rb, k, n, ti) = (row_bytes as u64, k as i32, n_rows as i32, ntok as i32);
@@ -989,19 +996,33 @@ impl GpuModel {
                   }
                   let gq = nh / nkv;
                   let small = tc <= 4;
-                  if (hd == 128 || hd == 256) && 8 % gq == 0 && l.sinks == 0 && l.window == 0 {
+                  // Prefill: tensor cores for hd 64/128/256 (sinks and window too); decode: the
+                  // dec kernels for hd 128/256 without them.
+                  let tc_ok = !small && matches!(hd, 64 | 128 | 256) && 64 % gq == 0;
+                  let dec_ok = small && (hd == 128 || hd == 256) && 8 % gq == 0 && l.sinks == 0 && l.window == 0;
+                  if tc_ok || dec_ok {
                     // Decode (<= 4 tokens): attention_dec, one row per warp. Prefill: tensor-core
                     // attention_tc. Both split the positions when blocks are few, partials in s.gu
                     // (idle during attention).
                     let cap = self.gu_len / (tc * nh * (hd + 2));
-                    let (tcf, decf) = if hd == 128 { (&self.k.attention_tc, &self.k.attention_dec) } else { (&self.k.attention_tc256, &self.k.attention_dec256) };
+                    let (tcf, decf) = match hd {
+                        64 => (&self.k.attention_tc64, &self.k.attention_dec),
+                        128 => (&self.k.attention_tc, &self.k.attention_dec),
+                        _ => (&self.k.attention_tc256, &self.k.attention_dec256),
+                    };
                     let (f, gy, bs) = if small { (decf, (tc * gq).div_ceil(8), 256) }
                         else { (tcf, (tc * gq).div_ceil(64), 128) };
                     // Fill the GPU: split positions until ~240 blocks (decode: every ATT_SPLIT).
                     let want = if small { usize::MAX } else { (240 / (nkv * gy)).max(1) };
-                    let sk = (pos + tc).div_ceil(if small { ATT_SPLIT } else { 512 }).min(want).min(cap).max(1);
-                    let (part, ski) = (s.gu, sk as i32);
-                    launch!(self, *f, (nkv as u32, gy as u32, sk as u32), bs, [q, kc, vc, pt, attn, nhi, nkvi, pos0, ti, scale, part]);
+                    // A windowed block sees at most window + its 64 rows' positions.
+                    let vis = if l.window > 0 { (pos + tc).min(l.window as usize + 64) } else { pos + tc };
+                    let sk = vis.div_ceil(if small { ATT_SPLIT } else { 512 }).min(want).min(cap).max(1);
+                    let (part, ski, sinks, win) = (s.gu, sk as i32, l.sinks, l.window);
+                    if small {
+                        launch!(self, *f, (nkv as u32, gy as u32, sk as u32), bs, [q, kc, vc, pt, attn, nhi, nkvi, pos0, ti, scale, part]);
+                    } else {
+                        launch!(self, *f, (nkv as u32, gy as u32, sk as u32), bs, [q, kc, vc, pt, attn, nhi, nkvi, pos0, ti, scale, part, sinks, win]);
+                    }
                     if sk > 1 {
                         let rows = (tc * nh) as i32;
                         launch!(self, self.k.attn_merge, ((tc * nh) as u32, 1, 1), hd as u32, [part, attn, rows, ski]);

@@ -363,6 +363,37 @@ __device__ __forceinline__ void ld32_a2(const uint8_t* p, unsigned* v) {
     }
 }
 
+// 16 bytes from any p as 4 words: 4 or 5 aligned 32-bit loads, never past p + 16.
+__device__ __forceinline__ void ld16_a1(const uint8_t* p, unsigned* v) {
+    const unsigned* a = (const unsigned*)((size_t)p & ~(size_t)3);
+    const int sh = 8 * ((size_t)p & 3);
+    const unsigned w[5] = {a[0], a[1], a[2], a[3], sh ? a[4] : 0u};
+#pragma unroll
+    for (int l = 0; l < 4; l++) v[l] = __funnelshift_r(w[l], w[l + 1], sh);
+}
+
+// Doubled e2m1 nibble (0 1 2 3 4 6 8 12, sign bit 3), as dot_mxfp4.
+__device__ __forceinline__ float e2m1x2(unsigned q) {
+    const int m = q & 7, v = m < 4 ? m : m < 6 ? 2 * m - 4 : 4 * m - 16;
+    return (float)(q & 8 ? -v : v);
+}
+
+// MXFP4: chunk j is block j (17 bytes, see dot_mxfp4); doubled e2m1 is exact in f16.
+__device__ __forceinline__ void qdeq32_mxfp4(const uint8_t* row, int j, uint32_t* q, float* sc, float* mn) {
+    const uint8_t* b = row + j * 17;
+    const unsigned e = b[0];
+    sc[0] = sc[1] = __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+    mn[0] = mn[1] = 0.0f;
+    unsigned v[4];
+    ld16_a1(b + 1, v);
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const unsigned u = v[i >> 1] >> (16 * (i & 1));  // qs[2i], qs[2i + 1]
+        q[i] = h2u(e2m1x2(u & 15), e2m1x2((u >> 8) & 15));
+        q[i + 8] = h2u(e2m1x2((u >> 4) & 15), e2m1x2((u >> 12) & 15));
+    }
+}
+
 // Q8_0: chunk j is block j (34 bytes: f16 d, int8 qs[32]), 2-byte aligned; int8 is exact in f16.
 __device__ __forceinline__ void qdeq32_q8_0(const uint8_t* row, int j, uint32_t* q, float* sc, float* mn) {
     const uint8_t* b = row + j * 34;
@@ -547,6 +578,7 @@ __device__ __forceinline__ void gemm_store(float* y, int n_rows, int r0, int t0,
 GEMM_QUANT(q4_k, true)
 GEMM_QUANT(q6_k, false)
 GEMM_QUANT(q8_0, true)
+GEMM_QUANT(mxfp4, true)
 
 // Row-wise RMSNorm, y may alias x. grid rows.
 __device__ __forceinline__ void rmsnorm_row(float* yr, const float* xr, const float* w, int n, float eps) {
@@ -764,12 +796,16 @@ extern "C" __global__ void __launch_bounds__(256) attention_dec256(const float* 
 // registers: thread (g = lane/4, tq = lane%4) holds rows g and g+8, columns 8n + 2tq + {0,1}.
 // Q and P are fed as f16 hi + lo pairs (two mmas each): ~f32 accuracy; K and V are exact f16.
 // HD 128: Q as f16 hi + lo, K tiles of 64. HD 256 (qwen35): Q plain f16 (as llama.cpp's FA) and K
-// tiles of 32, so Q, the output and the scores fit in registers. Requires 64 % G == 0.
+// tiles of 32, so Q, the output and the scores fit in registers. HD 64 (gpt-oss): as 128.
+// Requires 64 % G == 0. window > 0: position p is visible from t only if p > t - window (tiles
+// wholly before the block's first visible position are skipped). sinks (may be null): per-head
+// logit added to the softmax denominator, folded into split 0's state.
 // grid (nkv, ceil(T*G/64), S), block 128. Split-K as above, partials (m, l, acc[HD]) HD + 2 apart.
 template <int HD, int KT>
 __device__ __forceinline__ void attention_tc_impl(const float* q, const __half* kc, const __half* vc, const int* pt, float* out,
-                                                  int nh, int nkv, int n_past, int T, float scale, float* part) {
-    constexpr bool LO = HD == 128;
+                                                  int nh, int nkv, int n_past, int T, float scale, float* part,
+                                                  const float* sinks, int window) {
+    constexpr bool LO = HD <= 128;
     constexpr int NK = HD / 16, NO = HD / 8, NS = KT / 8;
     __shared__ __align__(16) __half sk[KT][HD + 8];
     __shared__ __align__(16) __half svt[HD][KT + 8];
@@ -804,8 +840,9 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const __half* 
     for (int n = 0; n < NO; n++) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
     const int n_pos = n_past + min(t0 + QT, T);
-    const int span = (n_pos + KT * gridDim.z - 1) / (KT * gridDim.z) * KT;
-    const int pb = blockIdx.z * span, pe = min(n_pos, pb + span);
+    const int lo = window > 0 ? max(0, n_past + t0 + 1 - window) / KT * KT : 0;
+    const int span = (n_pos - lo + KT * gridDim.z - 1) / (KT * gridDim.z) * KT;
+    const int pb = lo + blockIdx.z * span, pe = min(n_pos, pb + span);
     for (int p0 = pb; p0 < pe; p0 += KT) {
         __syncthreads();  // previous tile consumed
         for (int i = threadIdx.x; i < KT * (HD / 8); i += 128) {
@@ -838,7 +875,7 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const __half* 
         for (int n = 0; n < NS; n++)
             for (int e = 0; e < 4; e++) {
                 const int r = e >> 1, p = p0 + 8 * n + 2 * tq + (e & 1);
-                const float v = p <= tr[r] ? sc[n][e] * scale : -INFINITY;
+                const float v = p <= tr[r] && (window <= 0 || p > tr[r] - window) ? sc[n][e] * scale : -INFINITY;
                 sc[n][e] = v;
                 mx[r] = fmaxf(mx[r], v);
             }
@@ -885,6 +922,12 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const __half* 
         const int r = rr[i], t = t0 + r / G;
         if (t >= T) continue;
         const size_t row = (size_t)t * nh + hk * G + r % G;
+        if (sinks && blockIdx.z == 0) {
+            const float sk = sinks[hk * G + r % G], mn = fmaxf(m[i], sk), c = m[i] == -INFINITY ? 0.0f : expf(m[i] - mn);
+            l[i] = l[i] * c + expf(sk - mn);
+            m[i] = mn;
+            for (int n = 0; n < NO; n++) { o[n][2 * i] *= c; o[n][2 * i + 1] *= c; }
+        }
         if (gridDim.z > 1) {
             float* pp = part + ((size_t)blockIdx.z * T * nh + row) * (HD + 2);
             if (tq == 0) { pp[0] = m[i]; pp[1] = l[i]; }
@@ -896,12 +939,19 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const __half* 
     }
 }
 extern "C" __global__ void __launch_bounds__(128) attention_tc(const float* q, const __half* kc, const __half* vc, const int* pt, float* out,
-                                                              int nh, int nkv, int n_past, int T, float scale, float* part) {
-    attention_tc_impl<128, 64>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part);
+                                                              int nh, int nkv, int n_past, int T, float scale, float* part,
+                                                              const float* sinks, int window) {
+    attention_tc_impl<128, 64>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);
+}
+extern "C" __global__ void __launch_bounds__(128) attention_tc64(const float* q, const __half* kc, const __half* vc, const int* pt, float* out,
+                                                                int nh, int nkv, int n_past, int T, float scale, float* part,
+                                                                const float* sinks, int window) {
+    attention_tc_impl<64, 64>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);
 }
 extern "C" __global__ void __launch_bounds__(128) attention_tc256(const float* q, const __half* kc, const __half* vc, const int* pt, float* out,
-                                                                 int nh, int nkv, int n_past, int T, float scale, float* part) {
-    attention_tc_impl<256, 32>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part);
+                                                                 int nh, int nkv, int n_past, int T, float scale, float* part,
+                                                                 const float* sinks, int window) {
+    attention_tc_impl<256, 32>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);
 }
 
 // Combine split-K partials (m, l, acc[hd]) of attention_dec / attention_tc / attention_mla.
