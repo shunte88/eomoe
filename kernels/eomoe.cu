@@ -419,6 +419,13 @@ __device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long r
             if ((i & 3) == 0) xs[t][(i >> 2) & 1] = sum;
         }
         __syncthreads();
+        // Prefetch step j+1 into L1 so its loads overlap this step's mmas.
+        if (j + 1 < k / 32) {
+            if ((WN == 1 || tid < GB_R) && r0 + (tid & 127) < n_rows)
+                asm volatile("prefetch.global.L1 [%0];" ::"l"(w + (size_t)(r0 + (tid & 127)) * row_bytes + (size_t)(j + 1) * row_bytes / (k / 32)));
+            if ((WN == 1 || tid >= GB_R) && (tid & 127) >= ts && (tid & 127) < te && (tid & 127) < NT)
+                asm volatile("prefetch.global.L1 [%0];" ::"l"(x + (size_t)(t0 + (tid & 127)) * k + 32 * (j + 1)));
+        }
         // Q4_K's scale covers all 32 (PER32: one fold per 32); Q6_K's changes every 16.
         uint32_t a[2][2][4];
         float sc[2][2][2], mn[2][2][2];

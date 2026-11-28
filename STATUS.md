@@ -1351,3 +1351,24 @@ Qwen3.6 decode now passes Strata (63) and tuned llama.cpp (49.9). Its prefill (8
 | Qwen3-Coder | 1006.7 (973–1024) | 58.7 |
 
 Qwen3.6 prefill against Strata's 1308 is still the gap. Remaining kernel time per 5K-token prefill: gemm_q8_0 1876 ms, gemm_q4_k_ids 1238 ms, gated_delta 266 ms, attention_tc256 222 ms, moe_combine 193 ms.
+
+## 15e-speed (5): L1 prefetch in the GEMM loop — Qwen3.6 986 → 1035, Coder 1007 → 1051 tok/s (2026-11-28)
+- **What changed:** after each K-step's staging sync, every staging thread issues `prefetch.global.L1` for its row's (or token's) next 32-element chunk, so those loads land during the current step's MMAs.
+- **Per 5K-token prefill:**
+  - gemm_q8_0: 1876 → 1657 ms
+  - gemm_q4_k: 1064 → 911 ms
+  - gemm_q6_k_ids: 529 → 458 ms
+  - gemm_q4_k_ids: unchanged
+- Prefetching 2 steps ahead gave the same result, so 1 step is kept.
+- **Gates:**
+  - phase15: 0/109 (prefill mean 0.1366, decode 0.1332).
+  - phase13: 0/160.
+  - phase14, phase6, phase5 and the rest of the regression: green.
+  - No mutation test: a prefetch hint cannot change output.
+
+**bench.py** (eomoe, 2 loads × 3 runs, 16K-char prompt):
+
+| Model | Prefill (tok/s) | Decode (tok/s) |
+|---|---|---|
+| Qwen3.6 | 1034.8 (991–1060) | 66.8 |
+| Qwen3-Coder | 1050.5 (1007–1071) | 59.2 |
