@@ -1727,6 +1727,10 @@ At 128K the server uses 7315 MiB VRAM (expert cache 2080 MiB, 1233 slots).
 | 1 | hidden tests PASS | 882 s | 14 |
 | 2 | hidden tests PASS | 238 s | 11 |
 | 3 | hidden tests PASS, 0 fix rounds | 1237 s | 24 |
+| 4 | hidden tests PASS, 0 fix rounds | 2002 s | 61 |
+| 5 | hidden tests PASS, 0 fix rounds | 920 s | 30 |
+
+- **All 5 stages PASS, 88 min total (5279 s), 138 requests.** The context reached 96.1K tokens in one session. The model's own suite grew to 256 tests.
 
 - Prompt-cache hits were 95–99%. Decode ran at 36–40 tok/s at about 60K context. The cgroup peaked at 17.7 GB, with no OOM.
 - Stage 3 had one reply that thought for 32000 tokens (117K chars, "OK, writing the code now." ×23) and hit Claude Code's max_tokens. That is over-deliberation, not a token loop. The session still recovered.

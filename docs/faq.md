@@ -54,13 +54,15 @@ These models do well on bounded tasks: read a file, find a bug, edit, run a test
 - The first turn reads Claude Code's ~19K-token prompt in about 16 s.
 - Follow-up turns resume from the prompt cache in 0.4–2 s.
 - Decode runs at 48–55 tok/s.
+- **88-minute soak (2026-11-29):** a single Claude Code session ran at 128K context and built a 5-stage calculator from specs. Every stage passed hidden unit tests on the first try, and the context grew to 96K tokens.
+  - At 96K context, follow-up turns start in 0.3–0.6 s and decode runs at about 34 tok/s.
+- Thinking is capped at 8192 tokens by default (`--reasoning-budget`). Uncapped, Qwen3.6 once thought for 32K tokens in one reply.
 
 **Known limits:**
 - **Context headroom.** The default context is 32K tokens, and Claude Code's own prompt takes about 19K of it. That leaves roughly 13K for the work itself.
   - Claude Code compacts its context when it runs out. Each compaction costs a summary plus a fresh prompt read, and loses detail.
-  - Raise it with `--ctx-size`. Larger defaults and benchmarks at 64K and 128K are the next step.
-- **Long-session soak.** The stress test runs minutes, not hours. A multi-hour Claude Code session has not been run yet.
-- **Long-context speed** is measured only up to about 21K tokens.
+  - Raise it with `--ctx-size 131072` for long sessions. That fits on an 8 GB card for Qwen3.6, and the expert cache shrinks to make room.
+- **Long-context speed** at 115K prompt tokens (128K context): 625 tok/s prefill and 38 tok/s decode. At 57K: 910 / 49.
 - **Model quality** is the real ceiling for long autonomous jobs.
 
 ## FP8 models?
