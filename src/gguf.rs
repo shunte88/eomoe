@@ -62,8 +62,10 @@ pub struct TensorInfo {
     /// ggml order: dims[0] is the contiguous (row) dimension.
     pub dims: Vec<u64>,
     pub ty: GgmlType,
-    /// Absolute byte offset into the file.
+    /// Absolute byte offset into its shard file.
     pub offset: usize,
+    /// Shard holding the data (0 unless the model is a split GGUF).
+    pub file: usize,
     pub size: usize,
 }
 
@@ -75,7 +77,7 @@ impl TensorInfo {
 }
 
 pub struct Gguf {
-    mmap: Mmap,
+    mmaps: Vec<Mmap>,
     pub version: u32,
     pub meta: HashMap<String, Value>,
     pub tensors: Vec<TensorInfo>,
@@ -140,64 +142,32 @@ impl<'a> Reader<'a> {
 }
 
 impl Gguf {
+    /// Opens a GGUF; for a split one (NAME-00001-of-0000N.gguf, any shard given) every shard,
+    /// with metadata from the first.
     pub fn open(path: impl AsRef<Path>) -> Res<Self> {
         let path = path.as_ref();
-        let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        // SAFETY: the model file is treated as read-only for the life of the process.
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap {}: {e}", path.display()))?;
-
-        let mut r = Reader { b: &mmap, pos: 0 };
-        if r.take(4)? != b"GGUF" {
-            return Err(format!("{}: not a GGUF file", path.display()));
-        }
-        let version = r.u32()?;
-        if !(2..=3).contains(&version) {
-            return Err(format!("unsupported GGUF version {version}"));
-        }
-        let n_tensors = r.u64()? as usize;
-        let n_kv = r.u64()? as usize;
-
-        let mut meta = HashMap::new();
-        for _ in 0..n_kv {
-            let k = r.str()?;
-            let ty = r.u32()?;
-            meta.insert(k, r.value(ty)?);
-        }
-
-        let mut raw = Vec::with_capacity(n_tensors);
-        for _ in 0..n_tensors {
-            let name = r.str()?;
-            let nd = r.u32()? as usize;
-            let dims = (0..nd).map(|_| r.u64()).collect::<Res<Vec<_>>>()?;
-            let tid = r.u32()?;
-            let ty = GgmlType::from_id(tid).ok_or_else(|| format!("{name}: unsupported ggml type {tid}"))?;
-            raw.push((name, dims, ty, r.u64()?));
-        }
-
-        let align = match meta.get("general.alignment") {
-            Some(Value::U64(a)) => *a as usize,
-            _ => 32,
+        let (mmap, version, mut meta, mut tensors) = shard(path, 0)?;
+        let n = match meta.get("split.count") {
+            Some(Value::U64(n)) => *n as usize,
+            _ => 1,
         };
-        let base = r.pos.div_ceil(align) * align;
-
-        let mut tensors = Vec::with_capacity(n_tensors);
-        let mut index = HashMap::with_capacity(n_tensors);
-        for (name, dims, ty, off) in raw {
-            let (be, bb) = ty.block();
-            let n: u64 = dims.iter().product();
-            if dims[0] % be != 0 {
-                return Err(format!("{name}: row {} not a multiple of block {be}", dims[0]));
+        let mut mmaps = vec![mmap];
+        if n > 1 {
+            let name = path.file_name().and_then(|f| f.to_str()).unwrap_or_default();
+            let tail = format!("-of-{n:05}.gguf");
+            let stem = name.strip_suffix(&tail).and_then(|s| s.rsplit_once('-')).map(|(stem, _)| stem);
+            let stem = stem.ok_or_else(|| format!("{}: split GGUF not named NAME-00001{tail}", path.display()))?;
+            let at = |i: usize| path.with_file_name(format!("{stem}-{i:05}{tail}"));
+            let (m0, _, meta0, t0) = shard(&at(1), 0)?;
+            (mmaps, meta, tensors) = (vec![m0], meta0, t0);
+            for i in 2..=n {
+                let (m, _, _, t) = shard(&at(i), i - 1)?;
+                mmaps.push(m);
+                tensors.extend(t);
             }
-            let size = (n / be * bb) as usize;
-            let offset = base + off as usize;
-            if offset + size > mmap.len() {
-                return Err(format!("{name}: data past end of file"));
-            }
-            index.insert(name.clone(), tensors.len());
-            tensors.push(TensorInfo { name, dims, ty, offset, size });
         }
-
-        Ok(Self { mmap, version, meta, tensors, index })
+        let index = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
+        Ok(Self { mmaps, version, meta, tensors, index })
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
@@ -205,7 +175,7 @@ impl Gguf {
     }
 
     pub fn data(&self, t: &TensorInfo) -> &[u8] {
-        &self.mmap[t.offset..t.offset + t.size]
+        &self.mmaps[t.file][t.offset..t.offset + t.size]
     }
 
     /// Raw bytes of row `i`; 3-D tensors (experts) are treated as rows flattened over dims[1..].
@@ -252,4 +222,63 @@ impl Gguf {
             _ => None,
         }
     }
+}
+
+/// One GGUF file: its mapping, version, metadata and tensors (tagged with shard `file`).
+type Shard = (Mmap, u32, HashMap<String, Value>, Vec<TensorInfo>);
+
+fn shard(path: &Path, file: usize) -> Res<Shard> {
+    let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // SAFETY: the model file is treated as read-only for the life of the process.
+    let mmap = unsafe { Mmap::map(&f) }.map_err(|e| format!("mmap {}: {e}", path.display()))?;
+
+    let mut r = Reader { b: &mmap, pos: 0 };
+    if r.take(4)? != b"GGUF" {
+        return Err(format!("{}: not a GGUF file", path.display()));
+    }
+    let version = r.u32()?;
+    if !(2..=3).contains(&version) {
+        return Err(format!("unsupported GGUF version {version}"));
+    }
+    let n_tensors = r.u64()? as usize;
+    let n_kv = r.u64()? as usize;
+
+    let mut meta = HashMap::new();
+    for _ in 0..n_kv {
+        let k = r.str()?;
+        let ty = r.u32()?;
+        meta.insert(k, r.value(ty)?);
+    }
+
+    let mut raw = Vec::with_capacity(n_tensors);
+    for _ in 0..n_tensors {
+        let name = r.str()?;
+        let nd = r.u32()? as usize;
+        let dims = (0..nd).map(|_| r.u64()).collect::<Res<Vec<_>>>()?;
+        let tid = r.u32()?;
+        let ty = GgmlType::from_id(tid).ok_or_else(|| format!("{name}: unsupported ggml type {tid}"))?;
+        raw.push((name, dims, ty, r.u64()?));
+    }
+
+    let align = match meta.get("general.alignment") {
+        Some(Value::U64(a)) => *a as usize,
+        _ => 32,
+    };
+    let base = r.pos.div_ceil(align) * align;
+
+    let mut tensors = Vec::with_capacity(n_tensors);
+    for (name, dims, ty, off) in raw {
+        let (be, bb) = ty.block();
+        let n: u64 = dims.iter().product();
+        if dims[0] % be != 0 {
+            return Err(format!("{name}: row {} not a multiple of block {be}", dims[0]));
+        }
+        let size = (n / be * bb) as usize;
+        let offset = base + off as usize;
+        if offset + size > mmap.len() {
+            return Err(format!("{name}: data past end of file"));
+        }
+        tensors.push(TensorInfo { name, dims, ty, offset, file, size });
+    }
+    Ok((mmap, version, meta, tensors))
 }

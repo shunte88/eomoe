@@ -1700,3 +1700,11 @@ Strata rejects gpt-oss with "unsupported pre-tokenizer 'gpt-4o'" and GLM with "u
   | Codex | fixed `mul`, replied DONE | 18 s | every turn resumed from its checkpoint |
 
   `codex exec` waits on an open stdin, so the smoke closes it with `</dev/null`.
+
+## Split GGUF support (2026-11-29)
+
+`Gguf::open` takes any shard of a llama.cpp split model (`NAME-00001-of-0000N.gguf`) and maps every shard; metadata comes from the first, `TensorInfo.file` picks the shard in `data()`. Official Qwen GGUFs (e.g. Qwen3-Coder-Next) ship split.
+
+- Gate `tests/gguf_split.rs::split_gguf_opens_as_one_model_from_any_shard` (hand-built 2-shard file, opened from either shard; a missing shard names the file): red first (1 tensor of 3), green. Mutation `data()` always reading shard 0: red (out-of-bounds panic).
+- `real_split_model_opens` (ignored, needs the model): Qwen3-Coder-Next Q4_K_M opens as `qwen3next`, 807 tensors = `split.tensors.count`, shards {0,1,2,3}; types F16 48, F32 313, Q4_K 391, Q6_K 55 (all supported).
+- Regressions: lib 40/40, phase1_golden 4/4 with model, clippy clean.
