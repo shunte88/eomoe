@@ -641,7 +641,148 @@ __device__ __forceinline__ void gemm_store(float* y, int yst, int n_rows, int r0
 GEMM_QUANT(q4_k, true)
 GEMM_QUANT(q6_k, false)
 GEMM_QUANT(q8_0, true)
-GEMM_QUANT(mxfp4, true)
+
+// ---- int8 prefill GEMM (MXFP4, Q8_0: weights exact in int8), MMQ-style but with two-level x:
+// per token per 32, x = (254 qh + ql) * d / 254 with d = amax / 127 (qh = rint(x / d), ql the
+// residual in units of d / 254), ~16 bits against the block's amax (one level was 13x the f32
+// error of f16 hi+lo on gpt-oss). Per 16 rows x 8 tokens x 32: p = W.qh (mma.m16n8k32 s8),
+// p *= 254, p += W.ql, acc += p * (weight scale * d / 254). Same block / warp layout as gemm_tile.
+__device__ __forceinline__ void mma16832s8(int* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// 4 e2m1 nibbles (one per byte, 0..15) -> 4 doubled-e2m1 int8.
+__device__ __forceinline__ uint32_t e2m1x2_s8x4(uint32_t b) {
+    const uint32_t s = b & 0x07070707u;
+    const uint32_t sel = (s & 0xF) | ((s >> 4) & 0xF0) | ((s >> 8) & 0xF00) | ((s >> 12) & 0xF000);
+    const uint32_t pos = __byte_perm(0x03020100u, 0x0C080604u, sel);  // 0 1 2 3 4 6 8 12
+    const uint32_t neg = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, sel);  // 0 -1 -2 -3 -4 -6 -8 -12
+    const uint32_t m = ((b >> 3) & 0x01010101u) * 0xFF;
+    return (pos & ~m) | (neg & m);
+}
+// Block j of a row as 32 int8 (8 words, element 4c + i in byte i of word c) and its scale.
+__device__ __forceinline__ void q8deq_mxfp4(const uint8_t* row, int j, uint32_t* q, float* sc) {
+    const uint8_t* b = row + j * 17;
+    const unsigned e = b[0];
+    *sc = __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+    unsigned v[4];
+    ld16_a1(b + 1, v);
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+        q[c] = e2m1x2_s8x4(v[c] & 0x0F0F0F0Fu);
+        q[c + 4] = e2m1x2_s8x4((v[c] >> 4) & 0x0F0F0F0Fu);
+    }
+}
+__device__ __forceinline__ void q8deq_q8_0(const uint8_t* row, int j, uint32_t* q, float* sc) {
+    const uint8_t* b = row + j * 34;
+    *sc = ld_f16(b);
+    ld32_a2(b + 2, q);
+}
+#define G8_KS 12  // words per smem row: 8 + 4 pad keeps fragment loads conflict free
+template <void (*DEQ)(const uint8_t*, int, uint32_t*, float*), int NT, int WN>
+__device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long long row_bytes, int k, const float* x, int xst,
+                                             int n_rows, int r0, int t0, int ts, int te, float (*acc)[(NT / 8 / WN)][4],
+                                             uint32_t (*wq)[G8_KS], float* wsc, uint32_t (*xq)[G8_KS], uint32_t (*xr)[G8_KS], float* xd) {
+    const int tid = threadIdx.x, lane = tid & 31, wr = ((tid >> 5) & 3) * 32, tn = (tid >> 7) * (NT / WN);
+    const int g = lane >> 2, tq = lane & 3;
+    for (int j = 0; j < k / 32; j++) {
+        __syncthreads();
+        if (WN == 1 || tid < GB_R) {
+            uint32_t q[8] = {};
+            float sc = 0.0f;
+            if (r0 + tid < n_rows) DEQ(w + (size_t)(r0 + tid) * row_bytes, j, q, &sc);
+            *(uint4*)&wq[tid][0] = make_uint4(q[0], q[1], q[2], q[3]);
+            *(uint4*)&wq[tid][4] = make_uint4(q[4], q[5], q[6], q[7]);
+            wsc[tid] = sc;
+        }
+        // x: 8 lanes per (token, 32); each quantizes 4 floats with the group's amax.
+        if (WN == 1 || tid >= GB_R)
+            for (int i = tid & 127; i < 8 * NT; i += 128) {
+                const int t = i >> 3, l = i & 7;
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (t >= ts && t < te) v = *(const float4*)&x[(size_t)(t0 + t) * xst + 32 * j + 4 * l];
+                float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffff, am, 1));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffff, am, 2));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffff, am, 4));
+                const float d = am / 127.0f, id = am > 0.0f ? 127.0f / am : 0.0f;
+                const float f[4] = {v.x * id, v.y * id, v.z * id, v.w * id};
+                uint32_t hq = 0, lq = 0;
+#pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    const float h = rintf(f[c]);
+                    hq |= (uint32_t)((int)h & 0xFF) << 8 * c;
+                    lq |= (uint32_t)(__float2int_rn((f[c] - h) * 254.0f) & 0xFF) << 8 * c;
+                }
+                xq[t][l] = hq;
+                xr[t][l] = lq;
+                if (l == 0) xd[t] = d * (1.0f / 254.0f);
+            }
+        __syncthreads();
+        if (j + 1 < k / 32) {
+            if ((WN == 1 || tid < GB_R) && r0 + (tid & 127) < n_rows)
+                asm volatile("prefetch.global.L1 [%0];" ::"l"(w + (size_t)(r0 + (tid & 127)) * row_bytes + (size_t)(j + 1) * row_bytes / (k / 32)));
+            if ((WN == 1 || tid >= GB_R) && (tid & 127) >= ts && (tid & 127) < te && (tid & 127) < NT)
+                asm volatile("prefetch.global.L1 [%0];" ::"l"(x + (size_t)(t0 + (tid & 127)) * xst + 32 * (j + 1)));
+        }
+        uint32_t a[2][4];
+        float sc[2][2];
+#pragma unroll
+        for (int m = 0; m < 2; m++) {
+            const int r = wr + 16 * m + g;
+            a[m][0] = wq[r][tq]; a[m][1] = wq[r + 8][tq]; a[m][2] = wq[r][tq + 4]; a[m][3] = wq[r + 8][tq + 4];
+            sc[m][0] = wsc[r]; sc[m][1] = wsc[r + 8];
+        }
+#pragma unroll
+        for (int n = 0; n < (NT / 8 / WN); n++) {
+            if (tn + 8 * n + 8 <= ts || tn + 8 * n >= te) continue;
+            const int t = tn + 8 * n + g, tc = tn + 8 * n + 2 * tq;
+            const uint32_t b0 = xq[t][tq], b1 = xq[t][tq + 4], r0_ = xr[t][tq], r1_ = xr[t][tq + 4];
+            const float d0 = xd[tc], d1 = xd[tc + 1];
+#pragma unroll
+            for (int m = 0; m < 2; m++) {
+                int p[4] = {0, 0, 0, 0};
+                mma16832s8(p, a[m], b0, b1);
+#pragma unroll
+                for (int c = 0; c < 4; c++) p[c] *= 254;
+                mma16832s8(p, a[m], r0_, r1_);
+                acc[m][n][0] += sc[m][0] * d0 * (float)p[0];
+                acc[m][n][1] += sc[m][0] * d1 * (float)p[1];
+                acc[m][n][2] += sc[m][1] * d0 * (float)p[2];
+                acc[m][n][3] += sc[m][1] * d1 * (float)p[3];
+            }
+        }
+    }
+}
+// gemm8_X / gemm8_X_ids: as gemm_X / gemm_X_ids (same grids and blocks).
+#define GEMM_I8(name)                                                                              \
+    extern "C" __global__ void __launch_bounds__(256) gemm8_##name(const uint8_t* w, unsigned long long row_bytes, int k, \
+                                                                   const float* x, float* y, int n_rows, int T) { \
+        __shared__ __align__(16) uint32_t wq[GB_R][G8_KS], xq[GB_T][G8_KS], xr[GB_T][G8_KS];                        \
+        __shared__ float wsc[GB_R], xd[GB_T];                                                      \
+        const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_T;                                  \
+        float acc[2][GB_T / 16][4] = {};                                                           \
+        gemm_tile_i8<q8deq_##name, GB_T, 2>(w, row_bytes, k, x, k, n_rows, r0, t0, 0, min(GB_T, T - t0), acc, wq, wsc, xq, xr, xd); \
+        gemm_store<GB_T, 2>(y, n_rows, n_rows, r0, t0, T, acc);                                    \
+    }                                                                                              \
+    extern "C" __global__ void __launch_bounds__(128) gemm8_##name##_ids(const unsigned long long* wp, unsigned long long off, \
+                                                                         unsigned long long row_bytes, int k, const float* x, \
+                                                                         float* y, int n_rows, int T) { \
+        __shared__ __align__(16) uint32_t wq[GB_R][G8_KS], xq[GB_TI][G8_KS], xr[GB_TI][G8_KS];                       \
+        __shared__ float wsc[GB_R], xd[GB_TI];                                                     \
+        const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_TI, n = min(GB_TI, T - t0);         \
+        float acc[2][GB_TI / 8][4] = {};                                                           \
+        for (int s = 0; s < n;) {                                                                  \
+            int e = s + 1;                                                                         \
+            while (e < n && wp[t0 + e] == wp[t0 + s]) e++;                                         \
+            gemm_tile_i8<q8deq_##name, GB_TI, 1>((const uint8_t*)(wp[t0 + s] + off), row_bytes, k, x, k, n_rows, r0, t0, s, e, acc, wq, wsc, xq, xr, xd); \
+            s = e;                                                                                 \
+        }                                                                                          \
+        gemm_store<GB_TI, 1>(y, n_rows, n_rows, r0, t0, T, acc);                                   \
+    }
+GEMM_I8(mxfp4)
+GEMM_I8(q8_0)
 
 // Row-wise RMSNorm, y may alias x. grid rows.
 __device__ __forceinline__ void rmsnorm_row(float* yr, const float* xr, const float* w, int n, float eps) {

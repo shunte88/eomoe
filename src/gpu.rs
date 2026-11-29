@@ -108,8 +108,8 @@ struct Kernels {
     mm_mxfp4_t8: CudaFunction,
     mm_mxfp4_ids_r2: CudaFunction,
     mm_mxfp4_ids_t8: CudaFunction,
-    gemm_mxfp4: CudaFunction,
-    gemm_mxfp4_ids: CudaFunction,
+    gemm8_mxfp4: CudaFunction,
+    gemm8_mxfp4_ids: CudaFunction,
     rmsnorm: CudaFunction,
     qk_norm_rope: CudaFunction,
     attention: CudaFunction,
@@ -341,8 +341,8 @@ impl GpuModel {
             mm_mxfp4_t8: f("mm_mxfp4_t8")?,
             mm_mxfp4_ids_r2: f("mm_mxfp4_ids_r2")?,
             mm_mxfp4_ids_t8: f("mm_mxfp4_ids_t8")?,
-            gemm_mxfp4: f("gemm_mxfp4")?,
-            gemm_mxfp4_ids: f("gemm_mxfp4_ids")?,
+            gemm8_mxfp4: f("gemm8_mxfp4")?,
+            gemm8_mxfp4_ids: f("gemm8_mxfp4_ids")?,
             rmsnorm: f("rmsnorm")?,
             qk_norm_rope: f("qk_norm_rope")?,
             attention: f("attention")?,
@@ -658,7 +658,7 @@ impl GpuModel {
             (GgmlType::Q8_0, ..GEMM_MIN) => (&self.k.mm_q8_0_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q8_0, _) => (&self.k.gemm_q8_0, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
             (GgmlType::MXFP4, ..GEMM_MIN) => (&self.k.mm_mxfp4_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
-            (GgmlType::MXFP4, _) => (&self.k.gemm_mxfp4, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
+            (GgmlType::MXFP4, _) => (&self.k.gemm8_mxfp4, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
             (t, _) => unreachable!("checked at load: {t:?}"),
         };
         let bs = if ntok >= GEMM_MIN { 256 } else { 128 }; // gemm_*: 256 threads
@@ -682,7 +682,7 @@ impl GpuModel {
             (GgmlType::MXFP4, ..4) => (&self.k.mm_mxfp4_ids_r2, n_rows.div_ceil(8), ntok),
             (GgmlType::Q8_0, _) => (&self.k.mm_q8_0_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::MXFP4, ..GEMM_MIN) => (&self.k.mm_mxfp4_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
-            (GgmlType::MXFP4, _) => (&self.k.gemm_mxfp4_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
+            (GgmlType::MXFP4, _) => (&self.k.gemm8_mxfp4_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
             (t, _) => unreachable!("checked at load: {t:?}"),
         };
         let (rb, k, n, ti) = (row_bytes as u64, k as i32, n_rows as i32, ntok as i32);

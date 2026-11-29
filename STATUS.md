@@ -1570,6 +1570,29 @@ Qwen3.6 prefill is now 2.4% short of Strata's 1308.
 
 **bench.py** (eomoe, 2 loads × 3 runs, 16K-char prompt): gpt-oss-20b prefill 1710.0 tok/s, decode 51.5 (range 49.0–53.5). Before this work it was 1692 / 32.5.
 
+## 15e-speed (14): gpt-oss prefill 1706 → 1881 tok/s — int8 tensor-core MXFP4 GEMM with two-level int8 activations (2026-11-28)
+
+- **Profile** (nsys, 4782-token prefill): `gemm_mxfp4_ids` took 1610 ms, about 14 TFLOP/s.
+  - It ran 2 f16 mmas per product (x split hi + lo), on f16 tensor cores. int8 mma is about 4× the rate per op on sm_120.
+- **Fix: `gemm8_mxfp4` / `gemm8_mxfp4_ids`** (`mma.m16n8k32.s32.s8.s8`):
+  - **Weights:** e2m1 nibbles are exact int8 (2× the value). They map with two `byte_perm` lookups plus a sign mask (`e2m1x2_s8x4`). The block's e8m0 scale goes to smem.
+  - **Activations:** quantized per (token, 32) in smem, two-level: `qh = rint(x/d)`, `ql = rint((x/d − qh)·254)`, `d = amax/127`. Integer accumulation: `p = W·qh; p *= 254; p += W·ql`. That's about 16 bits relative to the block amax, finer than the old f16 hi + lo.
+  - The old f16 `GEMM_QUANT(mxfp4)` instance is removed.
+- **Single-level int8 x failed:** long-prefill mean 0.054 vs the 0.02 bound (prefill 1975). The two-level version is the fix.
+- **Gates:**
+  - phase13 `gpu_matches_oracle` and `gpu_decode_matches_oracle`: 0/160 each (means 0.2325 and 0.2341; floor 0.2588).
+  - Long prefill: p50 0.00054, p99 0.033, mean 0.0028.
+  - Decode rows: mean 0.0029, max 0.011.
+- **Mutations, all red:**
+  - Residual mma dropped: long mean 0.055.
+  - Residual scale 127 instead of 254: mean 5.0.
+  - Negative e2m1 table entries swapped: 4/160, mean 0.61.
+  - x scale read one token off: 29/160.
+- Full regression (18 suites, all except phase11b, plus lib): green. Clippy clean.
+- `gemm8_q8_0` is instantiated but not wired yet. That's the next candidate: `gemm_q8_0` is 606 ms of gpt-oss prefill, and it also touches the Q8_0 tensors of the Qwen/GLM models.
+
+**bench.py** (eomoe, 2 loads × 3 runs, 16K-char prompt): gpt-oss-20b prefill **1880.7** (1837.1–1902.7), decode 51.4. Tuned llama.cpp's best is 1804.1 / 44.7, so gpt-oss now leads on both.
+
 ## Benchmark: gpt-oss-20b and GLM-4.7-Flash vs tuned llama.cpp (2026-11-28, fe727ca)
 
 Same method as the Qwen sweep above (`tools/bench.py`; llama-server fenced at 18G, `-ngl 99 -fa on -ub 2048 -b 2048`; 16 KB prompt, about 4.8K tokens).
