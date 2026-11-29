@@ -6,6 +6,8 @@
 
 A single-binary Rust server that runs Qwen3-Coder-30B-A3B (Q4_K_M GGUF, a 30B mixture-of-experts model) on one 8 GB GPU. It speaks the same HTTP APIs as llama-server, so Claude Code, Codex and OpenAI clients work unchanged.
 
+NVIDIA GPUs only (CUDA, sm_80 and newer); there is no AMD, Vulkan or ROCm backend. Hardware, coding ability and long-session questions: [docs/faq.md](docs/faq.md).
+
 Experts live in RAM. The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. eomoe replaces the reference llama.cpp setup (`local-code-llm`) and is faster on every measured path (RTX 5060 8 GB; numbers and gates in [STATUS.md](STATUS.md)):
 
 | | llama.cpp oracle | eomoe |
