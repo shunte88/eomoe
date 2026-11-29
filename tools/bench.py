@@ -34,10 +34,11 @@ ap.add_argument("--llama", default=str(HOME / ".local/share/local-code-llm/build
 ap.add_argument("--strata", default=str(HOME / ".local/share/eomoe/bench/rustingstrata/rustingstrata"))
 ap.add_argument("--port", type=int, default=8197)
 ap.add_argument("--out", default="bench.json")
+ap.add_argument("--prompt-file", default=str(ROOT / "tests/golden/long_prompt.txt"), help="source text for long-context runs")
 a = ap.parse_args()
 
 PORT, M = a.port, os.path.expanduser(a.model)
-TEXT = (ROOT / "tests/golden/long_prompt.txt").read_text()[: a.prompt_chars]
+TEXT = Path(a.prompt_file).read_text()[: a.prompt_chars]
 
 
 def configs():

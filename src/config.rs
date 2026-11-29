@@ -37,6 +37,7 @@ pub struct ServerSection {
     pub max_request_mb: Option<usize>,
     pub queue_limit: Option<usize>,
     pub req_timeout: Option<u64>,
+    pub reasoning_budget: Option<i64>,
     pub api_key: Option<String>,
     pub api_key_file: Option<PathBuf>,
     pub ssl_key_file: Option<PathBuf>,
@@ -70,6 +71,8 @@ pub struct ServeSettings {
     pub queue_limit: Option<usize>,
     /// Seconds per request; None: no limit.
     pub req_timeout: Option<u64>,
+    /// Thinking tokens per reply; None: no limit.
+    pub reasoning_budget: Option<usize>,
     /// Empty: no auth.
     pub api_keys: Vec<String>,
     /// (key, cert): serve HTTPS.
@@ -103,6 +106,9 @@ impl EomoeConfig {
             max_request_mb: cli.max_request_mb.or(s.max_request_mb).unwrap_or(32),
             queue_limit: cli.queue_limit.or(s.queue_limit),
             req_timeout: cli.req_timeout.or(s.req_timeout),
+            // ponytail: one budget for every request; a long Qwen3.6 think hit Claude Code's 32K
+            // max_tokens (soak 2026-11-29). Per-request budgets (thinking.budget_tokens) if needed.
+            reasoning_budget: usize::try_from(cli.reasoning_budget.or(s.reasoning_budget).unwrap_or(8192)).ok().filter(|&n| n > 0),
             host: cli.host.clone().or_else(|| s.host.clone()).unwrap_or_else(|| "127.0.0.1".into()),
             port: cli.port.or(s.port).unwrap_or(8080),
             alias: cli.alias.clone().or_else(|| s.alias.clone()).unwrap_or_else(|| "local-code".into()),
@@ -124,7 +130,7 @@ mod tests {
     #[test]
     fn cli_overrides_config_overrides_defaults() {
         let cfg: EomoeConfig = serde_yaml::from_str("model:\n  path: /cfg/model.gguf\n  cache_mib: 2000\nserver:\n  host: 0.0.0.0\n  port: 9000\n").unwrap();
-        let cli = ServeArgs { model: None, host: None, port: Some(7000), ctx_size: None, cache_mib: None, moe_experts: None, parallel: None, cache_ram: None, max_request_mb: None, queue_limit: None, req_timeout: None, alias: None, api_key: None, api_key_file: None, ssl_key_file: None, ssl_cert_file: None };
+        let cli = ServeArgs { model: None, host: None, port: Some(7000), ctx_size: None, cache_mib: None, moe_experts: None, parallel: None, cache_ram: None, max_request_mb: None, queue_limit: None, req_timeout: None, reasoning_budget: None, alias: None, api_key: None, api_key_file: None, ssl_key_file: None, ssl_cert_file: None };
         let s = cfg.resolve_serve(&cli).unwrap();
         assert_eq!(s.model, PathBuf::from("/cfg/model.gguf")); // config
         assert_eq!(s.cache_mib, Some(2000)); // config
@@ -139,7 +145,7 @@ mod tests {
     fn api_keys_from_flag_and_file() {
         let f = std::env::temp_dir().join(format!("eomoe-keys-{}", std::process::id()));
         std::fs::write(&f, "# team keys\nk3\n\nk4\n").unwrap();
-        let cli = ServeArgs { model: None, host: None, port: None, ctx_size: None, cache_mib: None, moe_experts: None, parallel: None, cache_ram: None, max_request_mb: None, queue_limit: None, req_timeout: None, alias: None, api_key: Some("k1,,k2".into()), api_key_file: Some(f.clone()), ssl_key_file: None, ssl_cert_file: Some("c.pem".into()) };
+        let cli = ServeArgs { model: None, host: None, port: None, ctx_size: None, cache_mib: None, moe_experts: None, parallel: None, cache_ram: None, max_request_mb: None, queue_limit: None, req_timeout: None, reasoning_budget: None, alias: None, api_key: Some("k1,,k2".into()), api_key_file: Some(f.clone()), ssl_key_file: None, ssl_cert_file: Some("c.pem".into()) };
         let cfg = EomoeConfig::default();
         assert!(cfg.resolve_serve(&cli).is_err(), "cert without key");
         let cli = ServeArgs { ssl_cert_file: None, ..cli };

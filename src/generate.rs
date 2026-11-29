@@ -16,12 +16,26 @@ pub struct Sampling {
     pub schema: Option<serde_json::Value>,
     /// Added to these tokens' logits before sampling (OpenAI `logit_bias`; -inf bans).
     pub logit_bias: Vec<(u32, f32)>,
+    /// Reasoning budget (llama.cpp --reasoning-budget).
+    pub think: Option<Think>,
+}
+
+/// After `budget` tokens inside `<think>`, emit `close_text` (ending in the `close` token)
+/// instead of sampling.
+#[derive(Clone, Debug)]
+pub struct Think {
+    pub open: u32,
+    pub close: u32,
+    pub budget: usize,
+    pub close_text: Vec<u32>,
+    /// The prompt ends inside `<think>`.
+    pub open_now: bool,
 }
 
 impl Default for Sampling {
     /// llama.cpp's defaults (common/common.h).
     fn default() -> Self {
-        Self { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.05, seed: 0x5eed, schema: None, logit_bias: vec![] }
+        Self { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.05, seed: 0x5eed, schema: None, logit_bias: vec![], think: None }
     }
 }
 
@@ -67,6 +81,9 @@ struct Job {
     /// Output bytes so far, for a schema-constrained request.
     text: Vec<u8>,
     rng: u64,
+    /// Tokens so far inside `<think>` (None: not thinking); tokens to emit unsampled.
+    n_think: Option<usize>,
+    forced: std::collections::VecDeque<u32>,
 }
 
 /// One KV sequence: the tokens it holds, and the request using it (if any).
@@ -148,7 +165,8 @@ impl<E: Engine> Batcher<E> {
             slot.cached.truncate(n);
             if (req.sink)(Event::Started { n_cached: n }) {
                 let rng = req.sampling.seed;
-                slot.job = Some(Job { req, order: self.tick, n_out: 0, pending: None, text: vec![], rng });
+                let n_think = req.sampling.think.as_ref().and_then(|t| t.open_now.then_some(0));
+                slot.job = Some(Job { req, order: self.tick, n_out: 0, pending: None, text: vec![], rng, n_think, forced: Default::default() });
             }
         }
     }
@@ -215,17 +233,35 @@ impl<E: Engine> Batcher<E> {
         if job.n_out >= job.req.max_tokens {
             return self.finish(si, Finish::Length);
         }
-        for &(t, b) in &job.req.sampling.logit_bias {
-            if let Some(l) = logits.get_mut(t as usize) {
-                *l += b;
+        let t = match job.forced.pop_front() {
+            Some(t) => t,
+            None => {
+                for &(t, b) in &job.req.sampling.logit_bias {
+                    if let Some(l) = logits.get_mut(t as usize) {
+                        *l += b;
+                    }
+                }
+                if let Some(sch) = &job.req.sampling.schema {
+                    if !allow_json(logits, sch, &job.text, &self.token_bytes, &self.eog) {
+                        return self.finish(si, Finish::Stop); // no token can continue the JSON
+                    }
+                }
+                sample(logits, &job.req.sampling, &mut job.rng)
             }
+        };
+        if let Some(th) = &job.req.sampling.think {
+            job.n_think = match job.n_think {
+                _ if t == th.open => Some(0),
+                _ if t == th.close => None,
+                Some(n) => {
+                    if n + 1 == th.budget {
+                        job.forced.extend(&th.close_text);
+                    }
+                    Some(n + 1)
+                }
+                None => None,
+            };
         }
-        if let Some(sch) = &job.req.sampling.schema {
-            if !allow_json(logits, sch, &job.text, &self.token_bytes, &self.eog) {
-                return self.finish(si, Finish::Stop); // no token can continue the JSON
-            }
-        }
-        let t = sample(logits, &job.req.sampling, &mut job.rng);
         if job.req.sampling.schema.is_some() && !self.eog.contains(&t) {
             job.text.extend_from_slice(&self.token_bytes[t as usize]);
         }
@@ -614,6 +650,27 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_budget_forces_the_close_of_think() {
+        // Fake emits last+1: <think> = 2, </think> = 6, forced close text [0, </think>].
+        let think = |open_now| Think { open: 2, close: 6, budget: 2, close_text: vec![0, 6], open_now };
+        let mut b = Batcher::new(fake(1), vec![]);
+        let (mut r, seen) = req(&[1], 8);
+        r.sampling.think = Some(think(false));
+        run_all(&mut b, vec![(r, seen.clone())]);
+        assert_eq!(seen.lock().unwrap().0, vec![2, 3, 4, 0, 6, 7, 0, 1], "2 tokens of thinking, then the close");
+        // The prompt ends inside <think> (Qwen3.6's `<think>\n`): its tokens count from the start.
+        let (mut r, seen) = req(&[2], 5);
+        r.sampling.think = Some(Think { budget: 1, ..think(true) });
+        run_all(&mut b, vec![(r, seen.clone())]);
+        assert_eq!(seen.lock().unwrap().0, vec![3, 0, 6, 7, 0]);
+        // Closed by the model within budget: nothing forced afterwards.
+        let (mut r, seen) = req(&[1], 8);
+        r.sampling.think = Some(Think { budget: 4, ..think(false) });
+        run_all(&mut b, vec![(r, seen.clone())]);
+        assert_eq!(seen.lock().unwrap().0, vec![2, 3, 4, 5, 6, 7, 0, 1]);
+    }
+
+    #[test]
     fn concurrent_streams_decode_batched_and_match_solo() {
         let mut b = Batcher::new(fake(2), vec![]);
         let got = run_all(&mut b, vec![req(&[1], 3), req(&[3], 3), req(&[0], 2)]);
@@ -718,7 +775,7 @@ mod tests {
 
     #[test]
     fn sampling_respects_filters() {
-        let s = Sampling { temperature: 1.0, top_k: 2, top_p: 1.0, min_p: 0.0, seed: 1, schema: None, logit_bias: vec![] };
+        let s = Sampling { temperature: 1.0, top_k: 2, top_p: 1.0, min_p: 0.0, seed: 1, schema: None, logit_bias: vec![], think: None };
         let mut rng = 1;
         for _ in 0..200 {
             let t = sample(&mut [5.0, 0.0, 4.9, 4.8], &s, &mut rng);

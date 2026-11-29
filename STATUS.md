@@ -1708,3 +1708,37 @@ Strata rejects gpt-oss with "unsupported pre-tokenizer 'gpt-4o'" and GLM with "u
 - Gate `tests/gguf_split.rs::split_gguf_opens_as_one_model_from_any_shard` (hand-built 2-shard file, opened from either shard; a missing shard names the file): red first (1 tensor of 3), green. Mutation `data()` always reading shard 0: red (out-of-bounds panic).
 - `real_split_model_opens` (ignored, needs the model): Qwen3-Coder-Next Q4_K_M opens as `qwen3next`, 807 tensors = `split.tensors.count`, shards {0,1,2,3}; types F16 48, F32 313, Q4_K 391, Q6_K 55 (all supported).
 - Regressions: lib 40/40, phase1_golden 4/4 with model, clippy clean.
+
+## Long context + reasoning budget (2026-11-29)
+
+**Long-context bench, Qwen3.6-35B-A3B** (`tools/bench.py --prompt-file` on a frozen corpus of repo sources, 3 runs each):
+
+| ctx | prompt tokens | prefill tok/s | decode tok/s |
+|---|---|---|---|
+| 65536 | 57.4K | 909.6 (906.9–911.4) | 48.7 (47.1–50.1) |
+| 131072 | 115.6K | 624.6 (624.3–624.7) | 37.7 (37.1–38.8) |
+
+At 128K the server uses 7315 MiB VRAM (expert cache 2080 MiB, 1233 slots).
+
+**Soak (Claude Code on Qwen3.6, ctx 131072, one `--continue` session, 5-stage calculator spec, hidden unittest suites):**
+
+| stage | result | time | turns |
+|---|---|---|---|
+| 1 | hidden tests PASS | 882 s | 14 |
+| 2 | hidden tests PASS | 238 s | 11 |
+| 3 | hidden tests PASS, 0 fix rounds | 1237 s | 24 |
+
+- Prompt-cache hits were 95–99%. Decode ran at 36–40 tok/s at about 60K context. The cgroup peaked at 17.7 GB, with no OOM.
+- Stage 3 had one reply that thought for 32000 tokens (117K chars, "OK, writing the code now." ×23) and hit Claude Code's max_tokens. That is over-deliberation, not a token loop. The session still recovered.
+
+**Reasoning budget (fix for the runaway):**
+- After N tokens inside `<think>`, the server forces Qwen's early-exit sentence, then `</think>\n\n`, and sampling resumes.
+- It is set by `--reasoning-budget N` (env `LLAMA_ARG_THINK_BUDGET`, config `server.reasoning_budget`). **The default is 8192**; `-1` means no limit.
+- It counts from the prompt when the template leaves `<think>` open, and a natural `</think>` stops the count.
+
+Gates:
+- `generate::tests::reasoning_budget_forces_the_close_of_think`: red first, then green. Mutations `n+2==budget` and "drop the close arm" both go red.
+- `tests/phase17_think_budget.rs`: stub engine with the real Qwen3.6 tokenizer and template, budget 5.
+  - Result: `reasoning_content` = 5 tokens + the early-exit sentence, and `content` follows `</think>`. PASS.
+  - Mutation that drops the server wiring: red.
+- Lib tests 41/41; phase1_golden 4/4, phase8_golden 1/1, phase12_limits 1/1; clippy `--all-targets` clean.

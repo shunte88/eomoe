@@ -8,7 +8,7 @@
 //! Every API is converted to OpenAI chat messages, rendered with the GGUF chat template and run
 //! on one model thread, which owns the engine (CUDA work stays on the thread that created it).
 
-use crate::generate::{Batcher, Event, Finish, Request, Sampling, Utf8Stream};
+use crate::generate::{Batcher, Event, Finish, Request, Sampling, Think, Utf8Stream};
 use crate::qwen3moe::Engine;
 use crate::template::ChatTemplate;
 use crate::tokenizer::Tokenizer;
@@ -55,11 +55,13 @@ pub struct Limits {
     pub queue: Option<usize>,
     /// Wall time from acceptance after which generation stops (finish "length").
     pub timeout: Option<std::time::Duration>,
+    /// Thinking tokens per reply before `</think>` is forced (`--reasoning-budget`).
+    pub think_budget: Option<usize>,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_body: 32 << 20, queue: None, timeout: None }
+        Self { max_body: 32 << 20, queue: None, timeout: None, think_budget: None }
     }
 }
 
@@ -292,7 +294,15 @@ impl App {
         // Reasoning is open when the prompt's last `<think>` is unclosed (GLM ends the prompt with
         // `<think>`, Qwen3.6 with `<think>\n`).
         let think_open = self.think.is_some_and(|(o, c)| prompt.iter().rposition(|&t| t == o).is_some_and(|i| !prompt[i..].contains(&c)));
-        self.jobs.send(request(prompt, chat.max_tokens, chat.sampling, gtx)).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "model thread stopped"))?;
+        let mut sampling = chat.sampling;
+        if let (Some((open, close)), Some(budget)) = (self.think, self.limits.think_budget) {
+            // Qwen's suggested early-exit wording for a thinking budget.
+            let mut close_text = self.tok.encode("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n", false);
+            close_text.push(close);
+            close_text.extend(self.tok.encode("\n\n", false));
+            sampling.think = Some(Think { open, close, budget, close_text, open_now: think_open });
+        }
+        self.jobs.send(request(prompt, chat.max_tokens, sampling, gtx)).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "model thread stopped"))?;
         let app = self.clone();
         let has_tools = chat.tools.as_array().is_some_and(|t| !t.is_empty());
         // Raw prompts (messages Null) are not chat output.
@@ -452,6 +462,7 @@ fn sampling(body: &Value) -> Sampling {
         seed: body["seed"].as_u64().unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64 | 1),
         schema: schema(body),
         logit_bias: logit_bias(&body["logit_bias"]),
+        think: None,
     }
 }
 

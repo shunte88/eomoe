@@ -49,7 +49,7 @@ fn chat(max_tokens: usize) -> String {
 fn request_limits() {
     let g = Gguf::open(model_path()).unwrap();
     let (tok, tpl) = (Tokenizer::from_gguf(&g).unwrap(), ChatTemplate::from_gguf(&g).unwrap());
-    let limits = server::Limits { max_body: 1 << 20, queue: Some(0), timeout: Some(Duration::from_secs(1)) };
+    let limits = server::Limits { max_body: 1 << 20, queue: Some(0), timeout: Some(Duration::from_secs(1)), think_budget: None };
     let app = server::App::new(tok, tpl, "local-code".into(), Value::Null, 0, limits, || Ok(Slow)).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

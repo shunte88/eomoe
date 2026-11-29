@@ -73,6 +73,9 @@ pub struct ServeArgs {
     /// Seconds a request may take, queueing included; then generation stops (finish "length") [config: server.req_timeout, default: no limit]
     #[clap(long, env = "REQ_TIMEOUT")]
     pub req_timeout: Option<u64>,
+    /// Tokens a reply may think (inside `<think>`) before the server closes the thought; -1 no limit [config: server.reasoning_budget, default: 8192]
+    #[clap(long, env = "LLAMA_ARG_THINK_BUDGET", allow_hyphen_values = true)]
+    pub reasoning_budget: Option<i64>,
     /// Model name served to clients [config: server.alias, default: local-code]
     #[clap(long)]
     pub alias: Option<String>,
