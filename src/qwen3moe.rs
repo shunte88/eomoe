@@ -102,6 +102,8 @@ pub struct Qwen35 {
     pub nv: usize,
     pub dk: usize,
     pub d_conv: usize,
+    /// qwen3next (Qwen3-Coder-Next): v head h reads k head h / (nv / nk); qwen35moe: h % nk.
+    pub grouped: bool,
 }
 
 /// MLA widths and the routed experts' weight scale of GLM-4.7-Flash.
@@ -120,7 +122,8 @@ pub struct Glm {
 pub enum Attn {
     Gqa { wq: TensorInfo, wk: TensorInfo, wv: TensorInfo },
     Mla { q_a: TensorInfo, q_a_norm: TensorInfo, q_b: TensorInfo, kv_a: TensorInfo, kv_a_norm: TensorInfo, k_b: TensorInfo, v_b: TensorInfo },
-    Delta { qkv: TensorInfo, z: TensorInfo, beta: TensorInfo, alpha: TensorInfo, dt_bias: TensorInfo, a: TensorInfo, conv: TensorInfo, norm: TensorInfo },
+    /// proj: row pieces of the projection [qkv | z | beta | alpha] (one tensor each in qwen35moe).
+    Delta { proj: Vec<TensorInfo>, dt_bias: TensorInfo, a: TensorInfo, conv: TensorInfo, norm: TensorInfo },
 }
 
 /// A layer's routed experts (3-D gate/up/down tensors).
@@ -165,7 +168,7 @@ pub struct Weights {
 impl Weights {
     pub fn load(g: Gguf) -> Result<Self, String> {
         let arch = g.str("general.architecture").unwrap_or("").to_string();
-        if !["qwen3moe", "gpt-oss", "deepseek2", "qwen35moe"].contains(&arch.as_str()) {
+        if !["qwen3moe", "gpt-oss", "deepseek2", "qwen35moe", "qwen3next"].contains(&arch.as_str()) {
             return Err(format!("unsupported architecture {arch:?}"));
         }
         let oai = arch == "gpt-oss";
@@ -187,8 +190,8 @@ impl Weights {
         } else {
             None
         };
-        let qwen35 = if arch == "qwen35moe" {
-            Some(Qwen35 { nk: u("ssm.group_count")?, nv: u("ssm.time_step_rank")?, dk: u("ssm.state_size")?, d_conv: u("ssm.conv_kernel")? })
+        let qwen35 = if arch == "qwen35moe" || arch == "qwen3next" {
+            Some(Qwen35 { nk: u("ssm.group_count")?, nv: u("ssm.time_step_rank")?, dk: u("ssm.state_size")?, d_conv: u("ssm.conv_kernel")?, grouped: arch == "qwen3next" })
         } else {
             None
         };
@@ -231,10 +234,10 @@ impl Weights {
                     attn_norm: b("attn_norm")?,
                     attn: if delta {
                         Attn::Delta {
-                            qkv: b("attn_qkv")?,
-                            z: b("attn_gate")?,
-                            beta: b("ssm_beta")?,
-                            alpha: b("ssm_alpha")?,
+                            proj: match &hp.qwen35 {
+                                Some(q) if q.grouped => unfuse(&b("ssm_in")?, &b("ssm_ba")?, q),
+                                _ => vec![b("attn_qkv")?, b("attn_gate")?, b("ssm_beta")?, b("ssm_alpha")?],
+                            },
                             dt_bias: bias("ssm_dt")?,
                             a: t(format!("blk.{i}.ssm_a"))?,
                             conv: b("ssm_conv1d")?,
@@ -318,6 +321,18 @@ impl Weights {
 
 /// Indices of the k largest `key`s, largest first, ties to the lower index (as a stable sort):
 /// a partial select, then a sort of the k.
+/// qwen3next fuses the DeltaNet projections per k head: ssm_in rows [q | k | v | z] and ssm_ba
+/// rows [beta | alpha], with nv / nk v heads per k head (llama.cpp qwen3next.cpp build_qkvz).
+/// Returns them as row pieces in qwen35moe's order [q | k | v | z | beta | alpha].
+fn unfuse(qkvz: &TensorInfo, ba: &TensorInfo, q: &Qwen35) -> Vec<TensorInfo> {
+    let (dk, r) = (q.dk, q.nv / q.nk);
+    let piece = |t: &TensorInfo, stride: usize, (o, n): (usize, usize)| (0..q.nk).map(|h| t.rows(h * stride + o, h * stride + o + n)).collect::<Vec<_>>();
+    let g = 2 * dk + 2 * r * dk;
+    let mut v: Vec<TensorInfo> = [(0, dk), (dk, dk), (2 * dk, r * dk), (2 * dk + r * dk, r * dk)].into_iter().flat_map(|p| piece(qkvz, g, p)).collect();
+    v.extend([(0, r), (r, r)].into_iter().flat_map(|p| piece(ba, 2 * r, p)));
+    v
+}
+
 fn top_k(n: usize, k: usize, key: impl Fn(usize) -> f32) -> Vec<usize> {
     let cmp = |a: &usize, b: &usize| key(*b).total_cmp(&key(*a)).then(a.cmp(b));
     let mut idx: Vec<usize> = (0..n).collect();
@@ -397,5 +412,18 @@ mod tests {
         for k in [1, 8, 37, 256] {
             assert_eq!(super::top_k(v.len(), k, |i| v[i]), idx[..k]);
         }
+    }
+
+    #[test]
+    fn unfuse_reorders_qwen3next_rows() {
+        // 2 k heads, 4 v heads, width 1: ssm_in per k head is [q | k | v v | z z], ssm_ba [b b | a a].
+        use crate::gguf::{GgmlType, TensorInfo};
+        let t = |rows: u64| TensorInfo { name: String::new(), dims: vec![1, rows], ty: GgmlType::F32, offset: 0, file: 0, size: rows as usize * 4 };
+        let q = super::Qwen35 { nk: 2, nv: 4, dk: 1, d_conv: 4, grouped: true };
+        let rows = |v: &[TensorInfo]| v.iter().flat_map(|p| p.offset / 4..(p.offset + p.size) / 4).collect::<Vec<_>>();
+        let v = super::unfuse(&t(12), &t(8), &q);
+        // 4 pieces per k head from ssm_in, then 2 from ssm_ba.
+        assert_eq!(rows(&v[..8]), [0, 6, 1, 7, 2, 3, 8, 9, 4, 5, 10, 11]);
+        assert_eq!(rows(&v[8..]), [0, 1, 4, 5, 2, 3, 6, 7]);
     }
 }

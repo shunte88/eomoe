@@ -74,6 +74,12 @@ impl TensorInfo {
         let (be, bb) = self.ty.block();
         (self.dims[0] / be * bb) as usize
     }
+
+    /// Rows [r0, r1) of a 2-D tensor, as a tensor of its own.
+    pub fn rows(&self, r0: usize, r1: usize) -> TensorInfo {
+        let rb = self.row_bytes();
+        TensorInfo { dims: vec![self.dims[0], (r1 - r0) as u64], offset: self.offset + r0 * rb, size: (r1 - r0) * rb, ..self.clone() }
+    }
 }
 
 pub struct Gguf {

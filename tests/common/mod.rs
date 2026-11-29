@@ -55,6 +55,10 @@ pub const GLM_FLOOR_MEAN: f64 = 0.1795;
 pub const QWEN36_TIE: f32 = 0.1;
 pub const QWEN36_FLOOR_MEAN: f64 = 0.1453;
 
+/// Qwen3-Coder-Next (tests/golden/greedy_coder-next.json, 110 steps): llama.cpp's `-fa off` backend
+/// floor (GPU, `-cmoe -nr`) 0/110 flips, top-5 set differs on 27 steps, mean |dlogprob| 0.2137.
+pub const CODER_NEXT_FLOOR_MEAN: f64 = 0.2137;
+
 pub fn log_softmax(l: &[f32]) -> Vec<f32> {
     let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let lse = m + l.iter().map(|x| ((x - m) as f64).exp()).sum::<f64>().ln() as f32;

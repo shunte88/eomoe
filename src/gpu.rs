@@ -397,6 +397,14 @@ impl GpuModel {
         // Upload tensors back to back as one matrix (rows of the same type and length).
         let mut up = |ts: &[&TensorInfo]| -> Result<Mat, String> {
             let t = ts[0];
+            if let ([t], GgmlType::F16, 1) = (ts, t.ty, t.dims.len()) {
+                // An F16 vector (Coder-Next's ffn_gate_inp_shexp): widen to f32.
+                let mut f = vec![0f32; t.dims[0] as usize];
+                crate::quant::dequant_row(t.ty, w.g.data(t), &mut f);
+                let p = alloc(f.len() * F)?;
+                unsafe { result::memcpy_htod_sync(p, &f[..]) }.map_err(err)?;
+                return Ok(Mat { p, ty: GgmlType::F32, row_bytes: f.len() * F, k: f.len(), n_rows: 1 });
+            }
             check_ty(t)?;
             if ts.iter().any(|u| u.ty != t.ty || u.dims[0] != t.dims[0]) {
                 return Err(format!("{}: concatenated tensors differ in type or row length", t.name));
@@ -420,8 +428,8 @@ impl GpuModel {
                     }
                     DAttn::Mla { q_a: up(&[q_a])?, q_a_norm: up(&[q_a_norm])?.p, q_b: up(&[q_b])?, kv_a: up(&[kv_a])?, kv_a_norm: up(&[kv_a_norm])?.p, k_b: up(&[k_b])?, v_b: up(&[v_b])? }
                 }
-                Attn::Delta { qkv, z, beta, alpha, dt_bias, a, conv, norm } => {
-                    DAttn::Delta { w: up(&[qkv, z, beta, alpha])?, dt: up(&[dt_bias])?.p, a: up(&[a])?.p, conv: up(&[conv])?.p, norm: up(&[norm])?.p }
+                Attn::Delta { proj, dt_bias, a, conv, norm } => {
+                    DAttn::Delta { w: up(&proj.iter().collect::<Vec<_>>())?, dt: up(&[dt_bias])?.p, a: up(&[a])?.p, conv: up(&[conv])?.p, norm: up(&[norm])?.p }
                 }
             };
             let ffn = match (&l.dense, l.moe.as_ref().and_then(|m| m.shared.as_ref())) {
@@ -855,11 +863,11 @@ impl GpuModel {
             let cst = self.rs[sq] + (di * self.rs_layer * F) as u64;
             let sst = cst + ((q.d_conv - 1) * ch * F) as u64;
             let (dnr, c, out) = (s.dn + (r0 * wd * F) as u64, cv + (r0 * ch * F) as u64, s.attn + (r0 * vd * F) as u64);
-            let ni = n as i32;
+            let (ni, rep) = (n as i32, if q.grouped { (q.nv / q.nk) as i32 } else { 0 });
             launch!(self, self.k.ssm_conv, (ch.div_ceil(256) as u32, 1, 1), 256, [c, dnr, wdi, cst, conv, chi, ni, kc]);
             let (qk_heads, l2eps) = ((2 * q.nk) as i32, hp.eps);
             launch!(self, self.k.l2norm_heads, ((n * 2 * q.nk) as u32, 1, 1), q.dk as u32, [c, chi, qk_heads, dk, l2eps]);
-            launch!(self, self.k.gated_delta, ((q.dk / 32) as u32, q.nv as u32, 1), 128, [c, chi, dnr, wdi, boff, aoff, dt, a, sst, out, vdi, nki, nvi, ni]);
+            launch!(self, self.k.gated_delta, ((q.dk / 32) as u32, q.nv as u32, 1), 128, [c, chi, dnr, wdi, boff, aoff, dt, a, sst, out, vdi, nki, nvi, ni, rep]);
         }
         let (attn, z) = (s.attn, s.dn + (ch * F) as u64);
         launch!(self, self.k.gated_rmsnorm, ((tc * q.nv) as u32, 1, 1), q.dk as u32, [attn, z, wdi, norm, nvi, dk, eps]);

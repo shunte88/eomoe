@@ -1746,3 +1746,31 @@ Gates:
   - Result: `reasoning_content` = 5 tokens + the early-exit sentence, and `content` follows `</think>`. PASS.
   - Mutation that drops the server wiring: red.
 - Lib tests 41/41; phase1_golden 4/4, phase8_golden 1/1, phase12_limits 1/1; clippy `--all-targets` clean.
+
+## Qwen3-Coder-Next 80B-A3B (qwen3next) on the CUDA engine (2026-11-29)
+
+- **Model:** Qwen3-Coder-Next Q4_K_M, 4 split GGUFs (48.5 GB).
+  - 48 layers: 36 Gated DeltaNet and 12 gated attention.
+  - 512 experts, top-10, plus a shared expert. n_embd 2048.
+- **Engine work.** It is the qwen35moe graph plus three small differences:
+  - **Fused projections.** `ssm_in` holds [q | k | v | z] and `ssm_ba` holds [beta | alpha] per k head. `qwen3moe::unfuse` re-slices them into qwen35moe's [qkv | z | beta | alpha] order as row pieces (`TensorInfo::rows`), so nothing is copied.
+  - **Grouped heads.** v head h reads k head h / (nv/nk) (llama.cpp qwen3next.cpp `ggml_repeat_4d`). qwen35moe uses h % nk instead. This is the new `gated_delta` argument `rep`.
+  - **F16 shared-expert gate** (`ffn_gate_inp_shexp`): it is widened to f32 at upload.
+- **Oracle:** `tests/golden/greedy_coder-next.json`, from `tools/capture_greedy_gptoss.py URL coder-next`.
+  - Source: llama-server, GPU, `-cmoe -nr`, fenced at 18G. 5 cases, 110 steps.
+  - The llama.cpp answers are all sensible: Paris, a linked list, vault code 4817 recalled from 235 tokens, fib, filler.
+- **GATE REVISION (flagged):** `CODER_NEXT_FLOOR_MEAN = 0.2137`.
+  - This is llama.cpp's own `-fa off` floor on this golden (`tools/measure_backend_floor.py` against a GPU `-fa off -cmoe -nr` server): 0/110 flips, top-5 set differs on 27 steps.
+  - Tie stays 0.1.
+
+Gates (tests/phase15_coder_next.rs, eomoe fenced at 50G per the user's OK):
+- `gpu_matches_oracle`: PASS. 0/110 top-1 fails, mean |dlogprob| 0.1870, top-5 set differs on 25 steps. Prefill 167 tok/s on 343 tokens (cold, first load).
+- `gpu_decode_matches_oracle` (token by token, 1000 MiB expert cache): PASS. 0/110 fails, mean 0.1977.
+- Mutation `rep = 0` (Qwen3.6's head mapping): red. 27/110 flips, mean 2.86.
+- `qwen3moe::tests::unfuse_reorders_qwen3next_rows`: green. Mutations (swap beta/alpha, wrong group stride) are red.
+- No regressions:
+  - Qwen3.6 GPU gates 6/6 (phase15_qwen36 `gpu*`).
+  - lib 42/42.
+  - Clippy `--all-targets` clean.
+
+Not yet done: a speed bench against tuned llama.cpp and Strata, and serving with Claude Code.

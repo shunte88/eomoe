@@ -1481,12 +1481,13 @@ extern "C" __global__ void l2norm_heads(float* x, int stride, int heads, int d, 
 // GD_R rows j (lane owns i = lane + 32 m): S[:, j] *= exp(g); d = (v[j] - S[:, j].k) beta;
 // S[:, j] += d k; out[t][h][j] = S[:, j].q / sqrt(128). Rows are independent, so a warp never
 // syncs; its rows share the q / k loads and the gate math, and their chains interleave.
+// V head h reads k head h % nk, or h / rep when rep > 0 (qwen3next's grouped heads).
 // grid (128 / (4 GD_R), nv), block 128.
 #define GD_R 8
 extern "C" __global__ void gated_delta(const float* c, int ch, const float* dn, int dn_stride,
                                        int beta_off, int alpha_off, const float* dt, const float* a,
-                                       float* state, float* out, int out_stride, int nk, int nv, int n) {
-    const int lane = threadIdx.x & 31, j0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * GD_R, h = blockIdx.y, kh = h % nk;
+                                       float* state, float* out, int out_stride, int nk, int nv, int n, int rep) {
+    const int lane = threadIdx.x & 31, j0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * GD_R, h = blockIdx.y, kh = rep ? h / rep : h % nk;
     float* rows = state + ((size_t)h * 128 + j0) * 128;
     float m[GD_R][4];
 #pragma unroll
