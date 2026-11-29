@@ -4,19 +4,20 @@
 
 # eomoe - everyman's own MoE: a 30B coding model on an 8 GB GPU, faster than llama.cpp
 
-A single-binary Rust server that runs Qwen3-Coder-30B-A3B (Q4_K_M GGUF, a 30B mixture-of-experts model) on one 8 GB GPU. It speaks the same HTTP APIs as llama-server, so Claude Code, Codex and OpenAI clients work unchanged.
+A single-binary Rust server that runs mixture-of-experts models (Q4_K_M / MXFP4 GGUF) on one 8 GB GPU: Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, gpt-oss-20b and GLM-4.7-Flash. It speaks the same HTTP APIs as llama-server, so Claude Code, Codex and OpenAI clients work unchanged.
 
 NVIDIA GPUs only (CUDA, sm_80 and newer); there is no AMD, Vulkan or ROCm backend. Hardware, coding ability and long-session questions: [docs/faq.md](docs/faq.md).
 
-Experts live in RAM. The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. eomoe replaces the reference llama.cpp setup (`local-code-llm`) and is faster on every measured path (RTX 5060 8 GB; numbers and gates in [STATUS.md](STATUS.md)):
+Experts live in RAM. The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (16K-character prompt, 128 tokens out; details in [STATUS.md](STATUS.md)):
 
-| | llama.cpp oracle | eomoe |
-|---|---|---|
-| Prefill, 4K prompt | 393 tok/s | **953 tok/s** |
-| Decode, short prompt | 27.2 tok/s | **38.1 tok/s** |
-| Decode after a long prompt | 16.0 tok/s (4K) | **25.5 tok/s** (19K) |
-| Context | 16K | **32K** (f16 KV) |
-| Claude Code fix-a-bug session (19K-token prompt) | did not fit in 16K | **44 s** |
+| Model | eomoe | Best tuned llama.cpp | RustingStrata v1.4.2 |
+|---|---|---|---|
+| Qwen3.6-35B-A3B | **1467 / 69.8** | 990 / 49.9 | 1308 / 62.7 |
+| Qwen3-Coder-30B-A3B | **1325 / 59.5** | 935 / 39.6 | loads, replies empty |
+| gpt-oss-20b | **1881 / 51.4** | 1804 / 44.7 | does not load |
+| GLM-4.7-Flash | **977 / 35.6** | 863 / 29.2 | does not load |
+
+Default context is 32K tokens (f16 KV). A Claude Code fix-a-bug session on Qwen3.6 (19K-token prompt) takes 29 s.
 
 ## Quick start
 
