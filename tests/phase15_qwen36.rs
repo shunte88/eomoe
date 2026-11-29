@@ -177,7 +177,11 @@ fn gpu_rewind_resumes_from_checkpoint() {
     m.checkpoint();
     m.forward_last(&p[cut..]);
     g[..3].iter().for_each(|&t| { m.forward_last(&[t]); });
-    assert_eq!(m.rewind(p.len() + 1), cut, "rewind past the checkpoint keeps it");
+    // A newer checkpoint past the rewind point must not cost the older one (Claude Code's third
+    // turn diverges inside the first).
+    m.checkpoint();
+    m.forward_last(&[g[3]]);
+    assert_eq!(m.rewind(p.len() + 1), cut, "rewind restores the newest checkpoint at or before it");
     // Every resumed row against the same row of one unbroken prefill (top-5 |dlogprob|).
     let got = m.forward(&seq[cut..]);
     let mut worst = 0f32;

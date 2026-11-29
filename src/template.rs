@@ -8,6 +8,7 @@ use minijinja::{Environment, Error, ErrorKind};
 
 pub struct ChatTemplate {
     env: Environment<'static>,
+    harmony: bool,
 }
 
 impl ChatTemplate {
@@ -20,6 +21,7 @@ impl ChatTemplate {
         // transformers' {% generation %} (Qwen3.6) only marks assistant text for training masks;
         // llama.cpp parses it as a no-op tag. An always-true block trims whitespace the same way.
         let tag = |src: &str, from: &str, to: &str| fancy_regex::Regex::new(&format!(r"(\{{%-?\s*){from}(\s*-?%\}})")).unwrap().replace_all(src, format!("${{1}}{to}${{2}}")).into_owned();
+        let harmony = src.contains("<|channel|>");
         let src = tag(&tag(&src, "endgeneration", "endif"), "generation", "if true");
         let mut env = Environment::new();
         env.set_syntax(
@@ -69,7 +71,16 @@ impl ChatTemplate {
         });
         env.add_function("raise_exception", |m: String| -> Result<String, Error> { Err(Error::new(ErrorKind::InvalidOperation, m)) });
         env.add_template_owned("chat", src).map_err(|e| e.to_string())?;
-        Ok(Self { env })
+        Ok(Self { env, harmony })
+    }
+
+    /// `render` after llama-server's role fixups (`fold_system`); the raw template stays `render`'s.
+    pub fn render_chat(&self, req: &serde_json::Value) -> Result<String, String> {
+        let mut req = req.clone();
+        if let Some(m) = req.get_mut("messages").filter(|_| !self.harmony) {
+            fold_system(m);
+        }
+        self.render(&req)
     }
 
     /// Render an OpenAI-style chat request body (`messages`, optional `tools`,
@@ -104,6 +115,23 @@ impl ChatTemplate {
         let tpl = self.env.get_template("chat").map_err(|e| e.to_string())?;
         tpl.render(Value::from(minijinja::value::Serde(&ctx))).map_err(|e| format!("{e:#}"))
     }
+}
+
+/// llama.cpp maps developer to system for every template but gpt-oss's. Beyond llama.cpp, later
+/// system messages (Claude Code sends one mid-conversation) join the leading one, since most
+/// templates (Qwen3.6) only accept system first.
+fn fold_system(messages: &mut serde_json::Value) {
+    let Some(ms) = messages.as_array_mut() else { return };
+    let text = |m: &serde_json::Value| match &m["content"] {
+        serde_json::Value::Array(p) => p.iter().filter_map(|p| p["text"].as_str()).collect(),
+        c => c.as_str().unwrap_or("").to_owned(),
+    };
+    let sys: Vec<String> = ms.iter().filter(|m| matches!(m["role"].as_str(), Some("system" | "developer"))).map(text).collect();
+    if sys.is_empty() || sys.len() == 1 && ms[0]["role"] == "system" {
+        return;
+    }
+    ms.retain(|m| !matches!(m["role"].as_str(), Some("system" | "developer")));
+    ms.insert(0, serde_json::json!({"role": "system", "content": sys.join("\n\n")}));
 }
 
 /// llama.cpp's `strftime_now`: the local time through C strftime (gpt-oss's "Current date").
@@ -266,5 +294,25 @@ mod tests {
         assert_eq!(py_str(&v), r#"{'a': [1, True, None, 'x', "it's", 2.5], 'b': {'<': 'é'}}"#);
         assert_eq!(to_json(&v), r#"{"a": [1, true, null, "x", "it's", 2.5], "b": {"<": "é"}}"#);
         assert_eq!(py_str(&Value::from(3.0)), "3.0");
+    }
+
+    // Qwen3.6's role checks: system only first, and no roles beyond system/user/assistant/tool.
+    // Claude Code sends a mid-conversation system message; Codex sends developer.
+    #[test]
+    fn later_system_and_developer_messages_fold_into_the_leading_system() {
+        let t = ChatTemplate::new(
+            "{% for m in messages %}{% if m.role == 'system' and not loop.first %}{{ raise_exception('System message must be at the beginning.') }}\
+             {% elif m.role not in ['system', 'user', 'assistant', 'tool'] %}{{ raise_exception('Unexpected message role.') }}{% endif %}\
+             [{{ m.role }}:{{ m.content }}]{% endfor %}"
+                .into(),
+        )
+        .unwrap();
+        let r = |m: serde_json::Value| t.render_chat(&serde_json::json!({ "messages": m }));
+        assert_eq!(
+            r(serde_json::json!([{"role": "system", "content": "a"}, {"role": "user", "content": "q"}, {"role": "system", "content": [{"type": "text", "text": "b"}]}])).unwrap(),
+            "[system:a\n\nb][user:q]"
+        );
+        assert_eq!(r(serde_json::json!([{"role": "developer", "content": "d"}, {"role": "user", "content": "q"}])).unwrap(), "[system:d][user:q]");
+        assert_eq!(r(serde_json::json!([{"role": "user", "content": "q"}, {"role": "developer", "content": "d"}])).unwrap(), "[system:d][user:q]");
     }
 }

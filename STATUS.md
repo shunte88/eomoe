@@ -1668,3 +1668,35 @@ Strata rejects gpt-oss with "unsupported pre-tokenizer 'gpt-4o'" and GLM with "u
   - The follow-up reports `cached_tokens` 281, the same as llama.cpp (before: 0). It took 1.21 s.
   - Re-sending it gives 344 cached, in 0.76 s.
 - **Gates:** full regression (18 suites, all except phase11b, plus lib): green. Clippy clean.
+
+## 15e (3): Claude Code + Codex smoke on Qwen3.6 (2026-11-28)
+
+- **Failures found:** both clients got HTTP 400 from the Qwen3.6 template on their first request.
+  - Claude Code puts a `system` message inside `messages`. The template raises "System message must be at the beginning."
+  - Codex sends a `developer` message. The template raises "Unexpected message role."
+- **Fix 1, `ChatTemplate::render_chat` (`fold_system`), which the server calls:**
+  - `developer` becomes `system` for every template except gpt-oss (harmony). This is the same rule as llama.cpp's `map_developer_role_to_system`.
+  - Later system messages are joined to the leading one with a blank line. This goes beyond llama.cpp, which would hit the same template error.
+  - A single leading system message is left untouched, so llama.cpp parity holds there.
+  - `render` stays the raw template. The Jinja goldens expect it to see `developer` (GLM renders it, Qwen3.6 rejects it); the first version folded inside `render` and broke both.
+  - Red first: `template::tests::later_system_and_developer_messages_fold_into_the_leading_system`.
+- **Fix 2, older checkpoints:**
+  - **Cause:** Claude Code's third turn dropped the first reply's `<think>` from the history, so it diverged inside turn 1. The single checkpoint was from turn 2, so the turn restarted at 0 (16 s prefill).
+  - **Fix:** `GpuModel` keeps up to 4 checkpoints per sequence (`CKPTS`, about 60 MB of host RAM each; llama.cpp keeps 32). `rewind(n)` restores the newest one at or before n.
+  - Red first:
+    - `generate::tests::recurrent_engine_keeps_older_checkpoints`.
+    - `phase15 gpu_rewind_resumes_from_checkpoint`, now with a newer checkpoint past the rewind point. It returned 0, want 19.
+  - Green: 12 resumed rows, max top-5 |dlogprob| 0.00021.
+  - Mutation: a truncate that keeps checkpoints past its position is red (restore assert).
+- **Fix 3, Claude Code's billing header:**
+  - **Cause:** Claude Code's first system block is `x-anthropic-billing-header: cc_version=2.1.332.<hash>; ...`. Its hash changed between requests (b12, then cf6), so the prefix cache was voided at the top of the prompt. llama.cpp only masks the `cch=` stamp.
+  - **Fix:** `anthropic_to_chat` drops that block. It is metadata, not instructions.
+  - Red first: `server::tests::anthropic_billing_header_is_dropped`.
+- **Smoke** (`eomoe serve --ctx-size 32768`; `eomoe claude -p ... --allowedTools Read,Edit`; `eomoe codex exec --sandbox workspace-write ... </dev/null`):
+
+  | Client | Result | Wall time | Cache on follow-up turns |
+  |---|---|---|---|
+  | Claude Code | fixed `add`, replied DONE | 29 s (before fixes 2 and 3: 71–90 s) | 19313, 19208, 19208 tokens resumed (before: 0 from turn 3 on) |
+  | Codex | fixed `mul`, replied DONE | 18 s | every turn resumed from its checkpoint |
+
+  `codex exec` waits on an open stdin, so the smoke closes it with `</dev/null`.

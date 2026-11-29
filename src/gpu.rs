@@ -279,12 +279,14 @@ pub struct GpuModel {
 struct SeqKv {
     n_past: usize,
     pages: Vec<i32>,
-    /// Recurrent models: (position, state) saved by `checkpoint`.
+    /// Recurrent models: (position, state) saved by `checkpoint`, oldest first, at most CKPTS.
     // ponytail: pageable host copy (~tens of MB, sync); pinned + async if the copy shows up.
-    ckpt: Option<(usize, Vec<u8>)>,
+    ckpt: Vec<(usize, Vec<u8>)>,
 }
 
 const F: usize = std::mem::size_of::<f32>();
+/// Recurrent checkpoints kept per sequence (llama.cpp keeps 32; ours are ~60 MB of host RAM each).
+const CKPTS: usize = 4;
 /// Decode prefetches the next layer's top-5 predicted experts: the low-ranked predictions
 /// miss often enough that their bytes cost more PCIe time than they save (sweep on the 19K
 /// gate: top-2 24.3, 4 25.3, 5 25.4, 6 25.3, 8 24.0 tok/s).
@@ -1415,7 +1417,7 @@ impl Engine for GpuModel {
 
     fn rewind(&mut self, n: usize) -> usize {
         let sq = &self.seqs[self.cur];
-        let n = if self.rs.is_empty() || n >= sq.n_past { n } else { sq.ckpt.as_ref().map(|c| c.0).filter(|&p| p <= n).unwrap_or(0) };
+        let n = if self.rs.is_empty() || n >= sq.n_past { n } else { sq.ckpt.iter().map(|c| c.0).filter(|&p| p <= n).max().unwrap_or(0) };
         self.truncate(n);
         n
     }
@@ -1429,22 +1431,21 @@ impl Engine for GpuModel {
             return;
         }
         self.stream.synchronize().expect("sync");
-        let mut v = self.seqs[self.cur].ckpt.take().map(|c| c.1).unwrap_or_default();
+        let sq = &mut self.seqs[self.cur];
+        let mut v = if sq.ckpt.len() >= CKPTS { sq.ckpt.remove(0).1 } else { vec![] };
         v.resize(self.rs_bytes(), 0);
         unsafe { result::memcpy_dtoh_sync(&mut v, self.rs[self.cur]) }.expect("dtoh");
         let sq = &mut self.seqs[self.cur];
-        sq.ckpt = Some((sq.n_past, v));
+        sq.ckpt.push((sq.n_past, v));
     }
 
-    /// Recurrent models: only to 0 (zeroes the state) or to the checkpoint (restores it); callers
+    /// Recurrent models: only to 0 (zeroes the state) or to a checkpoint (restores it); callers
     /// use `rewind`.
     fn truncate(&mut self, n_past: usize) {
         let sq = &mut self.seqs[self.cur];
-        if sq.ckpt.as_ref().is_some_and(|c| c.0 > n_past) {
-            sq.ckpt = None;
-        }
+        sq.ckpt.retain(|c| c.0 <= n_past);
         if !self.rs.is_empty() && n_past < sq.n_past {
-            if let Some((_, st)) = sq.ckpt.as_ref().filter(|c| c.0 == n_past && n_past > 0) {
+            if let Some((_, st)) = sq.ckpt.last().filter(|c| c.0 == n_past && n_past > 0) {
                 self.stream.synchronize().expect("sync");
                 unsafe { result::memcpy_htod_sync(self.rs[self.cur], st) }.expect("htod");
             } else {

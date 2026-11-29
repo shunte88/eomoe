@@ -256,7 +256,7 @@ impl App {
                 json!({"type": "function", "function": {"name": f["name"], "description": f["description"].as_str().unwrap_or(""), "parameters": p}})
             }).collect();
         }
-        let text = self.tpl.render(&req).map_err(|e| ApiError::bad(format!("chat template: {e}")))?;
+        let text = self.tpl.render_chat(&req).map_err(|e| ApiError::bad(format!("chat template: {e}")))?;
         Ok(self.tok.encode(&text, true))
     }
 
@@ -493,8 +493,14 @@ fn text_of(v: &Value) -> String {
 /// Anthropic Messages -> chat (llama.cpp server-chat.cpp convert_anthropic_to_oai).
 fn anthropic_to_chat(b: &Value) -> Result<Chat, ApiError> {
     let mut msgs = vec![];
-    if !b["system"].is_null() {
-        msgs.push(json!({"role": "system", "content": text_of(&b["system"])}));
+    // Claude Code's billing header changes per request (llama.cpp masks only its cch=) and would
+    // void the prefix cache at the top of the prompt; it is metadata, not instructions.
+    let mut system = b["system"].clone();
+    if let Some(blocks) = system.as_array_mut() {
+        blocks.retain(|bl| !bl["text"].as_str().is_some_and(|t| t.starts_with("x-anthropic-billing-header:")));
+    }
+    if !system.is_null() {
+        msgs.push(json!({"role": "system", "content": text_of(&system)}));
     }
     for m in b["messages"].as_array().ok_or_else(|| ApiError::bad("'messages' is required"))? {
         let role = m["role"].as_str().unwrap_or("user");
@@ -1347,6 +1353,13 @@ mod tests {
         assert_eq!(m.hit.as_deref(), Some("END"));
         let mut m = StopMatcher::new(vec![]);
         assert_eq!(m.push("é"), ("é".into(), false));
+    }
+
+    #[test]
+    fn anthropic_billing_header_is_dropped() {
+        // Its cc_version suffix changes per request, which would void the prefix cache at the top.
+        let b = json!({"system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.332.b12; cc_entrypoint=sdk-cli;"}, {"type": "text", "text": "a"}], "messages": [{"role": "user", "content": "q"}]});
+        assert_eq!(anthropic_to_chat(&b).unwrap().messages[0], json!({"role": "system", "content": "a"}));
     }
 
     #[test]

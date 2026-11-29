@@ -460,12 +460,12 @@ mod tests {
         batches: Vec<usize>,
         /// Like qwen35's state: a rewind keeps everything or nothing.
         recurrent: bool,
-        /// Recurrent: position of each sequence's checkpoint.
-        ckpt: Vec<Option<usize>>,
+        /// Recurrent: positions of each sequence's checkpoints.
+        ckpt: Vec<Vec<usize>>,
     }
 
     fn fake(n_seq: usize) -> Fake {
-        Fake { n_seq, cur: 0, n_past: vec![0; n_seq], computed: vec![vec![]; n_seq], batches: vec![], recurrent: false, ckpt: vec![None; n_seq] }
+        Fake { n_seq, cur: 0, n_past: vec![0; n_seq], computed: vec![vec![]; n_seq], batches: vec![], recurrent: false, ckpt: vec![vec![]; n_seq] }
     }
 
     impl Engine for Fake {
@@ -489,10 +489,8 @@ mod tests {
         }
         fn rewind(&mut self, n: usize) -> usize {
             let c = &mut self.ckpt[self.cur];
-            let n = if self.recurrent && n < self.n_past[self.cur] { c.filter(|&p| p <= n).unwrap_or(0) } else { n };
-            if c.is_some_and(|p| p > n) {
-                *c = None;
-            }
+            let n = if self.recurrent && n < self.n_past[self.cur] { c.iter().copied().filter(|&p| p <= n).max().unwrap_or(0) } else { n };
+            c.retain(|&p| p <= n);
             self.truncate(n);
             n
         }
@@ -500,7 +498,7 @@ mod tests {
             self.recurrent
         }
         fn checkpoint(&mut self) {
-            self.ckpt[self.cur] = Some(self.n_past[self.cur]);
+            self.ckpt[self.cur].push(self.n_past[self.cur]);
         }
         fn forward(&mut self, t: &[u32]) -> Vec<f32> {
             self.n_past[self.cur] += t.len();
@@ -604,6 +602,15 @@ mod tests {
         b.engine.computed[0].clear();
         assert_eq!(run_all(&mut b, vec![req(&[1, 2, 3, 4, 0], 1)])[0].2, Some(2));
         assert_eq!(b.engine.computed[0], vec![3, 4, 0]);
+    }
+
+    #[test]
+    fn recurrent_engine_keeps_older_checkpoints() {
+        let mut b = Batcher::new(Fake { recurrent: true, ..fake(1) }, vec![7]);
+        run_all(&mut b, vec![req(&[1, 2, 3, 4, 5, 6], 1)]);
+        run_all(&mut b, vec![req(&[1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4], 1)]);
+        // Claude Code's third turn drops the first reply's `<think>`: it diverges inside turn 1.
+        assert_eq!(run_all(&mut b, vec![req(&[1, 2, 3, 4, 0], 1)])[0].2, Some(2));
     }
 
     #[test]
