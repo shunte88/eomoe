@@ -22,6 +22,13 @@ pub trait Engine {
     fn reset(&mut self) {
         self.truncate(0)
     }
+    /// Recurrent engines: save the current sequence's state at its current position, so a later
+    /// `rewind` to at least that position resumes there instead of from 0.
+    fn checkpoint(&mut self) {}
+    /// Recurrent state (qwen35): `rewind` can only go back to 0 or to a `checkpoint`.
+    fn recurrent(&self) -> bool {
+        false
+    }
     /// Sequences the KV cache can hold at once. They share the `n_ctx` positions.
     fn n_seq(&self) -> usize {
         1

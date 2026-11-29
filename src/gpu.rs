@@ -279,6 +279,9 @@ pub struct GpuModel {
 struct SeqKv {
     n_past: usize,
     pages: Vec<i32>,
+    /// Recurrent models: (position, state) saved by `checkpoint`.
+    // ponytail: pageable host copy (~tens of MB, sync); pinned + async if the copy shows up.
+    ckpt: Option<(usize, Vec<u8>)>,
 }
 
 const F: usize = std::mem::size_of::<f32>();
@@ -1411,17 +1414,43 @@ impl Engine for GpuModel {
     }
 
     fn rewind(&mut self, n: usize) -> usize {
-        let n = if !self.rs.is_empty() && n < self.seqs[self.cur].n_past { 0 } else { n };
+        let sq = &self.seqs[self.cur];
+        let n = if self.rs.is_empty() || n >= sq.n_past { n } else { sq.ckpt.as_ref().map(|c| c.0).filter(|&p| p <= n).unwrap_or(0) };
         self.truncate(n);
         n
     }
 
-    /// Recurrent models: only a rewind to 0 (which zeroes the state) until state checkpoints.
+    fn recurrent(&self) -> bool {
+        !self.rs.is_empty()
+    }
+
+    fn checkpoint(&mut self) {
+        if self.rs.is_empty() {
+            return;
+        }
+        self.stream.synchronize().expect("sync");
+        let mut v = self.seqs[self.cur].ckpt.take().map(|c| c.1).unwrap_or_default();
+        v.resize(self.rs_bytes(), 0);
+        unsafe { result::memcpy_dtoh_sync(&mut v, self.rs[self.cur]) }.expect("dtoh");
+        let sq = &mut self.seqs[self.cur];
+        sq.ckpt = Some((sq.n_past, v));
+    }
+
+    /// Recurrent models: only to 0 (zeroes the state) or to the checkpoint (restores it); callers
+    /// use `rewind`.
     fn truncate(&mut self, n_past: usize) {
-        if !self.rs.is_empty() && n_past < self.seqs[self.cur].n_past {
-            // ponytail: no state checkpoints yet, so keep-all or reset; callers use `rewind`.
-            assert!(n_past == 0, "recurrent state can only be reset");
-            unsafe { result::memset_d8_async(self.rs[self.cur], 0, self.rs_bytes(), self.stream.cu_stream()) }.expect("memset");
+        let sq = &mut self.seqs[self.cur];
+        if sq.ckpt.as_ref().is_some_and(|c| c.0 > n_past) {
+            sq.ckpt = None;
+        }
+        if !self.rs.is_empty() && n_past < sq.n_past {
+            if let Some((_, st)) = sq.ckpt.as_ref().filter(|c| c.0 == n_past && n_past > 0) {
+                self.stream.synchronize().expect("sync");
+                unsafe { result::memcpy_htod_sync(self.rs[self.cur], st) }.expect("htod");
+            } else {
+                assert!(n_past == 0, "recurrent state can only be reset or restored to its checkpoint");
+                unsafe { result::memset_d8_async(self.rs[self.cur], 0, self.rs_bytes(), self.stream.cu_stream()) }.expect("memset");
+            }
         }
         let sq = &mut self.seqs[self.cur];
         sq.n_past = sq.n_past.min(n_past);

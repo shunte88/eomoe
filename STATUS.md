@@ -1644,3 +1644,27 @@ Strata rejects gpt-oss with "unsupported pre-tokenizer 'gpt-4o'" and GLM with "u
   - GLM tags forced on: the 4 tool cases.
   - `</think>` after the `<think>` ignored: `chat_nothink` full + stream.
 - **Gates:** phase5 all 4 green (Coder, gpt-oss, GLM, Qwen3.6). Full regression (18 suites, all except phase11b, plus lib): green. Clippy clean.
+
+## 15e (2): recurrent state checkpoints — Qwen3.6 follow-up turns reuse their prefix (2026-11-28)
+
+- **Problem:** qwen35's recurrent state can't rewind, so any prompt that wasn't a pure extension of the cache was recomputed from 0. Every follow-up turn is like that, because the template drops the last prompt's `<think>\n` from the history, and so is an identical re-sent prompt (the last token is recomputed for its logits).
+- **Fix:**
+  - `Engine::checkpoint` / `Engine::recurrent`; the defaults are a no-op and `false`.
+  - The batcher ends a recurrent engine's prefill 4 tokens before the prompt's end (`CKPT_BACK`), checkpoints there, then prefills the rest.
+  - `GpuModel::checkpoint` copies the sequence's recurrent state to host RAM. `rewind(n)` restores it when its position is ≤ n, and otherwise resets to 0.
+  - A truncate before the checkpoint drops it.
+  - 4 is where llama.cpp resumes too: the oracle's `chat_tool_result` reports `cached_tokens` 281 of 285.
+- **Red first:**
+  - `generate::tests::recurrent_engine_resumes_a_new_turn_from_its_checkpoint` (fake engine): cached 0, want 2.
+  - `phase15 gpu_rewind_resumes_from_checkpoint`: rewind kept 0, want the checkpoint.
+- **GPU gate:** after a checkpoint, more prefill and 3 decode tokens, a rewind past the checkpoint resumes there. All 12 resumed rows match one unbroken prefill: max top-5 |dlogprob| 0.0005, bound 0.002. A rewind before the checkpoint resets, and a new prompt then can't resume from the stale checkpoint.
+- **Mutations, all red:**
+  - State not restored: 9.6. (The first version of the test compared only the last row's top-1 with a 0.05 bound; it saw 0.024 and passed, so it was tightened.)
+  - Checkpoint recorded at the wrong position.
+  - Checkpoint kept across a reset.
+  - Batcher never checkpoints.
+  - `CKPT_BACK` 2.
+- **End to end** (`eomoe serve`, Qwen3.6, the golden's `chat_tool` then `chat_tool_result`):
+  - The follow-up reports `cached_tokens` 281, the same as llama.cpp (before: 0). It took 1.21 s.
+  - Re-sending it gives 344 cached, in 0.76 s.
+- **Gates:** full regression (18 suites, all except phase11b, plus lib): green. Clippy clean.

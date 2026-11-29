@@ -51,6 +51,10 @@ pub struct Request {
 
 /// Prefill chunk while other streams are decoding, so they keep getting tokens.
 const PREFILL_CHUNK: usize = 512;
+/// Recurrent engines checkpoint their state this many tokens before a prompt's end: the next
+/// turn's prompt diverges there (Qwen3.6's history drops the `<think>\n` or the empty
+/// `<think>\n\n</think>\n\n` that ends the last prompt; llama.cpp resumes 4 back too).
+const CKPT_BACK: usize = 4;
 
 /// A running request: its slot holds the KV for `prompt[..cached.len()]` and output so far.
 struct Job {
@@ -159,6 +163,8 @@ impl<E: Engine> Batcher<E> {
         let decoding = self.slots.iter().any(|s| s.job.as_ref().is_some_and(|j| j.pending.is_some()));
         let (from, len) = (self.slots[si].cached.len(), self.slots[si].job.as_ref().unwrap().req.prompt.len());
         let to = if decoding { len.min(from + PREFILL_CHUNK) } else { len };
+        let ckpt = (self.engine.recurrent() && len > CKPT_BACK).then(|| len - CKPT_BACK).filter(|&c| from < c && c < to);
+        let to = ckpt.unwrap_or(to);
         if !self.reserve(si, to) {
             // Wait for running streams to free the pool; with nothing else running it never fits.
             if !self.slots.iter().enumerate().any(|(i, s)| i != si && s.job.is_some()) {
@@ -171,6 +177,9 @@ impl<E: Engine> Batcher<E> {
         self.engine.select(si);
         let mut logits = self.engine.forward_last(chunk);
         slot.cached.extend_from_slice(chunk);
+        if ckpt.is_some() {
+            self.engine.checkpoint();
+        }
         if to == len {
             self.emit(si, &mut logits);
         }
@@ -451,10 +460,12 @@ mod tests {
         batches: Vec<usize>,
         /// Like qwen35's state: a rewind keeps everything or nothing.
         recurrent: bool,
+        /// Recurrent: position of each sequence's checkpoint.
+        ckpt: Vec<Option<usize>>,
     }
 
     fn fake(n_seq: usize) -> Fake {
-        Fake { n_seq, cur: 0, n_past: vec![0; n_seq], computed: vec![vec![]; n_seq], batches: vec![], recurrent: false }
+        Fake { n_seq, cur: 0, n_past: vec![0; n_seq], computed: vec![vec![]; n_seq], batches: vec![], recurrent: false, ckpt: vec![None; n_seq] }
     }
 
     impl Engine for Fake {
@@ -477,9 +488,19 @@ mod tests {
             self.n_past[self.cur] = self.n_past[self.cur].min(n);
         }
         fn rewind(&mut self, n: usize) -> usize {
-            let n = if self.recurrent && n < self.n_past[self.cur] { 0 } else { n };
+            let c = &mut self.ckpt[self.cur];
+            let n = if self.recurrent && n < self.n_past[self.cur] { c.filter(|&p| p <= n).unwrap_or(0) } else { n };
+            if c.is_some_and(|p| p > n) {
+                *c = None;
+            }
             self.truncate(n);
             n
+        }
+        fn recurrent(&self) -> bool {
+            self.recurrent
+        }
+        fn checkpoint(&mut self) {
+            self.ckpt[self.cur] = Some(self.n_past[self.cur]);
         }
         fn forward(&mut self, t: &[u32]) -> Vec<f32> {
             self.n_past[self.cur] += t.len();
@@ -572,6 +593,17 @@ mod tests {
         b.engine.computed[0].clear();
         assert_eq!(run_all(&mut b, vec![req(&[1, 2, 3, 4, 0], 2)])[0].2, Some(0));
         assert_eq!(b.engine.computed[0], vec![1, 2, 3, 4, 0, 1]);
+    }
+
+    #[test]
+    fn recurrent_engine_resumes_a_new_turn_from_its_checkpoint() {
+        let mut b = Batcher::new(Fake { recurrent: true, ..fake(1) }, vec![7]);
+        run_all(&mut b, vec![req(&[1, 2, 3, 4, 5, 6], 1)]);
+        // The next turn diverges near the end of the last prompt (Qwen3.6 drops the history's
+        // `<think>`): it resumes from the checkpoint 4 tokens before that prompt's end.
+        b.engine.computed[0].clear();
+        assert_eq!(run_all(&mut b, vec![req(&[1, 2, 3, 4, 0], 1)])[0].2, Some(2));
+        assert_eq!(b.engine.computed[0], vec![3, 4, 0]);
     }
 
     #[test]

@@ -159,6 +159,43 @@ fn gpu_batched_sequences_match_solo() {
     assert!(worst < 0.05, "batched decode drifts from solo: {worst}");
 }
 
+/// (f) Recurrent state checkpoints: a rewind past the checkpoint resumes from it (recurrent state
+/// restored, KV truncated there) and continues like one unbroken prefill; a rewind before it resets.
+#[test]
+#[ignore = "needs the Qwen3.6-35B-A3B model file and a CUDA GPU"]
+fn gpu_rewind_resumes_from_checkpoint() {
+    let cases = golden("greedy_qwen36.json");
+    let case = |i: usize| -> (Vec<u32>, Vec<u32>) { (serde_json::from_value(cases[i]["prompt_tokens"].clone()).unwrap(), serde_json::from_value(cases[i]["tokens"].clone()).unwrap()) };
+    let ((p, g), (q, _)) = (case(1), case(2));
+    let seq: Vec<u32> = p.iter().chain(&g[..8]).copied().collect();
+    let cut = p.len() - 4;
+    let mut m = GpuModel::new(Gguf::open(qwen36_path()).unwrap(), 4096).unwrap();
+    let nv = m.n_vocab();
+    let want = m.forward(&seq);
+    m.reset();
+    m.forward_last(&p[..cut]);
+    m.checkpoint();
+    m.forward_last(&p[cut..]);
+    g[..3].iter().for_each(|&t| { m.forward_last(&[t]); });
+    assert_eq!(m.rewind(p.len() + 1), cut, "rewind past the checkpoint keeps it");
+    // Every resumed row against the same row of one unbroken prefill (top-5 |dlogprob|).
+    let got = m.forward(&seq[cut..]);
+    let mut worst = 0f32;
+    for (a, b) in want[cut * nv..].chunks_exact(nv).zip(got.chunks_exact(nv)) {
+        let (la, lb) = (common::log_softmax(a), common::log_softmax(b));
+        let mut idx: Vec<usize> = (0..nv).collect();
+        idx.select_nth_unstable_by(4, |x, y| la[*y].total_cmp(&la[*x]));
+        worst = idx[..5].iter().map(|&i| (la[i] - lb[i]).abs()).fold(worst, f32::max);
+    }
+    println!("resumed from checkpoint vs one prefill: {} rows, max top-5 |dlogprob| {worst:.5}", seq.len() - cut);
+    // Clean: 0.0005; state left at the later position instead of restored: 9.6.
+    assert!(worst < 0.002, "resumed state differs: {worst}");
+    // Before the checkpoint: reset, and the checkpoint is gone (a new prompt can't resume from it).
+    assert_eq!(m.rewind(cut - 1), 0);
+    m.forward_last(&q);
+    assert_eq!(m.rewind(q.len() - 1), 0, "a reset drops the checkpoint");
+}
+
 /// (e) `eomoe serve` defaults: the expert cache takes all free VRAM, then `--parallel 4`
 /// sequences each get recurrent state; the cache must leave room for them, and they must work.
 #[test]
