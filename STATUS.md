@@ -1589,7 +1589,7 @@ Qwen3.6 prefill is now 2.4% short of Strata's 1308.
   - Negative e2m1 table entries swapped: 4/160, mean 0.61.
   - x scale read one token off: 29/160.
 - Full regression (18 suites, all except phase11b, plus lib): green. Clippy clean.
-- `gemm8_q8_0` is instantiated but not wired yet. That's the next candidate: `gemm_q8_0` is 606 ms of gpt-oss prefill, and it also touches the Q8_0 tensors of the Qwen/GLM models.
+- **`gemm8_q8_0` tried and not wired (negative result):** it passes the oracle gates (0/160 both), but long-prefill error goes up about 5× (mean 0.0028 → 0.0139, p99 0.033 → 0.197; the bound is 0.02). Prefill moved 1881 → 1889, which is noise. Likely cause: outliers in the attention inputs, where 16 bits relative to the block amax is too coarse. The instance stays in the kernel file, unused.
 
 **bench.py** (eomoe, 2 loads × 3 runs, 16K-char prompt): gpt-oss-20b prefill **1880.7** (1837.1–1902.7), decode 51.4. Tuned llama.cpp's best is 1804.1 / 44.7, so gpt-oss now leads on both.
 
