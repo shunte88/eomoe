@@ -1788,3 +1788,4 @@ Not yet done: a speed bench against tuned llama.cpp and Strata, and serving with
 - RustingStrata cannot load qwen3next (`missing tensor blk.0.attn_qkv.weight`).
 - eomoe's decode range comes from two short replies (12 and 36 tokens). Its 128-token run gave 54.2.
 - eomoe leads by 2.3× on prefill and at least 1.6× on decode.
+- **Re-bench** (2 loads × 5 runs, 5.9K-token prompt, `--max-tokens 256`, 50G fences): eomoe **963.9** (953.2–987.4) / **42.9** (32.5–50.0) vs llama.cpp `-ub 2048 -b 2048 -ncmoe 44` 427.0 (402.1–438.3) / 25.7 (24.1–26.3). That is 2.3× on prefill and 1.7× on decode. eomoe's decode varies from run to run with expert-cache hits; llama.cpp's barely moves because its expert split is static.
