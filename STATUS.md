@@ -1627,4 +1627,20 @@ Strata rejects gpt-oss with "unsupported pre-tokenizer 'gpt-4o'" and GLM with "u
 **What it says:**
 - **GLM:** eomoe beats tuned llama.cpp on both prefill (+13%) and decode (+22%).
 - **gpt-oss decode:** eomoe is 15% ahead of llama.cpp's best.
-- **gpt-oss prefill:** eomoe is 5% behind llama.cpp `-ncmoe 11`. That is the one remaining gap on these two models, and the next target.
+- **gpt-oss prefill:** eomoe is 5% behind llama.cpp `-ncmoe 11`. That is the one remaining gap on these two models, and the next target. (Closed in 15e-speed (14): 1881 vs 1804.)
+
+## 15e (1): Qwen3.6 `<think>` reasoning split, API golden api_qwen36.json (2026-11-28)
+
+- **Problem:** Qwen3.6's prompt ends `<think>\n`, so GLM's rule (reasoning is open when the last prompt token is `<think>`) never fired. All of Qwen3.6's reasoning came back as `content`.
+- **Oracle:** `tests/golden/api_qwen36.json`, from `tools/capture_api_gptoss.py URL qwen36` against llama-server e6443bd (GPU, `-ot exps=CPU`, fenced at 18G). It has the same 9 chat / messages / responses cases plus `chat_nothink` (`enable_thinking: false`).
+- **Red first:** the new `phase5 api_matches_oracle_qwen36` failed 17 checks: no reasoning in any response, and text before the tool calls. Prompt token counts already matched, so the template was right.
+- **Fix:** `GlmSplit` became `ThinkSplit { glm }`:
+  - Tool calls use GLM's tags or Qwen3-Coder's.
+  - The server enables it for any vocab with `<think>`/`</think>`.
+  - Reasoning is open when the prompt's last `<think>` has no `</think>` after it. That covers GLM (`…<think>`), Qwen3.6 (`…<think>\n`), and the no-think prompts (`<think>\n\n</think>\n\n`).
+  - Unit test `qwen36_streams_reasoning_then_qwen_calls`.
+- **Mutations, all red on `api_matches_oracle_qwen36`:**
+  - Old last-token rule: 17 mismatches.
+  - GLM tags forced on: the 4 tool cases.
+  - `</think>` after the `<think>` ignored: `chat_nothink` full + stream.
+- **Gates:** phase5 all 4 green (Coder, gpt-oss, GLM, Qwen3.6). Full regression (18 suites, all except phase11b, plus lib): green. Clippy clean.

@@ -8,11 +8,13 @@
 //! tools/capture_api_gptoss.py) adds reasoning: whether each response has it, and where it streams.
 //! Phase 14e: GLM-4.7-Flash (tests/golden/api_glm.json, `capture_api_gptoss.py URL glm`): `<think>`
 //! reasoning, GLM tool-call tags, and chat_template_kwargs enable_thinking=false.
+//! Phase 15e: Qwen3.6-35B-A3B (tests/golden/api_qwen36.json, `capture_api_gptoss.py URL qwen36`):
+//! `<think>` reasoning opened by the prompt's trailing `<think>\n`, Qwen3-Coder tool calls.
 //!
 //! Needs the GPU and the model: cargo test --release --test phase5_golden -- --ignored
 
 mod common;
-use common::{events, glm_path, gptoss_path, Server};
+use common::{events, glm_path, gptoss_path, qwen36_path, Server};
 use serde_json::{json, Value};
 
 const PORT: u16 = 8097;
@@ -117,6 +119,12 @@ fn api_matches_oracle_gptoss() {
 #[ignore = "needs the GLM-4.7-Flash model file"]
 fn api_matches_oracle_glm() {
     gate("api_glm.json", &["--model", &glm_path(), "--ctx-size", "4096"]);
+}
+
+#[test]
+#[ignore = "needs the Qwen3.6-35B-A3B model file"]
+fn api_matches_oracle_qwen36() {
+    gate("api_qwen36.json", &["--model", &qwen36_path(), "--ctx-size", "4096"]);
 }
 
 fn http(method: &str, path: &str, body: Option<&Value>) -> (u16, String) {

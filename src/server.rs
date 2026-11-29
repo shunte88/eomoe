@@ -13,7 +13,7 @@ use crate::qwen3moe::Engine;
 use crate::template::ChatTemplate;
 use crate::tokenizer::Tokenizer;
 use crate::harmony::Harmony;
-use crate::toolcall::{GlmSplit, Splitter, ToolCall};
+use crate::toolcall::{Splitter, ThinkSplit, ToolCall};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -41,8 +41,10 @@ pub struct App {
     busy: Arc<AtomicUsize>,
     /// gpt-oss: chat output is Harmony (crate::harmony).
     harmony: bool,
-    /// GLM: `<think>` reasoning and `<arg_key>` tool calls; the token that opens reasoning.
-    glm_think: Option<u32>,
+    /// GLM / Qwen3.6: `<think>` reasoning; the tokens that open and close it.
+    think: Option<(u32, u32)>,
+    /// GLM: `<arg_key>` tool calls.
+    glm: bool,
 }
 
 /// Request limits (`--max-request-mb`, `--queue-limit`, `--req-timeout`).
@@ -121,8 +123,9 @@ impl App {
             .map_err(|e| e.to_string())?;
         let (n_ctx, n_seq) = ready.recv().map_err(|_| "model thread died while loading".to_string())??;
         let harmony = tok.token_id("<|channel|>").is_some();
-        let glm_think = tok.token_id("<arg_key>").and(tok.token_id("<think>"));
-        Ok(Arc::new(Self { tok, tpl, jobs, alias, n_ctx, ollama, limits, n_seq, busy: Arc::default(), harmony, glm_think }))
+        let think = tok.token_id("<think>").zip(tok.token_id("</think>"));
+        let glm = tok.token_id("<arg_key>").is_some();
+        Ok(Arc::new(Self { tok, tpl, jobs, alias, n_ctx, ollama, limits, n_seq, busy: Arc::default(), harmony, think, glm }))
     }
 }
 
@@ -286,7 +289,9 @@ impl App {
         let (gtx, mut grx) = tmpsc::unbounded_channel();
         let (otx, orx) = tmpsc::unbounded_channel();
         let n_prompt = prompt.len();
-        let think_open = self.glm_think.is_some_and(|t| prompt.last() == Some(&t));
+        // Reasoning is open when the prompt's last `<think>` is unclosed (GLM ends the prompt with
+        // `<think>`, Qwen3.6 with `<think>\n`).
+        let think_open = self.think.is_some_and(|(o, c)| prompt.iter().rposition(|&t| t == o).is_some_and(|i| !prompt[i..].contains(&c)));
         self.jobs.send(request(prompt, chat.max_tokens, chat.sampling, gtx)).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "model thread stopped"))?;
         let app = self.clone();
         let has_tools = chat.tools.as_array().is_some_and(|t| !t.is_empty());
@@ -296,8 +301,8 @@ impl App {
             Split::Qwen(Splitter::new(has_tools))
         } else if self.harmony {
             Split::Harmony(Harmony::new(has_tools))
-        } else if self.glm_think.is_some() {
-            Split::Glm(GlmSplit::new(think_open, has_tools))
+        } else if self.think.is_some() {
+            Split::Think(ThinkSplit::new(think_open, has_tools, self.glm))
         } else {
             Split::Qwen(Splitter::new(has_tools))
         };
@@ -374,11 +379,11 @@ impl App {
     }
 }
 
-/// Chat output parsing: Qwen3-Coder tool calls, gpt-oss Harmony channels, or GLM.
+/// Chat output parsing: Qwen3-Coder tool calls, gpt-oss Harmony channels, or `<think>` reasoning.
 enum Split {
     Qwen(Splitter),
     Harmony(Harmony),
-    Glm(GlmSplit),
+    Think(ThinkSplit),
 }
 
 impl Split {
@@ -387,7 +392,7 @@ impl Split {
         match self {
             Split::Qwen(s) => (String::new(), s.push(t)),
             Split::Harmony(h) => h.push(t),
-            Split::Glm(g) => g.push(t),
+            Split::Think(g) => g.push(t),
         }
     }
     fn finish(self, tools: &Value) -> (String, String, Vec<ToolCall>) {
@@ -397,7 +402,7 @@ impl Split {
                 (String::new(), c, calls)
             }
             Split::Harmony(h) => h.finish(),
-            Split::Glm(g) => g.finish(tools),
+            Split::Think(g) => g.finish(tools),
         }
     }
 }

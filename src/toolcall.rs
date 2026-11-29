@@ -1,6 +1,6 @@
 //! Qwen3-Coder tool calls in model output:
 //! `<tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n</function>\n</tool_call>`,
-//! and GLM's (`GlmSplit`): `<tool_call>NAME<arg_key>P</arg_key><arg_value>VALUE</arg_value></tool_call>`.
+//! and GLM's (`ThinkSplit` with `glm`): `<tool_call>NAME<arg_key>P</arg_key><arg_value>VALUE</arg_value></tool_call>`.
 //!
 //! `Splitter` streams the text before the first `<tool_call>` and keeps the rest, which `parse`
 //! turns into calls with JSON arguments typed by the tool's schema.
@@ -76,9 +76,9 @@ impl Splitter {
     }
 }
 
-/// GLM output: reasoning up to `</think>` when the prompt opened `<think>`, then content and
-/// `<tool_call>` blocks (llama.cpp's auto parser for the GLM-4.7 template).
-pub struct GlmSplit {
+/// GLM / Qwen3.6 output: reasoning up to `</think>` when the prompt opened `<think>`, then content
+/// and `<tool_call>` blocks in GLM's tags or Qwen3-Coder's (llama.cpp's auto parser).
+pub struct ThinkSplit {
     /// Some: still in reasoning, holding a possible partial `</think>`.
     think: Option<String>,
     calls: Splitter,
@@ -86,9 +86,9 @@ pub struct GlmSplit {
 
 const THINK_END: &str = "</think>";
 
-impl GlmSplit {
-    pub fn new(thinking: bool, tools: bool) -> Self {
-        Self { think: thinking.then(String::new), calls: Splitter { glm: true, ..Splitter::new(tools) } }
+impl ThinkSplit {
+    pub fn new(thinking: bool, tools: bool, glm: bool) -> Self {
+        Self { think: thinking.then(String::new), calls: Splitter { glm, ..Splitter::new(tools) } }
     }
 
     /// Feed generated text; returns (reasoning, content) safe to stream now.
@@ -248,7 +248,7 @@ mod tests {
     }
     #[test]
     fn glm_streams_reasoning_then_content_and_calls() {
-        let mut g = GlmSplit::new(true, true);
+        let mut g = ThinkSplit::new(true, true, true);
         let (mut r, mut c) = (String::new(), String::new());
         for d in ["Need ", "the dir.</th", "ink>Listing.<tool_", "call>shell<arg_key>command</arg_key><arg_value>[\"ls\"]</arg_value>",
                   "<arg_key>note</arg_key><arg_value>{\"a\": 1}\nx</arg_value><arg_key>n</arg_key><arg_value> 3 </arg_value></tool_call>",
@@ -263,10 +263,22 @@ mod tests {
             ToolCall { name: "shell".into(), arguments: "{}".into() },
         ]);
         // Thinking off: all content; unfinished reasoning stays reasoning.
-        let mut g = GlmSplit::new(false, false);
+        let mut g = ThinkSplit::new(false, false, true);
         assert_eq!(g.push("4</think>"), (String::new(), "4</think>".into()));
-        let mut g = GlmSplit::new(true, false);
+        let mut g = ThinkSplit::new(true, false, true);
         assert_eq!(g.push("hmm</"), ("hmm".into(), String::new()));
         assert_eq!(g.finish(&tools()), ("</".into(), String::new(), vec![]));
+    }
+    #[test]
+    fn qwen36_streams_reasoning_then_qwen_calls() {
+        let mut g = ThinkSplit::new(true, true, false);
+        let (mut r, mut c) = (String::new(), String::new());
+        for d in ["Check.\n</th", "ink>\n\n<tool_", "call>\n<function=shell>\n<parameter=command>\n[\"ls\"]\n</parameter>\n</function>\n</tool_call>"] {
+            let (a, b) = g.push(d);
+            (r, c) = (r + &a, c + &b);
+        }
+        let (r2, rest, calls) = g.finish(&tools());
+        assert_eq!((r.as_str(), c.as_str(), r2.as_str(), rest.as_str()), ("Check.\n", "", "", ""));
+        assert_eq!(calls, vec![ToolCall { name: "shell".into(), arguments: r#"{"command":["ls"]}"#.into() }]);
     }
 }

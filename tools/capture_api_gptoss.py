@@ -7,7 +7,8 @@ the history) into tests/golden/api_gpt-oss.json, in tools/capture_api_golden.py'
   python3 -I tools/capture_api_gptoss.py [base_url] [name]
 
 name (default gpt-oss) picks tests/golden/api_<name>.json; "glm" (GLM-4.7-Flash: <think> reasoning, its
-own tool-call tags) adds a chat_template_kwargs enable_thinking=false case.
+own tool-call tags) and "qwen36" (Qwen3.6-35B-A3B: <think> reasoning, Qwen3-Coder tool calls) add a
+chat_template_kwargs enable_thinking=false case.
 """
 import json
 import sys
@@ -54,7 +55,7 @@ CASES = {
         {"type": "function_call", "call_id": "call_01", "name": "get_weather", "arguments": json.dumps(ARGS)},
         {"type": "function_call_output", "call_id": "call_01", "output": RESULT}]}),
 }
-if NAME == "glm":
+if NAME in ("glm", "qwen36"):
     CASES["chat_nothink"] = ("/v1/chat/completions", {"messages": [{"role": "user", "content": PROMPT}], "max_tokens": 200,
                                                       "chat_template_kwargs": {"enable_thinking": False}})
 
