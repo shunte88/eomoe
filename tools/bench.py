@@ -34,6 +34,7 @@ ap.add_argument("--llama", default=str(HOME / ".local/share/local-code-llm/build
 ap.add_argument("--strata", default=str(HOME / ".local/share/eomoe/bench/rustingstrata/rustingstrata"))
 ap.add_argument("--port", type=int, default=8197)
 ap.add_argument("--out", default="bench.json")
+ap.add_argument("--mem", help="MemoryMax for every engine instead of 18G/26G (64GB-class models: 50G, user OK 2026-11-29)")
 ap.add_argument("--prompt-file", default=str(ROOT / "tests/golden/long_prompt.txt"), help="source text for long-context runs")
 a = ap.parse_args()
 
@@ -46,13 +47,13 @@ def configs():
     out = []
     for e in a.engines.split(","):
         if e == "eomoe":
-            out.append(("eomoe", "eomoe", "26G", [a.eomoe, "serve", "--model", M, "--ctx-size", str(a.ctx), "--port", str(PORT)]))
+            out.append(("eomoe", "eomoe", a.mem or "26G", [a.eomoe, "serve", "--model", M, "--ctx-size", str(a.ctx), "--port", str(PORT)]))
         elif e == "llama":
             for f in a.llama_flags or ["-ot exps=CPU"]:
-                out.append((f"llama.cpp {f}", "llama-server", "18G", [a.llama, "-m", M, "-ngl", "99", "-fa", "on", "-c", str(a.ctx),
+                out.append((f"llama.cpp {f}", "llama-server", a.mem or "18G", [a.llama, "-m", M, "-ngl", "99", "-fa", "on", "-c", str(a.ctx),
                             "--port", str(PORT), "--jinja", "--alias", "local-code", *f.split()]))
         elif e == "strata":
-            out.append(("rustingstrata", "rustingstrata", "26G", [a.strata, "serve", "--model", M, "--gpu", "--ctx", str(a.ctx),
+            out.append(("rustingstrata", "rustingstrata", a.mem or "26G", [a.strata, "serve", "--model", M, "--gpu", "--ctx", str(a.ctx),
                         "--mtp", "0", "--addr", f"127.0.0.1:{PORT}"]))
         else:
             sys.exit(f"unknown engine {e}")

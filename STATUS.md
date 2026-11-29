@@ -1774,3 +1774,17 @@ Gates (tests/phase15_coder_next.rs, eomoe fenced at 50G per the user's OK):
   - Clippy `--all-targets` clean.
 
 Not yet done: a speed bench against tuned llama.cpp and Strata, and serving with Claude Code.
+
+**Coder-Next bench** (`tools/bench.py --mem 50G`, user OK for 50G fences on 64GB-class models; 4.8K-token prompt; 1 load × 3 runs each):
+
+| Engine | Prefill tok/s | Decode tok/s |
+|---|---|---|
+| **eomoe** | **909.2** (903.1–918.1) | **42.8** (34.6–54.2) |
+| llama.cpp `-ub 2048 -b 2048 -ncmoe 44` | 389.3 | 26.1 |
+| llama.cpp `-ub 2048 -b 2048 -cmoe --moe-cache-mib 4200` | 388.5 | 26.0 |
+| llama.cpp `-cmoe --moe-cache-mib 3500` | 383.7 | 24.1 |
+
+- The other llama.cpp configs failed to load (CUDA OOM): `-ncmoe 42`, `-ncmoe 43`, and `-cmoe --moe-cache-mib 5000`.
+- RustingStrata cannot load qwen3next (`missing tensor blk.0.attn_qkv.weight`).
+- eomoe's decode range comes from two short replies (12 and 36 tokens). Its 128-token run gave 54.2.
+- eomoe leads by 2.3× on prefill and at least 1.6× on decode.
