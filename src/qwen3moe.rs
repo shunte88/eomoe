@@ -93,6 +93,63 @@ pub struct Hparams {
     pub qwen35: Option<Qwen35>,
     /// Dims of each head that RoPE rotates (head_dim but for qwen35).
     pub n_rot: usize,
+    /// gemma4: per-layer attention shapes (head_dim is then the global layers'), rope, softcap.
+    pub gemma: Option<Gemma>,
+}
+
+/// gemma-4 (llama.cpp src/models/gemma4.cpp): sliding-window layers with their own head width,
+/// KV heads and rope base; global layers with proportional rope (rope_freqs) and V = K's
+/// projection; GELU FFNs; final logit softcap.
+pub struct Gemma {
+    pub swa: Vec<bool>,
+    pub hd_swa: usize,
+    pub n_kv: Vec<usize>,
+    pub base_swa: f32,
+    /// The global layers' rope frequencies: base^(-2i/head_dim) / rope_freqs[i].
+    pub freq_global: Vec<f32>,
+    pub window: usize,
+    pub softcap: f32,
+}
+
+/// The FFN activation of [gate | up]: SiLU, gpt-oss's clamped SwiGLU, or GELU (tanh form, ggml_gelu).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Glu {
+    Silu,
+    Oai,
+    Gelu,
+}
+
+impl Hparams {
+    /// Layer li's attention (head_dim, n_head_kv).
+    pub fn attn_shape(&self, li: usize) -> (usize, usize) {
+        match &self.gemma {
+            Some(g) if g.swa[li] => (g.hd_swa, g.n_kv[li]),
+            Some(g) => (self.head_dim, g.n_kv[li]),
+            None => (self.head_dim, self.n_head_kv),
+        }
+    }
+    /// Widest K (or V) row of any layer.
+    pub fn kvd_max(&self) -> usize {
+        (0..self.n_layer).map(|i| self.attn_shape(i).0 * self.attn_shape(i).1).max().unwrap_or(0)
+    }
+    /// Sliding window of layer li (0: none).
+    pub fn window(&self, li: usize) -> usize {
+        match &self.gemma {
+            Some(g) => if g.swa[li] { g.window } else { 0 },
+            None => if li % 2 == 0 { self.swa } else { 0 },
+        }
+    }
+    /// Layer li's rope: (base, roped dims, per-pair frequency table or None for base^(-2i/n_rot)).
+    pub fn rope(&self, li: usize) -> (f32, usize, Option<&[f32]>) {
+        match &self.gemma {
+            Some(g) if g.swa[li] => (g.base_swa, g.hd_swa, None),
+            Some(g) => (self.rope_base, self.head_dim, Some(&g.freq_global)),
+            None => (self.rope_base, self.n_rot, self.rope_yarn.as_ref().map(|y| &y.0[..])),
+        }
+    }
+    pub fn glu(&self) -> Glu {
+        if self.oai { Glu::Oai } else if self.gemma.is_some() { Glu::Gelu } else { Glu::Silu }
+    }
 }
 
 /// DeltaNet widths of Qwen3.6: k heads (group_count), v heads (time_step_rank), head width
@@ -154,6 +211,21 @@ pub struct Layer {
     /// None: a dense SwiGLU layer (GLM's first), `dense` holds its gate, up, down.
     pub moe: Option<Moe>,
     pub dense: Option<[TensorInfo; 3]>,
+    pub gemma: Option<GemmaLayer>,
+}
+
+/// gemma4's extra per-layer tensors. The MoE runs beside a dense GELU MLP (`Moe::shared`, input
+/// `mlp_norm`); the experts read `Layer::ffn_norm` (pre_ffw_norm_2); the router reads
+/// rms_norm(x) / sqrt(n_embd) * router_scale; down_scale multiplies each expert's output.
+pub struct GemmaLayer {
+    pub post_attn: TensorInfo,
+    pub mlp_norm: TensorInfo,
+    pub post_mlp: TensorInfo,
+    pub post_moe: TensorInfo,
+    pub post_ffw: TensorInfo,
+    pub router_scale: TensorInfo,
+    pub down_scale: TensorInfo,
+    pub out_scale: TensorInfo,
 }
 
 pub struct Weights {
@@ -168,7 +240,7 @@ pub struct Weights {
 impl Weights {
     pub fn load(g: Gguf) -> Result<Self, String> {
         let arch = g.str("general.architecture").unwrap_or("").to_string();
-        if !["qwen3moe", "gpt-oss", "deepseek2", "qwen35moe", "qwen3next"].contains(&arch.as_str()) {
+        if !["qwen3moe", "gpt-oss", "deepseek2", "qwen35moe", "qwen3next", "qwen35", "gemma4"].contains(&arch.as_str()) {
             return Err(format!("unsupported architecture {arch:?}"));
         }
         let oai = arch == "gpt-oss";
@@ -190,31 +262,61 @@ impl Weights {
         } else {
             None
         };
-        let qwen35 = if arch == "qwen35moe" || arch == "qwen3next" {
+        let qwen35 = if arch.starts_with("qwen35") || arch == "qwen3next" {
             Some(Qwen35 { nk: u("ssm.group_count")?, nv: u("ssm.time_step_rank")?, dk: u("ssm.state_size")?, d_conv: u("ssm.conv_kernel")?, grouped: arch == "qwen3next" })
         } else {
             None
         };
+        // Dense qwen35 (Qwen3.8-27B): each FFN is a one-expert MoE, so the expert cache and the
+        // CPU hybrid path carry the FFNs that do not fit in VRAM.
+        let dense = arch == "qwen35";
+        // The trailing MTP (nextn) blocks are not part of the forward pass.
+        let n_layer = u("block_count")? - u("nextn_predict_layers").unwrap_or(0);
         let recurrent: Vec<bool> = match g.arr(&format!("{arch}.attention.recurrent_layers")) {
             Some(a) => a.iter().map(|v| matches!(v, crate::gguf::Value::Bool(true))).collect(),
-            None => (0..u("block_count")?).map(|i| qwen35.is_some() && (i + 1) % u("full_attention_interval").unwrap_or(4) != 0).collect(),
+            None => (0..n_layer).map(|i| qwen35.is_some() && (i + 1) % u("full_attention_interval").unwrap_or(4) != 0).collect(),
         };
+        let is_gemma = arch == "gemma4";
         let n_dense = if glm.is_some() { u("leading_dense_block_count").unwrap_or(0) } else { 0 };
         let n_embd = u("embedding_length")?;
         let n_head = u("attention.head_count")?;
         let t = |n: String| g.tensor(&n).cloned().ok_or(format!("missing tensor {n}"));
         let output = t("output.weight".into()).or_else(|_| t("token_embd.weight".into()))?;
+        let gemma = if is_gemma {
+            let n_kv: Vec<usize> = match g.arr("gemma4.attention.head_count_kv") {
+                Some(a) => a.iter().map(|v| match v { crate::gguf::Value::U64(n) => Some(*n as usize), crate::gguf::Value::I64(n) => Some(*n as usize), _ => None }).collect::<Option<_>>().ok_or("gemma4: bad head_count_kv")?,
+                None => vec![u("attention.head_count_kv")?; n_layer],
+            };
+            let swa: Vec<bool> = g.arr("gemma4.attention.sliding_window_pattern").ok_or("gemma4: missing sliding_window_pattern")?.iter().map(|v| matches!(v, crate::gguf::Value::Bool(true))).collect();
+            let hd = u("attention.key_length")?;
+            let base = g.f64("gemma4.rope.freq_base").unwrap_or(1e6) as f32;
+            let ff = g.f32s(&t("rope_freqs.weight".into())?).to_vec();
+            if u("embedding_length_per_layer_input").unwrap_or(0) != 0 || u("attention.shared_kv_layers").unwrap_or(0) != 0 || swa.len() != n_layer {
+                return Err("gemma4: only the 26B-A4B layout (no per-layer embeddings or shared KV) is supported".into());
+            }
+            Some(Gemma {
+                hd_swa: u("attention.key_length_swa")?,
+                base_swa: g.f64("gemma4.rope.freq_base_swa").unwrap_or(1e4) as f32,
+                freq_global: ff.iter().enumerate().map(|(i, f)| base.powf(-2.0 * i as f32 / hd as f32) / f).collect(),
+                window: u("attention.sliding_window")?,
+                softcap: g.f64("gemma4.final_logit_softcapping").unwrap_or(0.0) as f32,
+                swa,
+                n_kv,
+            })
+        } else {
+            None
+        };
         let head_dim = glm.as_ref().map_or_else(|| u("attention.key_length").unwrap_or(n_embd / n_head), |m| m.lat + m.rope);
         let hp = Hparams {
-            n_layer: u("block_count")?,
+            n_layer,
             n_embd,
             n_head,
-            n_head_kv: if glm.is_some() { 1 } else { u("attention.head_count_kv")? },
+            n_head_kv: if glm.is_some() { 1 } else if let Some(gm) = &gemma { gm.n_kv.iter().copied().max().unwrap_or(1) } else { u("attention.head_count_kv")? },
             head_dim,
             n_rot: if qwen35.is_some() { u("rope.dimension_count")? } else { head_dim },
-            n_expert: u("expert_count")?,
-            n_expert_used: u("expert_used_count")?,
-            n_ff_exp: u("expert_feed_forward_length")?,
+            n_expert: if dense { 1 } else { u("expert_count")? },
+            n_expert_used: if dense { 1 } else { u("expert_used_count")? },
+            n_ff_exp: u(if dense { "feed_forward_length" } else { "expert_feed_forward_length" })?,
             eps: g.f64(&format!("{arch}.attention.layer_norm_rms_epsilon")).ok_or("missing rms eps")? as f32,
             rope_base: g.f64(&format!("{arch}.rope.freq_base")).unwrap_or(10000.0) as f32,
             n_vocab: output.dims[1] as usize,
@@ -223,6 +325,7 @@ impl Weights {
             rope_yarn: if oai { Some(crate::gptoss::yarn(&g)?) } else { None },
             glm,
             qwen35,
+            gemma,
         };
         let layers = (0..hp.n_layer)
             .map(|i| {
@@ -246,12 +349,13 @@ impl Weights {
                     } else if is_glm {
                         Attn::Mla { q_a: b("attn_q_a")?, q_a_norm: b("attn_q_a_norm")?, q_b: b("attn_q_b")?, kv_a: b("attn_kv_a_mqa")?, kv_a_norm: b("attn_kv_a_norm")?, k_b: b("attn_k_b")?, v_b: b("attn_v_b")? }
                     } else {
-                        Attn::Gqa { wq: b("attn_q")?, wk: b("attn_k")?, wv: b("attn_v")? }
+                        // gemma4's global layers have no attn_v: V is K's projection (before k_norm).
+                        Attn::Gqa { wq: b("attn_q")?, wk: b("attn_k")?, wv: b("attn_v").or_else(|e| if is_gemma { b("attn_k") } else { Err(e) })? }
                     },
                     wo: b(if delta { "ssm_out" } else { "attn_output" })?,
                     q_norm: qwen("attn_q_norm")?,
                     k_norm: qwen("attn_k_norm")?,
-                    ffn_norm: b(if oai || is_q35 { "post_attention_norm" } else { "ffn_norm" })?,
+                    ffn_norm: b(if oai || is_q35 { "post_attention_norm" } else if is_gemma { "pre_ffw_norm_2" } else { "ffn_norm" })?,
                     bias: if oai {
                         let n = ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate_inp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];
                         Some(n.map(bias).into_iter().collect::<Result<Vec<_>, _>>()?.try_into().unwrap())
@@ -261,18 +365,39 @@ impl Weights {
                     sinks: if oai { Some(b("attn_sinks")?) } else { None },
                     moe: if i < n_dense {
                         None
+                    } else if is_gemma {
+                        // gate | up fused per expert: rows [gate (ff) | up (ff)] of expert ex.
+                        let gu = b("ffn_gate_up_exps")?;
+                        Some(Moe { router: b("ffn_gate_inp")?, gate: gu.clone(), up: gu, down: b("ffn_down_exps")?, sel_bias: None, shared: Some([b("ffn_gate")?, b("ffn_up")?, b("ffn_down")?]), shared_gate: None })
                     } else {
+                        let x = if dense { "" } else { "_exps" };
                         Some(Moe {
-                            router: b("ffn_gate_inp")?,
-                            gate: b("ffn_gate_exps")?,
-                            up: b("ffn_up_exps")?,
-                            down: b("ffn_down_exps")?,
+                            // ponytail: a dense layer's "router" is any F32 n_embd vector; one
+                            // expert softmaxes to weight 1 whatever the logit.
+                            router: b(if dense { "post_attention_norm" } else { "ffn_gate_inp" })?,
+                            gate: b(&format!("ffn_gate{x}"))?,
+                            up: b(&format!("ffn_up{x}"))?,
+                            down: b(&format!("ffn_down{x}"))?,
                             sel_bias: if is_glm { Some(bias("exp_probs_b")?) } else { None },
-                            shared: if is_glm || is_q35 { Some([b("ffn_gate_shexp")?, b("ffn_up_shexp")?, b("ffn_down_shexp")?]) } else { None },
-                            shared_gate: if is_q35 { Some(b("ffn_gate_inp_shexp")?) } else { None },
+                            shared: if is_glm || (is_q35 && !dense) { Some([b("ffn_gate_shexp")?, b("ffn_up_shexp")?, b("ffn_down_shexp")?]) } else { None },
+                            shared_gate: if is_q35 && !dense { Some(b("ffn_gate_inp_shexp")?) } else { None },
                         })
                     },
                     dense: if i < n_dense { Some([b("ffn_gate")?, b("ffn_up")?, b("ffn_down")?]) } else { None },
+                    gemma: if is_gemma {
+                        Some(GemmaLayer {
+                            post_attn: b("post_attention_norm")?,
+                            mlp_norm: b("ffn_norm")?,
+                            post_mlp: b("post_ffw_norm_1")?,
+                            post_moe: b("post_ffw_norm_2")?,
+                            post_ffw: b("post_ffw_norm")?,
+                            router_scale: t(format!("blk.{i}.ffn_gate_inp.scale"))?,
+                            down_scale: t(format!("blk.{i}.ffn_down_exps.scale"))?,
+                            out_scale: b("layer_output_scale")?,
+                        })
+                    } else {
+                        None
+                    },
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -297,9 +422,11 @@ impl Weights {
     pub fn expert(&self, l: &Layer, ex: usize) -> Vec<&[u8]> {
         let (e, ff) = (self.hp.n_embd, self.hp.n_ff_exp);
         let Some(m) = &l.moe else { return vec![] };
+        // gemma4: one [gate | up] tensor, 2 * ff rows per expert.
+        let (g0, u0) = if m.gate.offset == m.up.offset { (2 * ex * ff, (2 * ex + 1) * ff) } else { (ex * ff, ex * ff) };
         let mut v = vec![
-            self.rows(&m.gate, ex * ff, (ex + 1) * ff),
-            self.rows(&m.up, ex * ff, (ex + 1) * ff),
+            self.rows(&m.gate, g0, g0 + ff),
+            self.rows(&m.up, u0, u0 + ff),
             self.rows(&m.down, ex * e, (ex + 1) * e),
         ];
         if let Some(b) = &l.bias {
@@ -314,7 +441,15 @@ impl Weights {
         match (&self.hp.glm, self.layers[li].moe.as_ref().and_then(|m| m.sel_bias.as_ref())) {
             (Some(glm), Some(b)) => route_sigmoid(logits, self.g.f32s(b), k, glm.w_scale),
             _ if self.hp.oai => route_oai(logits, n, k),
-            _ => route(logits, n, k),
+            _ => {
+                let mut r = route(logits, n, k);
+                // gemma4: the per-expert output scale folds into the routing weight.
+                if let Some(gl) = &self.layers[li].gemma {
+                    let s = self.g.f32s(&gl.down_scale);
+                    r.iter_mut().flatten().for_each(|(ex, w)| *w *= s[*ex]);
+                }
+                r
+            }
         }
     }
 }
@@ -391,13 +526,16 @@ pub fn route_oai(logits: &[f32], n_expert: usize, k: usize) -> Vec<Vec<(usize, f
     })
 }
 
-/// gpt-oss clamped SwiGLU (swiglu_oai: alpha 1.702, limit 7, up + 1); `silu(g) * u` otherwise.
-pub fn glu(oai: bool, g: f32, u: f32) -> f32 {
-    if oai {
-        let (g, u) = (g.min(7.0), u.clamp(-7.0, 7.0));
-        g / (1.0 + (-1.702 * g).exp()) * (u + 1.0)
-    } else {
-        g / (1.0 + (-g).exp()) * u
+/// gpt-oss clamped SwiGLU (swiglu_oai: alpha 1.702, limit 7, up + 1), `silu(g) * u`, or
+/// `gelu(g) * u` (tanh approximation, as ggml_gelu).
+pub fn glu(act: Glu, g: f32, u: f32) -> f32 {
+    match act {
+        Glu::Oai => {
+            let (g, u) = (g.min(7.0), u.clamp(-7.0, 7.0));
+            g / (1.0 + (-1.702 * g).exp()) * (u + 1.0)
+        }
+        Glu::Silu => g / (1.0 + (-g).exp()) * u,
+        Glu::Gelu => 0.5 * g * (1.0 + (0.797_884_6 * g * (1.0 + 0.044715 * g * g)).tanh()) * u,
     }
 }
 

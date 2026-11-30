@@ -16,10 +16,15 @@ const QWEN35_PRE: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[
 /// glm4 (GLM-4.x), the regex from its tokenizer.json, as HF `tokenizers` runs it.
 const GLM4_PRE: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// llama.cpp LLAMA_VOCAB_PRE_TYPE_GEMMA4: SPM-style BPE (spaces escaped to U+2581, no byte-level
+/// mapping, `<0xXX>` byte fallback); only newline runs split the text.
+const GEMMA4_PRE: &str = r"[^\n]+|[\n]+";
+
 // GGUF tokenizer.ggml.token_type values.
 const TT_UNKNOWN: i64 = 2;
 const TT_CONTROL: i64 = 3;
 const TT_USER_DEFINED: i64 = 4;
+const TT_BYTE: i64 = 6;
 
 pub struct Tokenizer {
     tokens: Vec<String>,
@@ -33,7 +38,12 @@ pub struct Tokenizer {
     byte_dec: HashMap<char, u8>,
     pre: Regex,
     ignore_merges: bool,
+    /// gemma4: SPM-style BPE (see GEMMA4_PRE).
+    spm: bool,
     pub eos: u32,
+    /// Prepended to prompts (`encode_prompt`): tokenizer.ggml.add_bos_token, forced for gemma4
+    /// as llama.cpp does (PR 21500).
+    bos: Option<u32>,
 }
 
 /// GPT-2 bytes_to_unicode: printable bytes map to themselves, the rest to U+0100 upward.
@@ -67,7 +77,8 @@ impl Tokenizer {
             ("gpt2", "qwen35") => (QWEN35_PRE, false),
             ("gpt2", "gpt-4o") => (GPT4O_PRE, false),
             ("gpt2", "glm4") => (GLM4_PRE, true),
-            _ => return Err(format!("unsupported tokenizer {model}/{pre} (gpt2 with qwen2, qwen35, gpt-4o or glm4)")),
+            ("gemma4", _) => (GEMMA4_PRE, false),
+            _ => return Err(format!("unsupported tokenizer {model}/{pre} (gpt2 with qwen2, qwen35, gpt-4o or glm4; gemma4)")),
         };
         let strs = |k: &str| -> Result<Vec<String>, String> {
             g.arr(k)
@@ -104,6 +115,8 @@ impl Tokenizer {
         let byte_enc = bytes_to_unicode();
         let byte_dec = byte_enc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         let eos = g.u64("tokenizer.ggml.eos_token_id").ok_or("missing eos_token_id")? as u32;
+        let add_bos = model == "gemma4" || g.bool("tokenizer.ggml.add_bos_token") == Some(true);
+        let bos = if add_bos { Some(g.u64("tokenizer.ggml.bos_token_id").ok_or("missing bos_token_id")? as u32) } else { None };
 
         Ok(Self {
             tokens,
@@ -115,7 +128,9 @@ impl Tokenizer {
             byte_dec,
             pre: Regex::new(pre_re).map_err(|e| e.to_string())?,
             ignore_merges,
+            spm: model == "gemma4",
             eos,
+            bos,
         })
     }
 
@@ -170,7 +185,8 @@ impl Tokenizer {
             match f {
                 Frag::Tok(id) => out.push(id),
                 Frag::Raw(s) => {
-                    for m in self.pre.find_iter(s) {
+                    let s = if self.spm { s.replace(' ', "\u{2581}") } else { s.to_string() };
+                    for m in self.pre.find_iter(&s) {
                         self.bpe_word(m.expect("pre-tokenizer regex").as_str(), &mut out);
                     }
                 }
@@ -179,27 +195,43 @@ impl Tokenizer {
         out
     }
 
+    /// A prompt as llama-server tokenizes it (add_special, parse_special): BOS first if the
+    /// model wants one.
+    pub fn encode_prompt(&self, text: &str) -> Vec<u32> {
+        let mut out: Vec<u32> = self.bos.into_iter().collect();
+        out.extend(self.encode(text, true));
+        out
+    }
+
     fn bpe_word(&self, word: &str, out: &mut Vec<u32>) {
-        let mapped: String = word.bytes().map(|b| self.byte_enc[b as usize]).collect();
-        if let Some(&id) = self.ignore_merges.then(|| self.ids.get(&mapped)).flatten() {
+        let mapped: String = if self.spm { word.to_string() } else { word.bytes().map(|b| self.byte_enc[b as usize]).collect() };
+        // gemma4: a run of newlines is one token when the vocab has it (llama.cpp PR 21343).
+        let whole = self.ignore_merges || (self.spm && mapped.bytes().all(|b| b == b'\n'));
+        if let Some(&id) = whole.then(|| self.ids.get(&mapped)).flatten() {
             return out.push(id);
         }
-        let mut syms: Vec<u32> = mapped
-            .chars()
-            .map(|c| self.ids[c.encode_utf8(&mut [0; 4]) as &str])
-            .collect();
+        // Err(c): a char outside the vocab (spm only), emitted as <0xXX> byte tokens.
+        let mut syms: Vec<Result<u32, char>> = mapped.chars().map(|c| self.ids.get(c.encode_utf8(&mut [0; 4]) as &str).copied().ok_or(c)).collect();
         // ponytail: O(n^2) per word; fine for normal words, switch to a heap if huge words show up in profiles.
         loop {
             let best = syms
                 .windows(2)
                 .enumerate()
-                .filter_map(|(i, w)| self.merges.get(&(w[0], w[1])).map(|&(rank, id)| (rank, i, id)))
+                .filter_map(|(i, w)| match w {
+                    [Ok(a), Ok(b)] => self.merges.get(&(*a, *b)).map(|&(rank, id)| (rank, i, id)),
+                    _ => None,
+                })
                 .min();
             let Some((_, i, id)) = best else { break };
-            syms[i] = id;
-            syms.remove(i + 1);
+            syms[i] = Ok(id);
+            let _ = syms.remove(i + 1);
         }
-        out.extend(syms);
+        for s in syms {
+            match s {
+                Ok(id) => out.push(id),
+                Err(c) => out.extend(c.encode_utf8(&mut [0; 4]).bytes().filter_map(|b| self.ids.get(&format!("<0x{b:02X}>")).copied())),
+            }
+        }
     }
 
     /// Raw bytes of a token sequence (special-token text included).
@@ -209,6 +241,8 @@ impl Tokenizer {
             let t = &self.tokens[id as usize];
             match self.types[id as usize] {
                 TT_CONTROL | TT_USER_DEFINED | TT_UNKNOWN => out.extend_from_slice(t.as_bytes()),
+                TT_BYTE if self.spm => out.extend(u8::from_str_radix(&t[3..5], 16).ok()),
+                _ if self.spm => out.extend_from_slice(t.replace('\u{2581}', " ").as_bytes()),
                 _ => out.extend(t.chars().filter_map(|c| self.byte_dec.get(&c))),
             }
         }

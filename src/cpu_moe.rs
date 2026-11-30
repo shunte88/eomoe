@@ -22,11 +22,11 @@ pub struct ExpertJob<'a> {
 const ROWS_PER_TASK: usize = 64;
 
 /// out[r] += sum over jobs routed to row r of weight * down(glu(gate h[r], up h[r])), biases
-/// added after each matvec when the job has them (`qwen3moe::glu`, `oai` for gpt-oss).
+/// added after each matvec when the job has them (`qwen3moe::glu` as `act`).
 /// `h` and `out` are rows of `e`; experts have hidden size `ff`. Contributions are summed in
 /// job order, so the result does not depend on threading.
-pub fn moe(jobs: &[ExpertJob], h: &[f32], e: usize, ff: usize, oai: bool, out: &mut [f32]) {
-    pool().install(|| moe_in_pool(jobs, h, e, ff, oai, out))
+pub fn moe(jobs: &[ExpertJob], h: &[f32], e: usize, ff: usize, act: crate::qwen3moe::Glu, out: &mut [f32]) {
+    pool().install(|| moe_in_pool(jobs, h, e, ff, act, out))
 }
 
 /// f32 `i` of raw little-endian bias bytes, 0 without a bias.
@@ -45,7 +45,7 @@ fn pool() -> &'static rayon::ThreadPool {
     })
 }
 
-fn moe_in_pool(jobs: &[ExpertJob], h: &[f32], e: usize, ff: usize, oai: bool, out: &mut [f32]) {
+fn moe_in_pool(jobs: &[ExpertJob], h: &[f32], e: usize, ff: usize, act: crate::qwen3moe::Glu, out: &mut [f32]) {
     // gate | up | SwiGLU fused per (job, block of ROWS_PER_TASK hidden units): act^T [unit][token].
     let mut act_t: Vec<Vec<f32>> = jobs.iter().map(|j| vec![0f32; j.rows.len() * ff]).collect();
     let tasks: Vec<(usize, usize, &mut [f32])> = act_t
@@ -67,7 +67,7 @@ fn moe_in_pool(jobs: &[ExpertJob], h: &[f32], e: usize, ff: usize, oai: bool, ou
                 let x = &h[j.rows[t].0 * e..(j.rows[t].0 + 1) * e];
                 let g = dot(j.ty[0], gr, x) + bias(j.bias.map(|b| b[0]), i);
                 let u = dot(j.ty[1], ur, x) + bias(j.bias.map(|b| b[1]), i);
-                *v = crate::qwen3moe::glu(oai, g, u);
+                *v = crate::qwen3moe::glu(act, g, u);
             }
         }
     });
@@ -266,7 +266,7 @@ mod tests {
         let h: Vec<f32> = (0..3 * e).map(|i| ((i * 13 % 29) as f32 - 14.0) / 14.0).collect();
         let job = ExpertJob { w: [&gw, &uw, &dw], ty: [GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::Q6_K], bias: None, rows: vec![(0, 0.5), (2, 0.25)] };
         let mut out = vec![1f32; 3 * e];
-        moe(&[job], &h, e, ff, false, &mut out);
+        moe(&[job], &h, e, ff, crate::qwen3moe::Glu::Silu, &mut out);
         // Reference: dequantize everything, plain f64 loops.
         let deq = |ty, w: &[u8], rows: usize, k: usize| {
             let mut m = vec![0f32; rows * k];
@@ -309,7 +309,7 @@ mod tests {
                         ExpertJob { w: [&w[0], &w[1], &w[2]], ty: [GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::Q6_K], bias: None, rows: (0..rows).map(|r| ((j + r) % 4, 0.1)).collect() }
                     })
                     .collect();
-                moe(&jobs, &h, e, ff, false, &mut out);
+                moe(&jobs, &h, e, ff, crate::qwen3moe::Glu::Silu, &mut out);
             }
             let us = t0.elapsed().as_micros() as f64 / iters as f64;
             let bytes: usize = ws[0].iter().map(|b| b.len()).sum::<usize>() * per;

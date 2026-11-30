@@ -1,6 +1,7 @@
 //! Qwen3-Coder tool calls in model output:
 //! `<tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n</function>\n</tool_call>`,
-//! and GLM's (`ThinkSplit` with `glm`): `<tool_call>NAME<arg_key>P</arg_key><arg_value>VALUE</arg_value></tool_call>`.
+//! GLM's: `<tool_call>NAME<arg_key>P</arg_key><arg_value>VALUE</arg_value></tool_call>`, and gemma4's:
+//! `<|tool_call>call:NAME{key:<|"|>text<|"|>,n:3,list:[...]}<tool_call|>` (llama.cpp common/parsers/gemma4.cpp).
 //!
 //! `Splitter` streams the text before the first `<tool_call>` and keeps the rest, which `parse`
 //! turns into calls with JSON arguments typed by the tool's schema.
@@ -8,6 +9,15 @@
 /// A call starts at `<tool_call>`, or at a bare `<function=` (Qwen3-Coder sometimes omits the
 /// wrapper); up to two newlines before it are not content (llama.cpp qwen3-coder parser).
 const STARTS: [&str; 2] = ["<tool_call>", "<function="];
+const GEMMA_STARTS: [&str; 1] = ["<|tool_call>"];
+
+/// The model family whose reasoning and tool-call tags the output uses.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Dialect {
+    Qwen,
+    Glm,
+    Gemma,
+}
 
 /// A parsed call: arguments is a JSON object as text.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,16 +32,20 @@ pub struct Splitter {
     held: String,
     in_calls: bool,
     enabled: bool,
-    glm: bool,
+    dialect: Dialect,
 }
 
 impl Splitter {
     pub fn new(enabled: bool) -> Self {
-        Self { held: String::new(), in_calls: false, enabled, glm: false }
+        Self { held: String::new(), in_calls: false, enabled, dialect: Dialect::Qwen }
     }
 
     fn starts(&self) -> &'static [&'static str] {
-        if self.glm { &STARTS[..1] } else { &STARTS }
+        match self.dialect {
+            Dialect::Qwen => &STARTS,
+            Dialect::Glm => &STARTS[..1],
+            Dialect::Gemma => &GEMMA_STARTS,
+        }
     }
 
     /// Feed generated text; returns content that is safe to stream now.
@@ -67,7 +81,11 @@ impl Splitter {
     /// End of generation: (remaining content, tool calls). Text after the calls is dropped.
     pub fn finish(self, tools: &serde_json::Value) -> (String, Vec<ToolCall>) {
         if self.in_calls {
-            let calls = if self.glm { parse_glm(&self.held, tools) } else { parse(&self.held, tools) };
+            let calls = match self.dialect {
+                Dialect::Qwen => parse(&self.held, tools),
+                Dialect::Glm => parse_glm(&self.held, tools),
+                Dialect::Gemma => parse_gemma(&self.held),
+            };
             if !calls.is_empty() {
                 return (String::new(), calls);
             }
@@ -77,36 +95,68 @@ impl Splitter {
 }
 
 /// GLM / Qwen3.6 output: reasoning up to `</think>` when the prompt opened `<think>`, then content
-/// and `<tool_call>` blocks in GLM's tags or Qwen3-Coder's (llama.cpp's auto parser).
+/// and `<tool_call>` blocks in GLM's tags or Qwen3-Coder's (llama.cpp's auto parser). gemma4: the
+/// model opens reasoning itself with `<|channel>thought`, closed by `<channel|>` or a tool call.
 pub struct ThinkSplit {
-    /// Some: still in reasoning, holding a possible partial `</think>`.
+    /// gemma4: the output so far while it may still open `<|channel>thought`.
+    lead: Option<String>,
+    /// Some: still in reasoning, holding a possible partial end tag.
     think: Option<String>,
     calls: Splitter,
 }
 
-const THINK_END: &str = "</think>";
+const THINK_END: [&str; 1] = ["</think>"];
+const GEMMA_THINK: &str = "<|channel>thought";
+/// The tool call ends gemma4's reasoning and stays in the output.
+const GEMMA_THINK_END: [&str; 2] = ["<channel|>", "<|tool_call>"];
 
 impl ThinkSplit {
-    pub fn new(thinking: bool, tools: bool, glm: bool) -> Self {
-        Self { think: thinking.then(String::new), calls: Splitter { glm, ..Splitter::new(tools) } }
+    pub fn new(thinking: bool, tools: bool, dialect: Dialect) -> Self {
+        let gemma = dialect == Dialect::Gemma;
+        Self { lead: gemma.then(String::new), think: thinking.then(String::new), calls: Splitter { dialect, ..Splitter::new(tools) } }
     }
 
     /// Feed generated text; returns (reasoning, content) safe to stream now.
     pub fn push(&mut self, delta: &str) -> (String, String) {
+        if let Some(l) = &mut self.lead {
+            l.push_str(delta);
+            let t = l.trim_start();
+            // Undecided until the text departs from the tag, or reasoning text follows it.
+            if GEMMA_THINK.starts_with(t) || t.strip_prefix(GEMMA_THINK).is_some_and(|r| r.trim().is_empty()) {
+                return (String::new(), String::new());
+            }
+            let l = self.lead.take().unwrap();
+            return match l.trim_start().strip_prefix(GEMMA_THINK) {
+                Some(r) => {
+                    self.think = Some(String::new());
+                    self.push(r.trim_start())
+                }
+                None => (String::new(), self.calls.push(&l)),
+            };
+        }
+        let gemma = self.calls.dialect == Dialect::Gemma;
         let Some(h) = &mut self.think else { return (String::new(), self.calls.push(delta)) };
         h.push_str(delta);
-        if let Some(p) = h.find(THINK_END) {
-            let (r, rest) = (h[..p].to_owned(), h[p + THINK_END.len()..].to_owned());
+        let ends: &[&str] = if gemma { &GEMMA_THINK_END } else { &THINK_END };
+        if let Some((p, m)) = ends.iter().filter_map(|m| h.find(m).map(|p| (p, *m))).min_by_key(|x| x.0) {
+            let cut = if m == GEMMA_THINK_END[1] { p } else { p + m.len() };
+            let (r, rest) = (h[..p].to_owned(), h[cut..].to_owned());
             self.think = None;
             return (r, self.calls.push(&rest));
         }
-        let keep = (1..THINK_END.len()).filter(|&n| h.ends_with(&THINK_END[..n])).max().unwrap_or(0);
+        let keep = ends.iter().flat_map(|m| (1..m.len()).filter(|&n| h.ends_with(&m[..n]))).max().unwrap_or(0);
         let r: String = h.drain(..h.len() - keep).collect();
         (r, String::new())
     }
 
     /// End of generation: (reasoning, content) still held, and the tool calls.
     pub fn finish(self, tools: &serde_json::Value) -> (String, String, Vec<ToolCall>) {
+        if let Some(l) = self.lead {
+            // Ended undecided: an empty reasoning opener, or short content.
+            let t = l.trim_start();
+            let opener = GEMMA_THINK.starts_with(t) || t.starts_with(GEMMA_THINK);
+            return (String::new(), if opener { String::new() } else { l }, vec![]);
+        }
         match self.think {
             Some(h) => (h, String::new(), vec![]),
             None => {
@@ -143,6 +193,72 @@ fn parse_glm(s: &str, tools: &serde_json::Value) -> Vec<ToolCall> {
         calls.push(ToolCall { name, arguments: format!("{{{}}}", args.join(",")) });
     }
     calls
+}
+
+/// Every complete gemma4 `<|tool_call>call:NAME{...}<tool_call|>`, arguments as JSON.
+fn parse_gemma(s: &str) -> Vec<ToolCall> {
+    let mut calls = vec![];
+    let mut rest = s;
+    while let Some(p) = rest.find("<|tool_call>call:") {
+        rest = &rest[p + "<|tool_call>call:".len()..];
+        let Some(b) = rest.find('{') else { break };
+        let name = rest[..b].trim().to_owned();
+        let Some((args, r)) = gemma_value(&rest[b..]) else { break };
+        calls.push(ToolCall { name, arguments: args });
+        rest = r;
+    }
+    calls
+}
+
+const GQ: &str = "<|\"|>";
+
+/// One gemma4 value at the start of s (after spaces) as JSON, and the text after it.
+fn gemma_value(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_start();
+    if let Some(r) = s.strip_prefix(GQ) {
+        let e = r.find(GQ)?;
+        return Some((json_str(&r[..e]), &r[e + GQ.len()..]));
+    }
+    let (open, close) = match s.as_bytes().first()? {
+        b'{' => ('{', '}'),
+        b'[' => ('[', ']'),
+        _ => {
+            // number, true, false, null; anything else as a string.
+            let e = s.find([',', '}', ']']).unwrap_or(s.len());
+            let v = s[..e].trim();
+            let ok = serde_json::from_str::<serde_json::Value>(v).is_ok_and(|x| !x.is_string() && !x.is_object() && !x.is_array());
+            return Some((if ok { v.to_owned() } else { json_str(v) }, &s[e..]));
+        }
+    };
+    let (mut out, mut r) = (vec![], s[1..].trim_start());
+    while !r.starts_with(close) {
+        if open == '{' {
+            // Keys are bare, or quoted in <|"|>, " or '.
+            let (key, after) = if let Some(k) = r.strip_prefix(GQ) {
+                let e = k.find(GQ)?;
+                (&k[..e], &k[e + GQ.len()..])
+            } else if let Some(q) = r.strip_prefix(['"', '\'']) {
+                let e = q.find(r.chars().next()?)?;
+                (&q[..e], &q[e + 1..])
+            } else {
+                let e = r.find(':')?;
+                (r[..e].trim(), &r[e..])
+            };
+            let (v, after) = gemma_value(after.trim_start().strip_prefix(':')?)?;
+            out.push(format!("{}:{v}", json_str(key)));
+            r = after;
+        } else {
+            let (v, after) = gemma_value(r)?;
+            out.push(v);
+            r = after;
+        }
+        r = r.trim_start();
+        r = r.strip_prefix(',').unwrap_or(r).trim_start();
+        if r.is_empty() {
+            return None;
+        }
+    }
+    Some((format!("{open}{}{close}", out.join(",")), &r[1..]))
 }
 
 /// The `properties` of tool `name`'s parameters.
@@ -248,7 +364,7 @@ mod tests {
     }
     #[test]
     fn glm_streams_reasoning_then_content_and_calls() {
-        let mut g = ThinkSplit::new(true, true, true);
+        let mut g = ThinkSplit::new(true, true, Dialect::Glm);
         let (mut r, mut c) = (String::new(), String::new());
         for d in ["Need ", "the dir.</th", "ink>Listing.<tool_", "call>shell<arg_key>command</arg_key><arg_value>[\"ls\"]</arg_value>",
                   "<arg_key>note</arg_key><arg_value>{\"a\": 1}\nx</arg_value><arg_key>n</arg_key><arg_value> 3 </arg_value></tool_call>",
@@ -263,15 +379,15 @@ mod tests {
             ToolCall { name: "shell".into(), arguments: "{}".into() },
         ]);
         // Thinking off: all content; unfinished reasoning stays reasoning.
-        let mut g = ThinkSplit::new(false, false, true);
+        let mut g = ThinkSplit::new(false, false, Dialect::Glm);
         assert_eq!(g.push("4</think>"), (String::new(), "4</think>".into()));
-        let mut g = ThinkSplit::new(true, false, true);
+        let mut g = ThinkSplit::new(true, false, Dialect::Glm);
         assert_eq!(g.push("hmm</"), ("hmm".into(), String::new()));
         assert_eq!(g.finish(&tools()), ("</".into(), String::new(), vec![]));
     }
     #[test]
     fn qwen36_streams_reasoning_then_qwen_calls() {
-        let mut g = ThinkSplit::new(true, true, false);
+        let mut g = ThinkSplit::new(true, true, Dialect::Qwen);
         let (mut r, mut c) = (String::new(), String::new());
         for d in ["Check.\n</th", "ink>\n\n<tool_", "call>\n<function=shell>\n<parameter=command>\n[\"ls\"]\n</parameter>\n</function>\n</tool_call>"] {
             let (a, b) = g.push(d);
@@ -280,5 +396,31 @@ mod tests {
         let (r2, rest, calls) = g.finish(&tools());
         assert_eq!((r.as_str(), c.as_str(), r2.as_str(), rest.as_str()), ("Check.\n", "", "", ""));
         assert_eq!(calls, vec![ToolCall { name: "shell".into(), arguments: r#"{"command":["ls"]}"#.into() }]);
+    }
+    #[test]
+    fn gemma_streams_thought_channel_then_calls() {
+        let mut g = ThinkSplit::new(false, true, Dialect::Gemma);
+        let (mut r, mut c) = (String::new(), String::new());
+        for d in ["<|channel>", "thought", "\n", "List it.", "<channel|>", "Sure.", "<|tool_call>call:shell{command:[<|\"|>ls<|\"|>,<|\"|>-l<|\"|>],",
+                  "n:3,opts:{deep:true,\"why\":<|\"|>a, b}<|\"|>},z:null}<tool_call|>", "<|tool_call>call:shell{}<tool_call|>"] {
+            let (a, b) = g.push(d);
+            (r, c) = (r + &a, c + &b);
+        }
+        let (r2, rest, calls) = g.finish(&tools());
+        assert_eq!((r.as_str(), c.as_str(), r2.as_str(), rest.as_str()), ("List it.", "Sure.", "", ""));
+        assert_eq!(calls, vec![
+            ToolCall { name: "shell".into(), arguments: r#"{"command":["ls","-l"],"n":3,"opts":{"deep":true,"why":"a, b}"},"z":null}"#.into() },
+            ToolCall { name: "shell".into(), arguments: "{}".into() },
+        ]);
+        // A tool call straight from the thought channel; plain content; an empty channel.
+        let mut g = ThinkSplit::new(false, true, Dialect::Gemma);
+        assert_eq!(g.push("<|channel>thought\nhm<|tool_call>call:shell{}<tool_call|>"), ("hm".into(), String::new()));
+        assert_eq!(g.finish(&tools()).2.len(), 1);
+        let mut g = ThinkSplit::new(false, false, Dialect::Gemma);
+        assert_eq!(g.push("<"), (String::new(), String::new()));
+        assert_eq!(g.push("b>Paris"), (String::new(), "<b>Paris".into()));
+        let mut g = ThinkSplit::new(false, false, Dialect::Gemma);
+        assert_eq!(g.push("<|channel>thought\n"), (String::new(), String::new()));
+        assert_eq!(g.finish(&tools()), (String::new(), String::new(), vec![]));
     }
 }

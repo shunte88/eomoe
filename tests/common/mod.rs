@@ -59,6 +59,24 @@ pub const QWEN36_FLOOR_MEAN: f64 = 0.1453;
 /// floor (GPU, `-cmoe -nr`) 0/110 flips, top-5 set differs on 27 steps, mean |dlogprob| 0.2137.
 pub const CODER_NEXT_FLOOR_MEAN: f64 = 0.2137;
 
+/// Qwen3.8-27B (tests/golden/greedy_qwen38.json, 109 steps): llama.cpp's `-fa off` backend floor
+/// (GPU, dense FFNs on the CPU) 1/109 flips, top-5 set differs on 11 steps, mean |dlogprob| 0.0927.
+/// Its one flip (case 4 step 1, golden margin 0.1012) is the same step and token as eomoe's, so the
+/// tie sits above it (as GLM_TIE does).
+pub const QWEN38_TIE: f32 = 0.12;
+pub const QWEN38_FLOOR_MEAN: f64 = 0.0927;
+
+/// gemma-4-26B-A4B-it Q4_0 (tests/golden/greedy_gemma4.json, 109 steps, every prompt starting
+/// with <bos>): llama.cpp's `-fa off` backend floor (GPU, `-ot exps=CPU`) 2/109 flips, top-5 set
+/// differs on 25 steps, mean |dlogprob| 0.2366.
+pub const GEMMA4_TIE: f32 = 0.1;
+pub const GEMMA4_FLOOR_MEAN: f64 = 0.2366;
+/// greedy_gemma4_long.json (3552-token chat, past the 1024 window): fa-off floor 0/32 flips, mean 0.1902.
+pub const GEMMA4_LONG_FLOOR_MEAN: f64 = 0.1902;
+/// llama.cpp moves this case's logprobs by up to 0.95 against itself (fa on vs off): step 25's
+/// 0.29 margin (18710 vs 2455) is a tie at that noise.
+pub const GEMMA4_LONG_TIE: f32 = 0.3;
+
 pub fn log_softmax(l: &[f32]) -> Vec<f32> {
     let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let lse = m + l.iter().map(|x| ((x - m) as f64).exp()).sum::<f64>().ln() as f32;

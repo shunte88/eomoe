@@ -20,6 +20,7 @@ pub enum Value {
 pub enum GgmlType {
     F32,
     F16,
+    Q4_0,
     Q8_0,
     Q4_K,
     Q5_K,
@@ -33,6 +34,7 @@ impl GgmlType {
         Some(match id {
             0 => Self::F32,
             1 => Self::F16,
+            2 => Self::Q4_0,
             8 => Self::Q8_0,
             12 => Self::Q4_K,
             13 => Self::Q5_K,
@@ -47,6 +49,7 @@ impl GgmlType {
         match self {
             Self::F32 => (1, 4),
             Self::F16 | Self::BF16 => (1, 2),
+            Self::Q4_0 => (32, 18),
             Self::Q8_0 => (32, 34),
             Self::Q4_K => (256, 144),
             Self::Q5_K => (256, 176),
@@ -218,6 +221,13 @@ impl Gguf {
     pub fn f64(&self, k: &str) -> Option<f64> {
         match self.meta.get(k)? {
             Value::F64(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn bool(&self, k: &str) -> Option<bool> {
+        match self.meta.get(k)? {
+            Value::Bool(v) => Some(*v),
             _ => None,
         }
     }

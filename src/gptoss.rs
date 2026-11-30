@@ -7,7 +7,7 @@
 use crate::cpu::rmsnorm;
 use crate::gguf::{Gguf, TensorInfo};
 use crate::quant::{dequant_row, dot, matmul};
-use crate::qwen3moe::{glu, route_oai, Engine};
+use crate::qwen3moe::{glu, Glu, route_oai, Engine};
 use rayon::prelude::*;
 
 struct Layer {
@@ -232,7 +232,7 @@ impl Engine for CpuModel {
                 let xin: Vec<f32> = toks.iter().flat_map(|&(ti, _)| h[ti * e..][..e].iter().copied()).collect();
                 let gate = self.linear(&l.gate, ex * ff..(ex + 1) * ff, &xin);
                 let up = self.linear(&l.up, ex * ff..(ex + 1) * ff, &xin);
-                let act: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| glu(true, g, u)).collect();
+                let act: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| glu(Glu::Oai, g, u)).collect();
                 let down = self.linear(&l.down, ex * e..(ex + 1) * e, &act);
                 for (j, &(ti, wgt)) in toks.iter().enumerate() {
                     moe[ti * e..][..e].iter_mut().zip(&down[j * e..][..e]).for_each(|(a, b)| *a += wgt * b);

@@ -4,7 +4,8 @@
 splits added tokens).
 
 Usage: uv run --with tokenizers python tools/capture_tokenize_hf.py openai/gpt-oss-20b gpt-oss
-       (also zai-org/GLM-4.7-Flash glm, Qwen/Qwen3.6-35B-A3B qwen36)
+       (also zai-org/GLM-4.7-Flash glm, Qwen/Qwen3.6-35B-A3B qwen36,
+       google/gemma-4-26B-A4B-it gemma4)
 """
 import json, sys
 from pathlib import Path
@@ -26,6 +27,10 @@ texts += [
     "नमस्ते दुनिया ক্ষমা தமிழ் ภาษาไทย",  # \p{M} combining marks (qwen35 pre-tokenizer)
     "<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=f>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call><|im_end|>",
 ]
+if name == "gemma4":  # SPM-style BPE: byte fallback, newline runs, its own turn tokens
+    texts += ["<bos><|turn>user\nHi there<turn|>\n<|turn>model\n<|channel>thought\n<channel|>Hello<turn|>",
+              "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n x", "\x01\x7f\u0378 rare \U0001fae9 bytes",
+              " leading space", "two  spaces   three"]
 out = []
 for t in dict.fromkeys(texts):
     ids = tok.encode(t, add_special_tokens=False).ids

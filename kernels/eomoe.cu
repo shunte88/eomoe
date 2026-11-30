@@ -192,6 +192,44 @@ __device__ __forceinline__ void dot_q8_0(const uint8_t* row, const float* xt, in
     for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
 }
 
+// Q4_0: 18 bytes: d f16, qs[16]: element j = (qs[j] & 15) - 8, element j + 16 = qs[j] >> 4 - 8.
+// Lane l takes half h = l%2 of block l/2, l/2 + 16, ...: qs bytes 8h..8h+7, i.e. elements
+// 8h..8h+7 (low nibbles) and 16+8h..+7 (high), so a warp covers 16 blocks per step.
+template <int TT>
+__device__ __forceinline__ void dot_q4_0(const uint8_t* row, const float* xt, int k, int l, int n, float* out) {
+    float acc[TT];
+#pragma unroll
+    for (int j = 0; j < TT; j++) acc[j] = 0.0f;
+    const int h = l & 1;
+#pragma unroll 2
+    for (int b = l >> 1; b < k / 32; b += 16) {
+        const uint8_t* blk = row + b * 18;
+        const float d = ld_f16(blk);
+        const unsigned short* p = (const unsigned short*)(blk + 2 + 8 * h);
+        float w[16];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const unsigned u = p[i];
+            w[2 * i] = d * (float)((int)(u & 15) - 8);
+            w[2 * i + 1] = d * (float)((int)((u >> 8) & 15) - 8);
+            w[8 + 2 * i] = d * (float)((int)((u >> 4) & 15) - 8);
+            w[8 + 2 * i + 1] = d * (float)((int)((u >> 12) & 15) - 8);
+        }
+#pragma unroll
+        for (int j = 0; j < TT; j++) {
+            if (j < n) {
+                const float* xj = xt + (size_t)j * k + b * 32 + 8 * h;
+                const float4 a = *(const float4*)xj, c = *(const float4*)(xj + 4);
+                const float4 e = *(const float4*)(xj + 16), f = *(const float4*)(xj + 20);
+                acc[j] += w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w + w[4] * c.x + w[5] * c.y + w[6] * c.z + w[7] * c.w
+                        + w[8] * e.x + w[9] * e.y + w[10] * e.z + w[11] * e.w + w[12] * f.x + w[13] * f.y + w[14] * f.z + w[15] * f.w;
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
+}
+
 // 16 bytes from any p as 4 words: 4 or 5 aligned 32-bit loads, never past p + 16.
 __device__ __forceinline__ void ld16_a1(const uint8_t* p, unsigned* v) {
     const unsigned* a = (const unsigned*)((size_t)p & ~(size_t)3);
@@ -297,6 +335,8 @@ MM_QUANT(q4_k, 8, _t8)
 MM_QUANT(q6_k, 8, _t8)
 MM_QUANT(q8_0, 1, )
 MM_QUANT(q8_0, 8, _t8)
+MM_QUANT(q4_0, 1, )
+MM_QUANT(q4_0, 8, _t8)
 MM_QUANT(mxfp4, 1, )
 MM_QUANT(mxfp4, 8, _t8)
 
@@ -461,6 +501,21 @@ __device__ __forceinline__ void qdeq32_q8_0(const uint8_t* row, int j, uint32_t*
         const __half2 a0 = __hsub2(*(const __half2*)&lo, bias), a1 = __hsub2(*(const __half2*)&hi, bias);
         q[2 * l] = *(const uint32_t*)&a0;
         q[2 * l + 1] = *(const uint32_t*)&a1;
+    }
+}
+
+// Q4_0: chunk j is block j (18 bytes: f16 d, qs[16]), 2-byte aligned; q - 8 in [-8, 7].
+__device__ __forceinline__ void qdeq32_q4_0(const uint8_t* row, int j, uint32_t* q, float* sc, float* mn) {
+    const uint8_t* b = row + j * 18;
+    sc[0] = sc[1] = ld_f16(b);
+    mn[0] = mn[1] = 0.0f;
+    unsigned v[4];
+    ld16_a1(b + 2, v);
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const unsigned u = v[i >> 1] >> (16 * (i & 1));  // qs[2i], qs[2i + 1]
+        q[i] = h2u((int)(u & 15) - 8, (int)((u >> 8) & 15) - 8);
+        q[i + 8] = h2u((int)((u >> 4) & 15) - 8, (int)((u >> 12) & 15) - 8);
     }
 }
 
@@ -641,6 +696,7 @@ __device__ __forceinline__ void gemm_store(float* y, int yst, int n_rows, int r0
 GEMM_QUANT(q4_k, true)
 GEMM_QUANT(q6_k, false)
 GEMM_QUANT(q8_0, true)
+GEMM_QUANT(q4_0, true)
 
 // ---- int8 prefill GEMM (MXFP4, Q8_0: weights exact in int8), MMQ-style but with two-level x:
 // per token per 32, x = (254 qh + ql) * d / 254 with d = amax / 127 (qh = rint(x / d), ql the
@@ -836,7 +892,7 @@ extern "C" __global__ void qk_norm_rope(float* v, const float* w, int heads, int
 }
 
 // Causal GQA attention with online softmax. q: T x nh x hd, caches: n_ctx x nkv x hd,
-// out: T x nh x hd. grid (nh, T), block 32 * ATT_WARPS; hd a multiple of 32, <= 256.
+// out: T x nh x hd. grid (nh, T), block 32 * ATT_WARPS; hd a multiple of 32, <= 512.
 // Token t sees positions [0, n_past + t], or the last `window` of them if window > 0. With
 // sinks (one logit per head, or null) the sink joins the softmax denominator, no value row.
 // Each warp takes positions w, w + nw, ... with its own
@@ -853,11 +909,11 @@ __device__ __forceinline__ size_t kv_slot(const int* pt, int p) {
 extern "C" __global__ void attention(const float* q, const __half* kc, const __half* vc, const int* pt, float* out,
                                      int nh, int nkv, int hd, int n_past, float scale,
                                      const float* sinks, int window) {
-    __shared__ float sm[ATT_WARPS], sl[ATT_WARPS], sacc[ATT_WARPS][256];
+    __shared__ float sm[ATT_WARPS], sl[ATT_WARPS], sacc[ATT_WARPS][512];
     const int h = blockIdx.x, t = blockIdx.y, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     const int hk = h / (nh / nkv), nd = hd / 32;
     const float* qp = q + ((size_t)t * nh + h) * hd;
-    float qv[8], acc[8];
+    float qv[16], acc[16];
     for (int d = 0; d < nd; d++) { qv[d] = qp[lane + 32 * d]; acc[d] = 0.0f; }
     const int n_ctx = n_past + t + 1, p0 = window > 0 ? max(0, n_ctx - window) : 0;
     float m = -INFINITY, l = 0.0f;
@@ -1399,6 +1455,13 @@ extern "C" __global__ void gather_rows(float* dst, const float* src, const int* 
     for (int i = threadIdx.x; i < n; i += blockDim.x) d[i] = s[i];
 }
 
+// dst[j][0..n) = src[j][0..n) for rows of dst width dw. grid rows.
+extern "C" __global__ void copy_cols(float* dst, int dw, const float* src, int n) {
+    const float* s = src + (size_t)blockIdx.x * n;
+    float* d = dst + (size_t)blockIdx.x * dw;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) d[i] = s[i];
+}
+
 // out[j][i] = silu(gu[j][i]) * gu[j][ff + i] for n rows of [gate | up] (2 * ff wide).
 extern "C" __global__ void swiglu(float* out, const float* gu, int ff, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1406,6 +1469,21 @@ extern "C" __global__ void swiglu(float* out, const float* gu, int ff, int n) {
     const int j = i / ff, c = i % ff;
     const float g = gu[(size_t)j * 2 * ff + c], u = gu[(size_t)j * 2 * ff + ff + c];
     out[i] = g / (1.0f + expf(-g)) * u;
+}
+
+// gemma4: out = gelu(g) * u, ggml_gelu's tanh form.
+extern "C" __global__ void geglu(float* out, const float* gu, int ff, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * ff) return;
+    const int j = i / ff, c = i % ff;
+    const float g = gu[(size_t)j * 2 * ff + c], u = gu[(size_t)j * 2 * ff + ff + c];
+    out[i] = 0.5f * g * (1.0f + tanhf(0.79788456080286535588f * g * (1.0f + 0.044715f * g * g))) * u;
+}
+
+// x = (x + y) * s (gemma4's layer_output_scale).
+extern "C" __global__ void add_scale(float* x, const float* y, float s, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = (x[i] + y[i]) * s;
 }
 
 // gpt-oss clamped SwiGLU: g = min(g, 7), u = clamp(u, -7, 7), out = g * sigmoid(1.702 g) * (u + 1).

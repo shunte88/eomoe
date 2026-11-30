@@ -47,6 +47,16 @@ pub fn dequant_row(ty: GgmlType, x: &[u8], y: &mut [f32]) {
                 }
             }
         }
+        // Q4_0: d f16, qs[16]: element j = (qs[j] & 15) - 8, element j + 16 = (qs[j] >> 4) - 8.
+        GgmlType::Q4_0 => {
+            for (yb, b) in y.as_chunks_mut::<32>().0.iter_mut().zip(x.as_chunks::<18>().0) {
+                let d = h(b, 0);
+                for j in 0..16 {
+                    yb[j] = d * ((b[2 + j] & 15) as i32 - 8) as f32;
+                    yb[j + 16] = d * ((b[2 + j] >> 4) as i32 - 8) as f32;
+                }
+            }
+        }
         // MXFP4: e8m0 scale byte, then 16 bytes of e2m1 nibbles (low: elements 0..16, high: 16..32).
         GgmlType::MXFP4 => {
             const KV: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]; // doubled e2m1

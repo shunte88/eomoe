@@ -13,7 +13,7 @@ use crate::qwen3moe::Engine;
 use crate::template::ChatTemplate;
 use crate::tokenizer::Tokenizer;
 use crate::harmony::Harmony;
-use crate::toolcall::{Splitter, ThinkSplit, ToolCall};
+use crate::toolcall::{Dialect, Splitter, ThinkSplit, ToolCall};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -43,8 +43,8 @@ pub struct App {
     harmony: bool,
     /// GLM / Qwen3.6: `<think>` reasoning; the tokens that open and close it.
     think: Option<(u32, u32)>,
-    /// GLM: `<arg_key>` tool calls.
-    glm: bool,
+    /// Tool-call / reasoning tag family (GLM `<arg_key>`, gemma4 `<|tool_call>`, else Qwen).
+    dialect: Dialect,
 }
 
 /// Request limits (`--max-request-mb`, `--queue-limit`, `--req-timeout`).
@@ -86,8 +86,8 @@ impl App {
     ) -> Result<Arc<Self>, String> {
         // llama.cpp's EOG set: for the Qwen vocab EOS/EOT plus the FIM end tokens; for gpt-oss
         // <|return|> and <|call|> (never <|end|>, which ends every Harmony message); for GLM
-        // <|user|> and <|observation|> (the next turn's role).
-        let mut eog: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<|return|>", "<|call|>", "<|user|>", "<|observation|>"].iter().filter_map(|t| tok.token_id(t)).collect();
+        // <|user|> and <|observation|> (the next turn's role); for gemma4 <turn|> and <|tool_response>.
+        let mut eog: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<|return|>", "<|call|>", "<|user|>", "<|observation|>", "<turn|>", "<|tool_response>"].iter().filter_map(|t| tok.token_id(t)).collect();
         eog.push(tok.eos);
         let (jobs, rx) = mpsc::channel::<Request>();
         let (ready_tx, ready) = mpsc::channel();
@@ -126,8 +126,14 @@ impl App {
         let (n_ctx, n_seq) = ready.recv().map_err(|_| "model thread died while loading".to_string())??;
         let harmony = tok.token_id("<|channel|>").is_some();
         let think = tok.token_id("<think>").zip(tok.token_id("</think>"));
-        let glm = tok.token_id("<arg_key>").is_some();
-        Ok(Arc::new(Self { tok, tpl, jobs, alias, n_ctx, ollama, limits, n_seq, busy: Arc::default(), harmony, think, glm }))
+        let dialect = if tok.token_id("<arg_key>").is_some() {
+            Dialect::Glm
+        } else if tok.token_id("<|tool_call>").is_some() {
+            Dialect::Gemma
+        } else {
+            Dialect::Qwen
+        };
+        Ok(Arc::new(Self { tok, tpl, jobs, alias, n_ctx, ollama, limits, n_seq, busy: Arc::default(), harmony, think, dialect }))
     }
 }
 
@@ -259,7 +265,7 @@ impl App {
             }).collect();
         }
         let text = self.tpl.render_chat(&req).map_err(|e| ApiError::bad(format!("chat template: {e}")))?;
-        Ok(self.tok.encode(&text, true))
+        Ok(self.tok.encode_prompt(&text))
     }
 
     /// Queue `chat` on the model thread; the receiver yields Start, Text..., End.
@@ -312,7 +318,9 @@ impl App {
         } else if self.harmony {
             Split::Harmony(Harmony::new(has_tools))
         } else if self.think.is_some() {
-            Split::Think(ThinkSplit::new(think_open, has_tools, self.glm))
+            Split::Think(ThinkSplit::new(think_open, has_tools, self.dialect))
+        } else if self.dialect == Dialect::Gemma {
+            Split::Think(ThinkSplit::new(false, has_tools, Dialect::Gemma))
         } else {
             Split::Qwen(Splitter::new(has_tools))
         };
@@ -1007,7 +1015,7 @@ impl App {
     /// A raw prompt: a string (special tokens parsed) or token ids, as llama-server takes them.
     fn raw_prompt(&self, p: &Value) -> Result<Vec<u32>, ApiError> {
         match p {
-            Value::String(s) => Ok(self.tok.encode(s, true)),
+            Value::String(s) => Ok(self.tok.encode_prompt(s)),
             Value::Array(a) if !a.is_empty() && a.iter().all(Value::is_u64) => Ok(a.iter().map(|t| tok_id(t.as_u64().unwrap())).collect()),
             Value::Array(a) if a.len() == 1 => self.raw_prompt(&a[0]),
             Value::Null => Err(ApiError::bad("\"prompt\" is required")),

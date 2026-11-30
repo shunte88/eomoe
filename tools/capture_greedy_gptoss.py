@@ -3,7 +3,7 @@
 running llama-server (GPU, experts on CPU), into tests/golden/greedy_gpt-oss.json.
 
   llama-server -m gpt-oss-20b-MXFP4.gguf -ngl 99 -ot exps=CPU -c 4096 --port 8099 --jinja
-  python3 -I tools/capture_greedy_gptoss.py [base_url] [name]   (name: gpt-oss, or glm / qwen36 -> greedy_<name>.json)
+  python3 -I tools/capture_greedy_gptoss.py [base_url] [name]   (name: gpt-oss, or glm / qwen36 / qwen38 / coder-next / gemma4 -> greedy_<name>.json)
 
 Chat prompts go through the server's own template; two are longer than the 128-token window.
 """
@@ -27,6 +27,10 @@ CHATS = [
     f"Remember this: the vault code is 4817. {FILLER} {FILLER}\n\nWhat is the vault code?",
 ]
 RAW = ["def fib(n):\n", f"{FILLER} {FILLER} {FILLER}"]
+# `long`: one ~2.5K-token chat, past gemma4's 1024-token window (its KV rings wrap).
+if sys.argv[3:] == ["long"]:
+    OUT = OUT.with_name(f"greedy_{NAME}_long.json")
+    CHATS, RAW = ["Summarize this text in two sentences:\n\n" + (OUT.parent / "long_prompt.txt").read_text()[:10000]], []
 
 
 def post(path, body):
@@ -37,11 +41,13 @@ def post(path, body):
 
 def main():
     # GLM and Qwen3.6: thinking off, so the 32 tokens are answer text.
-    kw = {"chat_template_kwargs": {"enable_thinking": False}} if NAME in ("glm", "qwen36") else {}
+    kw = {"chat_template_kwargs": {"enable_thinking": False}} if NAME in ("glm", "qwen36", "qwen38", "gemma4") else {}
     prompts = [post("/apply-template", {"messages": [{"role": "user", "content": c}], **kw})["prompt"] for c in CHATS] + RAW
     out = []
     for p in prompts:
-        toks = post("/tokenize", {"content": p, "add_special": False, "parse_special": True})["tokens"]
+        # gemma4 is never served without <bos> (llama.cpp forces add_bos): raw prompts get it too.
+        bos = NAME == "gemma4" and p in RAW
+        toks = post("/tokenize", {"content": p, "add_special": bos, "parse_special": True})["tokens"]
         r = post("/completion", {"prompt": toks, "n_predict": 32, "temperature": 0, "top_k": 1,
                                  "n_probs": 5, "cache_prompt": False, "return_tokens": True})
         out.append({"prompt": p, "prompt_tokens": toks, "tokens": r["tokens"], "content": r["content"],

@@ -12,7 +12,7 @@
 use crate::cpu::rmsnorm;
 use crate::gguf::{Gguf, TensorInfo};
 use crate::quant::{dequant_row, dot, matmul};
-use crate::qwen3moe::{glu, route_sigmoid, Engine};
+use crate::qwen3moe::{glu, Glu, route_sigmoid, Engine};
 use rayon::prelude::*;
 
 struct Moe {
@@ -159,7 +159,7 @@ impl CpuModel {
     /// SwiGLU FFN on rows [r0, r1) of gate/up (and the matching down rows) of each tensor.
     fn swiglu(&self, [gate, up, down]: [&TensorInfo; 3], ff: std::ops::Range<usize>, out: std::ops::Range<usize>, x: &[f32]) -> Vec<f32> {
         let (g, u) = (self.mm(gate, ff.clone(), x), self.mm(up, ff, x));
-        let act: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| glu(false, g, u)).collect();
+        let act: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| glu(Glu::Silu, g, u)).collect();
         self.mm(down, out, &act)
     }
 }

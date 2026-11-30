@@ -43,7 +43,7 @@ impl ChatTemplate {
         });
         env.add_function("strftime_now", |f: String| strftime_now(&f));
         // Python's dict.items() (gpt-oss), str strip/lstrip/rstrip/split (GLM) and startswith/endswith
-        // (Qwen3.6); other unknown
+        // (Qwen3.6), dict.get (gemma4); other unknown
         // methods stay errors.
         env.set_unknown_method_callback(|_state, v, method, args| match (method, v.kind(), args) {
             ("items", ValueKind::Map, []) => {
@@ -66,6 +66,8 @@ impl ChatTemplate {
                 let (s, p) = (v.as_str().unwrap_or(""), p.as_str().unwrap());
                 Ok(Value::from(if method == "startswith" { s.starts_with(p) } else { s.ends_with(p) }))
             }
+            // dict.get(key[, default]) (gemma4)
+            ("get", ValueKind::Map, [k] | [k, _]) => Ok(Some(v.get_item(k)?).filter(|x| !x.is_undefined()).unwrap_or_else(|| args.get(1).cloned().unwrap_or(Value::from(())))),
             ("split", ValueKind::String, []) => Ok(Value::from(v.as_str().unwrap_or("").split_whitespace().map(Value::from).collect::<Vec<_>>())),
             _ => Err(Error::new(ErrorKind::UnknownMethod, format!("{} has no method named {method}", v.kind()))),
         });

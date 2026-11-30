@@ -103,6 +103,7 @@ impl ExpertCache {
             }
         }
         // Admit the misses most likely to be reused (highest CRF); the rest stay out.
+        let admit = if self.n_expert == 1 { admit.min(self.key_of.iter().filter(|&&k| k == NIL).count()) } else { admit };
         let mut rest = vec![];
         if misses.len() > admit {
             misses.sort_by(|&a, &b| self.crf[il * self.n_expert + b].total_cmp(&self.crf[il * self.n_expert + a]));
@@ -183,6 +184,9 @@ impl ExpertCache {
             if key == NIL {
                 return s;
             }
+            if self.n_expert == 1 {
+                continue; // dense: keep a full cache (one_expert_per_layer_keeps_a_full_cache)
+            }
             let age = self.clock[key / self.n_expert] - self.last_use[key];
             let score = age as f64 / (1u64 << c) as f64;
             if score > best.1 {
@@ -212,6 +216,22 @@ impl ExpertCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dense models (one expert per layer) visit every layer in order each token, so any
+    /// eviction throws out a layer needed again within the token: once full, the cache keeps
+    /// its layers and the rest run elsewhere (the CPU).
+    #[test]
+    fn one_expert_per_layer_keeps_a_full_cache() {
+        let mut c = ExpertCache::new(4, 1, 2);
+        for r in 0..3 {
+            for l in 0..4 {
+                let p = c.plan(l, &[0], 1, usize::MAX);
+                let want = match (l < 2, r) { (true, 0) => (0, 1, 0), (true, _) => (1, 0, 0), _ => (0, 0, 1) };
+                assert_eq!((p.hits, p.fills.len(), p.rest.len()), want, "round {r} layer {l}");
+            }
+            assert!(c.prefetch(3, &[0], 2).is_empty(), "round {r}: prefetch evicted");
+        }
+    }
 
     /// A prefetch never evicts the busy layer's experts, and the later lookup hits on it.
     #[test]
