@@ -301,7 +301,9 @@ impl App {
         // `<think>`, Qwen3.6 with `<think>\n`).
         let think_open = self.think.is_some_and(|(o, c)| prompt.iter().rposition(|&t| t == o).is_some_and(|i| !prompt[i..].contains(&c)));
         let mut sampling = chat.sampling;
-        if let (Some((open, close)), Some(budget)) = (self.think, self.limits.think_budget) {
+        // Raw prompts (messages Null) are not chat output.
+        let chat_out = !chat.messages.is_null();
+        if let (true, Some((open, close)), Some(budget)) = (chat_out, self.think, self.limits.think_budget) {
             // Qwen's suggested early-exit wording for a thinking budget.
             let mut close_text = self.tok.encode("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n", false);
             close_text.push(close);
@@ -311,16 +313,12 @@ impl App {
         self.jobs.send(request(prompt, chat.max_tokens, sampling, gtx)).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "model thread stopped"))?;
         let app = self.clone();
         let has_tools = chat.tools.as_array().is_some_and(|t| !t.is_empty());
-        // Raw prompts (messages Null) are not chat output.
-        let chat_out = !chat.messages.is_null();
         let mut split = if !chat_out {
             Split::Qwen(Splitter::new(has_tools))
         } else if self.harmony {
             Split::Harmony(Harmony::new(has_tools))
-        } else if self.think.is_some() {
+        } else if self.think.is_some() || self.dialect == Dialect::Gemma {
             Split::Think(ThinkSplit::new(think_open, has_tools, self.dialect))
-        } else if self.dialect == Dialect::Gemma {
-            Split::Think(ThinkSplit::new(false, has_tools, Dialect::Gemma))
         } else {
             Split::Qwen(Splitter::new(has_tools))
         };

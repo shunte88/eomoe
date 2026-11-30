@@ -101,13 +101,19 @@ pub struct Hparams {
 /// KV heads and rope base; global layers with proportional rope (rope_freqs) and V = K's
 /// projection; GELU FFNs; final logit softcap.
 pub struct Gemma {
+    /// Per layer: sliding-window attention (else global).
     pub swa: Vec<bool>,
+    /// head_dim of the SWA layers (global layers: Hparams::head_dim).
     pub hd_swa: usize,
+    /// Per layer KV heads.
     pub n_kv: Vec<usize>,
+    /// Rope base of the SWA layers.
     pub base_swa: f32,
     /// The global layers' rope frequencies: base^(-2i/head_dim) / rope_freqs[i].
     pub freq_global: Vec<f32>,
+    /// Sliding window (positions).
     pub window: usize,
+    /// Final logits: softcap * tanh(l / softcap).
     pub softcap: f32,
 }
 
@@ -147,6 +153,7 @@ impl Hparams {
             None => (self.rope_base, self.n_rot, self.rope_yarn.as_ref().map(|y| &y.0[..])),
         }
     }
+    /// This model's FFN activation.
     pub fn glu(&self) -> Glu {
         if self.oai { Glu::Oai } else if self.gemma.is_some() { Glu::Gelu } else { Glu::Silu }
     }
@@ -284,14 +291,14 @@ impl Weights {
         let output = t("output.weight".into()).or_else(|_| t("token_embd.weight".into()))?;
         let gemma = if is_gemma {
             let n_kv: Vec<usize> = match g.arr("gemma4.attention.head_count_kv") {
-                Some(a) => a.iter().map(|v| match v { crate::gguf::Value::U64(n) => Some(*n as usize), crate::gguf::Value::I64(n) => Some(*n as usize), _ => None }).collect::<Option<_>>().ok_or("gemma4: bad head_count_kv")?,
+                Some(a) => a.iter().map(|v| match v { crate::gguf::Value::U64(n) => usize::try_from(*n).ok(), crate::gguf::Value::I64(n) => usize::try_from(*n).ok(), _ => None }).collect::<Option<_>>().ok_or("gemma4: bad head_count_kv")?,
                 None => vec![u("attention.head_count_kv")?; n_layer],
             };
             let swa: Vec<bool> = g.arr("gemma4.attention.sliding_window_pattern").ok_or("gemma4: missing sliding_window_pattern")?.iter().map(|v| matches!(v, crate::gguf::Value::Bool(true))).collect();
             let hd = u("attention.key_length")?;
             let base = g.f64("gemma4.rope.freq_base").unwrap_or(1e6) as f32;
             let ff = g.f32s(&t("rope_freqs.weight".into())?).to_vec();
-            if u("embedding_length_per_layer_input").unwrap_or(0) != 0 || u("attention.shared_kv_layers").unwrap_or(0) != 0 || swa.len() != n_layer {
+            if u("embedding_length_per_layer_input").unwrap_or(0) != 0 || u("attention.shared_kv_layers").unwrap_or(0) != 0 || swa.len() != n_layer || n_kv.len() != n_layer {
                 return Err("gemma4: only the 26B-A4B layout (no per-layer embeddings or shared KV) is supported".into());
             }
             Some(Gemma {
@@ -471,10 +478,10 @@ fn unfuse(qkvz: &TensorInfo, ba: &TensorInfo, q: &Qwen35) -> Vec<TensorInfo> {
 fn top_k(n: usize, k: usize, key: impl Fn(usize) -> f32) -> Vec<usize> {
     let cmp = |a: &usize, b: &usize| key(*b).total_cmp(&key(*a)).then(a.cmp(b));
     let mut idx: Vec<usize> = (0..n).collect();
-    if k < n {
+    if (1..n).contains(&k) {
         idx.select_nth_unstable_by(k - 1, cmp);
-        idx.truncate(k);
     }
+    idx.truncate(k);
     idx.sort_by(cmp);
     idx
 }

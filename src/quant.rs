@@ -153,3 +153,21 @@ pub fn matmul(ty: GgmlType, w: &[u8], k: usize, x: &[f32], out: &mut [f32]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q4_0_low_nibbles_then_high_minus_8() {
+        // d = 0.5 (f16 0x3800); qs[j] = low j, high 15 - j.
+        let mut b = vec![0x00, 0x38];
+        b.extend((0..16u8).map(|j| j | (15 - j) << 4));
+        let mut y = [0f32; 32];
+        dequant_row(GgmlType::Q4_0, &b, &mut y);
+        assert_eq!(y[0], -4.0); // (0 - 8) * 0.5
+        assert_eq!(y[15], 3.5); // (15 - 8) * 0.5
+        assert_eq!(y[16], 3.5); // high nibble of qs[0] = 15
+        assert_eq!(y[31], -4.0);
+    }
+}

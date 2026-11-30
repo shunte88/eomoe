@@ -241,7 +241,7 @@ impl Tokenizer {
             let t = &self.tokens[id as usize];
             match self.types[id as usize] {
                 TT_CONTROL | TT_USER_DEFINED | TT_UNKNOWN => out.extend_from_slice(t.as_bytes()),
-                TT_BYTE if self.spm => out.extend(u8::from_str_radix(&t[3..5], 16).ok()),
+                TT_BYTE if self.spm => out.extend(t.get(3..5).and_then(|h| u8::from_str_radix(h, 16).ok())),
                 _ if self.spm => out.extend_from_slice(t.replace('\u{2581}', " ").as_bytes()),
                 _ => out.extend(t.chars().filter_map(|c| self.byte_dec.get(&c))),
             }

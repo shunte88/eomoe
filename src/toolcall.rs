@@ -14,8 +14,11 @@ const GEMMA_STARTS: [&str; 1] = ["<|tool_call>"];
 /// The model family whose reasoning and tool-call tags the output uses.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Dialect {
+    /// `<tool_call>{json}` or Qwen3-Coder `<function=…>` (and `<think>`).
     Qwen,
+    /// `<tool_call>NAME<arg_key>…` (and `<think>`).
     Glm,
+    /// `<|tool_call>call:NAME{…}<tool_call|>`, reasoning in `<|channel>thought`.
     Gemma,
 }
 
@@ -203,7 +206,7 @@ fn parse_gemma(s: &str) -> Vec<ToolCall> {
         rest = &rest[p + "<|tool_call>call:".len()..];
         let Some(b) = rest.find('{') else { break };
         let name = rest[..b].trim().to_owned();
-        let Some((args, r)) = gemma_value(&rest[b..]) else { break };
+        let Some((args, r)) = gemma_value(&rest[b..], 0) else { break };
         calls.push(ToolCall { name, arguments: args });
         rest = r;
     }
@@ -212,9 +215,13 @@ fn parse_gemma(s: &str) -> Vec<ToolCall> {
 
 const GQ: &str = "<|\"|>";
 
-/// One gemma4 value at the start of s (after spaces) as JSON, and the text after it.
-fn gemma_value(s: &str) -> Option<(String, &str)> {
+/// One gemma4 value at the start of s (after spaces) as JSON, and the text after it. None past
+/// 64 levels of nesting (model output: no stack overflow).
+fn gemma_value(s: &str, depth: usize) -> Option<(String, &str)> {
     let s = s.trim_start();
+    if depth > 64 {
+        return None;
+    }
     if let Some(r) = s.strip_prefix(GQ) {
         let e = r.find(GQ)?;
         return Some((json_str(&r[..e]), &r[e + GQ.len()..]));
@@ -244,11 +251,11 @@ fn gemma_value(s: &str) -> Option<(String, &str)> {
                 let e = r.find(':')?;
                 (r[..e].trim(), &r[e..])
             };
-            let (v, after) = gemma_value(after.trim_start().strip_prefix(':')?)?;
+            let (v, after) = gemma_value(after.trim_start().strip_prefix(':')?, depth + 1)?;
             out.push(format!("{}:{v}", json_str(key)));
             r = after;
         } else {
-            let (v, after) = gemma_value(r)?;
+            let (v, after) = gemma_value(r, depth + 1)?;
             out.push(v);
             r = after;
         }

@@ -48,6 +48,9 @@ const ADMIT_NUM: usize = 1;
 const ADMIT_DEN: usize = 5;
 /// Sequences the page tables are sized for (`set_n_seq`).
 pub const MAX_SEQ: usize = 16;
+/// `serve`'s default --parallel: per-sequence state (rings, recurrent) is allocated for this many
+/// before the expert cache claims the rest of VRAM.
+const SERVE_SEQS: usize = 4;
 /// VRAM left free after sizing the expert cache to "as much as fits".
 const VRAM_RESERVE: usize = 512 << 20;
 
@@ -321,10 +324,14 @@ pub struct GpuModel {
 struct Ring {
     /// Per sequence: every ring layer's K then V, `pages * KV_PAGE` rows of `kvd` f16 each.
     bufs: Vec<Ptr>,
+    /// Per layer: is it a ring layer (its `slot` indexes the rings).
     layer: Vec<bool>,
     n_layers: usize,
+    /// KV pages per ring.
     pages: usize,
+    /// Widest ring layer K (or V) row.
     kvd: usize,
+    /// The widest sliding window.
     window: usize,
     /// One page-table row, shared by every sequence.
     pt: Ptr,
@@ -611,7 +618,7 @@ impl GpuModel {
             unsafe { result::memcpy_htod_sync(pt, &row) }.map_err(err)?;
             let mut r = Ring { bufs: vec![], layer: ring_l.clone(), n_layers: n_ring, pages, kvd: row_of(true), window, pt };
             // `serve`'s default 4 sequences, before the expert cache claims the rest (as `rs`).
-            r.bufs = (0..4).map(|_| alloc(r.seq_bytes())).collect::<Result<_, _>>()?;
+            r.bufs = (0..SERVE_SEQS).map(|_| alloc(r.seq_bytes())).collect::<Result<_, _>>()?;
             Some(r)
         } else {
             None
@@ -628,7 +635,7 @@ impl GpuModel {
         }
         // Recurrent state for `serve`'s default 4 sequences, taken before the expert cache claims
         // the rest of VRAM. ponytail: more sequences allocate in set_n_seq and may not fit.
-        let rs = if n_delta > 0 { (0..4).map(|_| alloc(n_delta * rs_layer * F)).collect::<Result<_, _>>()? } else { vec![] };
+        let rs = if n_delta > 0 { (0..SERVE_SEQS).map(|_| alloc(n_delta * rs_layer * F)).collect::<Result<_, _>>()? } else { vec![] };
         let n_pool = (0..is_delta.len()).filter(|&i| kind(i) == (false, false)).count();
         let kv = alloc(n_pool * kv_arrays(hp) * n_ctx * kv_row * H)?;
         let pt = alloc(MAX_SEQ * (n_ctx / KV_PAGE) * 4)?;
@@ -1723,5 +1730,27 @@ impl Engine for GpuModel {
         let segs: Vec<(usize, &[u32])> = rows.iter().zip(&toks).map(|(r, t)| (r.0, &t[..])).collect();
         assert!(segs.len() <= self.span);
         self.forward_span(&segs, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// gemma4's ring: window 1024, 7 pages of 256.
+    #[test]
+    fn ring_keeps_only_rewinds_whose_window_survives() {
+        let r = Ring { bufs: vec![], layer: vec![], n_layers: 0, pages: 7, kvd: 0, window: 1024, pt: 0 };
+        // Restarts and forward moves always keep.
+        assert!(r.keeps(0, 5000) && r.keeps(3000, 3000) && r.keeps(3000, 2000));
+        // Query 1100 needs positions 77.. (page 0); written to 2047, page 7 overwrote page 0.
+        assert!(!r.keeps(1100, 2048));
+        // Written only to 1791 (page 6): page 0 intact.
+        assert!(r.keeps(1100, 1792));
+        // Query 1300 needs 277.. (page 1): intact at 2047, overwritten by page 8 at 2303.
+        assert!(r.keeps(1300, 2048));
+        assert!(!r.keeps(1300, 2304));
+        // A short rewind deep in a long sequence keeps it.
+        assert!(r.keeps(9000, 9100));
     }
 }

@@ -24,9 +24,12 @@ pub struct Sampling {
 /// instead of sampling.
 #[derive(Clone, Debug)]
 pub struct Think {
+    /// `<think>` / `</think>` token ids.
     pub open: u32,
     pub close: u32,
+    /// Reasoning tokens allowed before `close_text` is forced.
     pub budget: usize,
+    /// The early-exit line plus `</think>`, tokenized.
     pub close_text: Vec<u32>,
     /// The prompt ends inside `<think>`.
     pub open_now: bool,

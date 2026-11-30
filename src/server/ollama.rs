@@ -203,10 +203,10 @@ pub async fn generate(State(app): State<Arc<App>>, raw: Bytes) -> Response {
     }
     let raw_mode = b["raw"].as_bool().unwrap_or(false);
     let tokens = if raw_mode {
-        Ok(app.tok.encode(prompt, true))
+        Ok(app.tok.encode_prompt(prompt))
     } else if !suffix.is_empty() {
         // The FIM form of Qwen coder templates: <|fim_prefix|>{prompt}<|fim_suffix|>{suffix}<|fim_middle|>.
-        Ok(app.tok.encode(&format!("<|fim_prefix|>{prompt}<|fim_suffix|>{suffix}<|fim_middle|>"), true))
+        Ok(app.tok.encode_prompt(&format!("<|fim_prefix|>{prompt}<|fim_suffix|>{suffix}<|fim_middle|>")))
     } else {
         let mut ms = vec![];
         if let Some(s) = b["system"].as_str() {
