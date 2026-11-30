@@ -1838,3 +1838,17 @@ Gates (tests/phase16_gemma4.rs, fenced at 26G):
 - `gpu_long_matches_oracle`: PASS. Prefill 0/32, mean 0.1855 (floor 0.1902). Decode 0/32, mean 0.1974 (gate 0.1997).
 
 BENCH: (pending)
+
+## Phase 17 (1): gemma4 reasoning budget (2026-11-30)
+- gemma4's thought channel `<|channel>thought…<channel|>` now uses the same token-pair budget as `<think>` (`--reasoning-budget`, default 8192). The server takes `<|channel>`/`<channel|>` as the think pair when the model has no `<think>`.
+- **Smoke test** (`eomoe serve` gemma4, `--reasoning-budget 24`, `enable_thinking`, "Is 1001 prime?"): `reasoning_content` stops after 24 tokens with the early-exit line, and the answer streams as `content`.
+
+## Plan addition: Bonsai 2.5 27B (user request 2026-11-30)
+- prism-ml/Ternary-Bonsai-2.5-27B-GGUF (Apache 2.0). It is Qwen3.8-27B (`qwen35`, already supported) with ternary g128 weights {-1,0,+1} × FP16 scale per 128, stored after a blockwise Hadamard rotation.
+- Files: PTQ1_0 5.99 GB (dense trits), PQ2_0 7.25 GB (trit per 2-bit slot), Q2_0 7.67 GB (stock llama.cpp ≥ b11556); each also comes in an `-mtp` build with a draft head.
+- **Win:** the whole dense 27B fits in 8 GB VRAM. Qwen3.8 at Q4_K_M (16.8 GB) streams from RAM.
+- **Engine work:**
+  - dequant/matvec/GEMM for the three types (layouts from PrismML-Eng/llama.cpp ggml, ideas only);
+  - blockwise FWHT on activations (block size from the fork / Bonsai-demo whitepaper);
+  - oracle from the Prism fork (GPU `-ngl 99`) or stock llama.cpp for Q2_0.
+- The MTP head ties into Phase 17 spec decoding.

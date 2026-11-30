@@ -125,7 +125,8 @@ impl App {
             .map_err(|e| e.to_string())?;
         let (n_ctx, n_seq) = ready.recv().map_err(|_| "model thread died while loading".to_string())??;
         let harmony = tok.token_id("<|channel|>").is_some();
-        let think = tok.token_id("<think>").zip(tok.token_id("</think>"));
+        // gemma4's thought channel `<|channel>thought…<channel|>` takes the same budget as `<think>`.
+        let think = tok.token_id("<think>").zip(tok.token_id("</think>")).or_else(|| tok.token_id("<|channel>").zip(tok.token_id("<channel|>")));
         let dialect = if tok.token_id("<arg_key>").is_some() {
             Dialect::Glm
         } else if tok.token_id("<|tool_call>").is_some() {
