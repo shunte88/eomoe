@@ -136,7 +136,7 @@ impl Hparams {
     pub fn window(&self, li: usize) -> usize {
         match &self.gemma {
             Some(g) => if g.swa[li] { g.window } else { 0 },
-            None => if li % 2 == 0 { self.swa } else { 0 },
+            None => if li.is_multiple_of(2) { self.swa } else { 0 },
         }
     }
     /// Layer li's rope: (base, roped dims, per-pair frequency table or None for base^(-2i/n_rot)).

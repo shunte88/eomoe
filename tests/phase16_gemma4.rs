@@ -4,6 +4,7 @@
 //! - CUDA engine vs llama.cpp's greedy oracle (tests/golden/greedy_gemma4.json: llama-server, GPU,
 //!   experts on the CPU; `tools/capture_greedy_gptoss.py URL gemma4`), and greedy_gemma4_long.json
 //!   (`... gemma4 long`), past the sliding window.
+//!
 //! `systemd-run --user --scope -p MemoryMax=26G -p MemorySwapMax=0 cargo test --release --test
 //! phase16_gemma4 -- --include-ignored --nocapture --test-threads=1`
 
