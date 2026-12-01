@@ -1929,3 +1929,16 @@ Why: llama.cpp `--spec-type draft-mtp` takes Qwen3.8 decode 3.1 -> 7.3 tok/s (ac
 - `gemm_tile_i8` gains MIN (a scale and a min per sub-block, min term from x's per-32 sums that quant_x8 now writes), RW raw words and WOFF word offsets. New `gemm8_q4_k_l1` (one-level x, the dense FFN, as llama.cpp's MMQ) and `gemm8_q4_k` (two-level x, everything else).
 - One-level x everywhere gave 398.7 tok/s but failed the GLM long-prefill CPU-reference gate (p50 0.035 > 0.015); two levels off the FFN bring it back to p50 0.006, mean 0.032.
 - Qwen3.8 prefill 229.7 -> 370.8 tok/s (llama.cpp 316.4); FFN-only int8 measured 324.2. Decode unchanged (5.9-6.2, noise).
+
+## Qwen3.8 decode gap analysis (2026-12-01)
+
+- Expert cache: floor-rounding leftovers now go greedily to the least-covered layout group (28739c1). Qwen3.8 has two groups (Q4_K-down / Q6_K-down layers): auto cache 308 -> 452 MiB.
+- 4-token Q4_K/Q6_K matvecs for MTP verify (2c634cc): verify(4) 412 -> 395 ms, bench decode 6.0 -> 6.1-6.3 (bench noise is +-0.2).
+- `spec:` log line per request (as llama-server's draft acceptance): eomoe accepts 0.45-0.55 of 3 drafts, 2.35-2.65 tokens per step; llama.cpp 0.55-0.61, 2.66-2.83. Acceptance is not the gap.
+- The gap is step time, ~430 ms vs ~370 ms:
+  - CPU FFN: 61 layers on the CPU at 5.5 ms each (RAM read roof, 28 GB/s, 1 and 4 rows alike). llama.cpp has 57. The difference is VRAM: eomoe leaves VRAM_RESERVE 512 MiB free (desktop headroom), llama.cpp ~100. `--cache-mib 1100` (5 FFN layers) did not beat noise.
+  - GPU per verify ~42 ms of kernels vs ~23 ms for a plain step (4-row matvecs ~1.6x a 1-row one, 1 GB output head x4).
+- Tried and dropped:
+  - Streaming every k-th non-resident FFN layer over PCIe beside the CPU. A microbench promised 32.6 GB/s combined (CPU 18.6 + DMA 14.0) against 26.2 for the CPU alone. In decode the CPU layers slowed to 7.75 ms (from 5.5) and the GPU waited on uploads: ~1% plain, worse with spec.
+  - dp4a matvecs on int8 x (quant_x8 qb 1): no faster than the f32 ones (verify 398 vs 395 ms).
+  - Unrolling the matvec super-block loops: no change.

@@ -89,6 +89,8 @@ struct Job {
     /// Tokens so far inside `<think>` (None: not thinking); tokens to emit unsampled.
     n_think: Option<usize>,
     forced: std::collections::VecDeque<u32>,
+    /// Speculative steps and the drafts they verified / accepted (llama-server's draft acceptance).
+    spec: [usize; 3],
 }
 
 /// One KV sequence: the tokens it holds, and the request using it (if any).
@@ -171,7 +173,7 @@ impl<E: Engine> Batcher<E> {
             if (req.sink)(Event::Started { n_cached: n }) {
                 let rng = req.sampling.seed;
                 let n_think = req.sampling.think.as_ref().and_then(|t| t.open_now.then_some(0));
-                slot.job = Some(Job { req, order: self.tick, n_out: 0, pending: None, text: vec![], rng, n_think, forced: Default::default() });
+                slot.job = Some(Job { req, order: self.tick, n_out: 0, pending: None, text: vec![], rng, n_think, forced: Default::default(), spec: [0; 3] });
             }
         }
     }
@@ -241,6 +243,9 @@ impl<E: Engine> Batcher<E> {
                     }
                 }
                 self.engine.accept(n);
+                if let Some(j) = self.slots[si].job.as_mut() {
+                    j.spec = [j.spec[0] + 1, j.spec[1] + toks.len() - 1, j.spec[2] + n - 1];
+                }
                 return;
             }
         }
@@ -309,6 +314,9 @@ impl<E: Engine> Batcher<E> {
 
     fn finish(&mut self, si: usize, f: Finish) {
         if let Some(mut j) = self.slots[si].job.take() {
+            if let [steps @ 1..=usize::MAX, drafted, accepted] = j.spec {
+                log::info!("spec: draft acceptance {:.3} ({accepted} / {drafted}), {:.2} tokens per step", accepted as f32 / drafted as f32, (steps + accepted) as f32 / steps as f32);
+            }
             (j.req.sink)(Event::Done(f));
         }
     }
