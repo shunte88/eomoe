@@ -1603,7 +1603,7 @@ impl GpuModel {
             // Routing for every pass, one async copy per layer: a pass is up to `b * kk` gathered
             // rows of one wave, from the whole span (so each expert sees all its span tokens).
             // The pinned buffer is free: the router dtoh above waited for the previous layer's copy.
-            let mut passes = vec![]; // (wave, rows, offset of this pass's routing, rows per expert, the one expert's weights)
+            let mut passes = vec![]; // (wave, rows, offset of this pass's routing, rows per expert, the one expert's weights, first row's token)
             let mut blob: Vec<u8> = vec![];
             for (wi, wave) in waves.iter().enumerate() {
                 // (span token, expert, weight), grouped by expert
@@ -1626,7 +1626,7 @@ impl GpuModel {
                         fill[r.0] += 1;
                     }
                     let n_ex = 1 + rows.windows(2).filter(|w| w[0].1 != w[1].1).count();
-                    passes.push((wi, rows.len(), blob.len(), rows.len() / n_ex, (n_ex == 1).then(|| ptr[rows[0].1])));
+                    passes.push((wi, rows.len(), blob.len(), rows.len() / n_ex, (n_ex == 1).then(|| ptr[rows[0].1]), rows[0].0));
                     blob.extend(rows.iter().flat_map(|r| (r.0 as i32).to_le_bytes()));
                     blob.extend(off.iter().flat_map(|v| v.to_le_bytes()));
                     blob.extend(crow.iter().flat_map(|v| v.to_le_bytes()));
@@ -1665,14 +1665,20 @@ impl GpuModel {
                 if let Some(hf) = half[wi] {
                     self.stream.wait(&self.ready[hf]).expect("wait");
                 }
-                for &(_, r, o, per_ex, one) in passes.iter().filter(|p| p.0 == wi) {
+                for &(_, r, o, per_ex, one, c0) in passes.iter().filter(|p| p.0 == wi) {
                     let (x, h) = (moe_out, s.h);
                     let gidx = s.meta + o as u64;
                     let off = gidx + (4 * r) as u64;
                     let (crow, cw) = (off + (4 * (t + 1)) as u64, off + (4 * (t + 1) + 4 * r) as u64);
                     let wp = s.meta + (o + 4 * r + 4 * (t + 1) + 8 * r).next_multiple_of(8) as u64;
-                    launch!(self, self.k.gather_rows, (r as u32, 1, 1), 256, [xg, h, gidx, ei]);
-                    self.mm_ids(wm.gate.ty, wp, one, 0, wm.gate.row_bytes(), e, xg, gu, 2 * ff, r, per_ex);
+                    // A dense FFN: a pass's rows are span tokens c0.. in order at weight 1, so it reads
+                    // those rows of h as they are and adds its output (no gather, no combine; same sums).
+                    let dense = n_expert == 1 && l.gemma.is_none();
+                    let xin = if dense { h + (c0 * e * F) as u64 } else { xg };
+                    if !dense {
+                        launch!(self, self.k.gather_rows, (r as u32, 1, 1), 256, [xg, h, gidx, ei]);
+                    }
+                    self.mm_ids(wm.gate.ty, wp, one, 0, wm.gate.row_bytes(), e, xin, gu, 2 * ff, r, per_ex);
                     let (ffi, ri, oai) = (ff as i32, r as i32, hp.oai);
                     let (bo, bdo, ff2, ei2) = (self.bias_off as u64, (self.bias_off + 2 * ff * F) as u64, 2 * ff as i32, e as i32);
                     if oai {
@@ -1691,7 +1697,12 @@ impl GpuModel {
                     if oai {
                         launch!(self, self.k.bias_ids, (r as u32, 1, 1), 256, [dbuf, wp, bdo, ei2]);
                     }
-                    launch!(self, self.k.moe_combine, (t as u32, 1, 1), 256, [x, dbuf, off, crow, cw, ei]);
+                    if dense {
+                        let (xo, n) = (x + (c0 * e * F) as u64, (r * e) as i32);
+                        launch!(self, self.k.add_inplace, ((r * e).div_ceil(256) as u32, 1, 1), 256, [xo, dbuf, n]);
+                    } else {
+                        launch!(self, self.k.moe_combine, (t as u32, 1, 1), 256, [x, dbuf, off, crow, cw, ei]);
+                    }
                 }
                 if let Some(hf) = half[wi] {
                     self.free[hf].record(&self.stream).expect("record");
