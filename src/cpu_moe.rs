@@ -289,6 +289,26 @@ mod tests {
         assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "Q2_0: {got} vs {want}");
     }
 
+    /// Bonsai's dense FFN (Q2_0, 5120 x 17408) on the CPU, one token: GB/s against the ~27 GB/s read roof.
+    #[test]
+    #[ignore = "timing"]
+    fn bench_q2_0_dense_ffn() {
+        let (e, ff) = (5120, 17408);
+        let q2 = |n: usize, seed: u8| -> Vec<u8> { (0..n / 64).flat_map(|b| [0x00, 0x20].into_iter().chain((0..16).map(move |i| (b as u8).wrapping_mul(31) ^ (i as u8 * 7) ^ seed))).collect() };
+        let ws: Vec<[Vec<u8>; 3]> = (0..8).map(|k| [q2(e * ff, 3 * k), q2(e * ff, 3 * k + 1), q2(e * ff, 3 * k + 2)]).collect();
+        let h: Vec<f32> = (0..e).map(|i| ((i * 13 % 29) as f32 - 14.0) / 140.0).collect();
+        let mut out = vec![0f32; e];
+        let t0 = std::time::Instant::now();
+        for it in 0..24 {
+            let w = &ws[it % 8];
+            let job = ExpertJob { w: [&w[0], &w[1], &w[2]], ty: [GgmlType::Q2_0; 3], bias: None, rows: vec![(0, 1.0)], down_had: None };
+            moe(&[job], &h, e, ff, crate::qwen3moe::Glu::Silu, &mut out);
+        }
+        let us = t0.elapsed().as_micros() as f64 / 24.0;
+        let bytes: usize = ws[0].iter().map(|b| b.len()).sum();
+        println!("q2_0 dense ffn: {us:.0} us/layer, {:.1} GB/s", bytes as f64 / us / 1e3);
+    }
+
     #[test]
     fn moe_matches_reference_ffn() {
         let (e, ff) = (256, 512);

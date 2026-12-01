@@ -372,10 +372,55 @@ MM_QUANT(q8_0, 1, )
 MM_QUANT(q8_0, 8, _t8)
 MM_QUANT(q4_0, 1, )
 MM_QUANT(q4_0, 8, _t8)
-MM_QUANT(q2_0, 1, )
 MM_QUANT(q2_0, 8, _t8)
 MM_QUANT(mxfp4, 1, )
 MM_QUANT(mxfp4, 8, _t8)
+
+// Q2_0 decode: each warp does Q2R rows so every x float4 it loads feeds Q2R chunks (the 2-bit
+// weights are a 16th of x's bytes; one row per warp ran at a quarter of DRAM bandwidth). Lane
+// takes 32-element chunk c (half c & 1 of block c >> 1); sum (q - 1) x = sum q x - sum x.
+#define Q2R 4
+__device__ __forceinline__ void q2_0_rows(const uint8_t* w, unsigned long long row_bytes, int k, const float* xt, float* yr, int nr) {
+    const int l = threadIdx.x & 31;
+    float acc[Q2R] = {};
+    for (int c = l; c < k / 32; c += 32) {
+        float xf[32];
+#pragma unroll
+        for (int q = 0; q < 8; q++) ((float4*)xf)[q] = ((const float4*)(xt + c * 32))[q];
+        float xs = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; i++) xs += xf[i];
+#pragma unroll
+        for (int i = 0; i < Q2R; i++) {
+            const uint8_t* blk = w + min(i, nr - 1) * row_bytes + (c >> 1) * 18;
+            const unsigned short* p = (const unsigned short*)(blk + 2 + 8 * (c & 1));
+            float s = 0.0f;
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                const unsigned u = p[q];
+#pragma unroll
+                for (int e = 0; e < 8; e++) s += (float)((u >> (2 * e)) & 3) * xf[8 * q + e];
+            }
+            acc[i] += ld_f16(blk) * (s - xs);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < Q2R; i++) acc[i] = warp_sum(acc[i]);
+    if (l == 0)
+        for (int i = 0; i < nr; i++) yr[i] = acc[i];
+}
+// grid (ceil(n_rows / (MM_ROWS * Q2R)), T), block 32 * MM_ROWS.
+extern "C" __global__ void mm_q2_0(const uint8_t* w, unsigned long long row_bytes, int k, const float* x, float* y, int n_rows, int T) {
+    const int r = (blockIdx.x * MM_ROWS + (threadIdx.x >> 5)) * Q2R, t = blockIdx.y;
+    if (r >= n_rows) return;
+    q2_0_rows(w + (size_t)r * row_bytes, row_bytes, k, x + (size_t)t * k, y + (size_t)t * n_rows + r, min(Q2R, n_rows - r));
+}
+extern "C" __global__ void mm_q2_0_ids(const unsigned long long* wp, unsigned long long off, unsigned long long row_bytes, int k,
+                                       const float* x, float* y, int n_rows, int T) {
+    const int r = (blockIdx.x * MM_ROWS + (threadIdx.x >> 5)) * Q2R, t = blockIdx.y;
+    if (r >= n_rows) return;
+    q2_0_rows((const uint8_t*)(wp[t] + off) + (size_t)r * row_bytes, row_bytes, k, x + (size_t)t * k, y + (size_t)t * n_rows + r, min(Q2R, n_rows - r));
+}
 
 // MXFP4 expert decode (one token per grid row): each warp does MXR rows of one expert so every x
 // float4 it loads feeds MXR blocks (x traffic was ~7.5x the 17-byte weight blocks). Lanes take
@@ -553,20 +598,6 @@ __device__ __forceinline__ void qdeq32_q4_0(const uint8_t* row, int j, uint32_t*
         const unsigned u = v[i >> 1] >> (16 * (i & 1));  // qs[2i], qs[2i + 1]
         q[i] = h2u((int)(u & 15) - 8, (int)((u >> 8) & 15) - 8);
         q[i + 8] = h2u((int)((u >> 4) & 15) - 8, (int)((u >> 12) & 15) - 8);
-    }
-}
-
-// Q2_0: chunk j is half j%2 of block j/2 (qs bytes 8(j%2)..+7), 2-byte aligned; q - 1 in [-1, 2].
-__device__ __forceinline__ void qdeq32_q2_0(const uint8_t* row, int j, uint32_t* q, float* sc, float* mn) {
-    const uint8_t* b = row + (j >> 1) * 18;
-    sc[0] = sc[1] = ld_f16(b);
-    mn[0] = mn[1] = 0.0f;
-    const unsigned short* p = (const unsigned short*)(b + 2 + 8 * (j & 1));
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-        const unsigned u = p[i];  // bytes 2i, 2i + 1: elements 8i..8i+7
-#pragma unroll
-        for (int c = 0; c < 4; c++) q[4 * i + c] = h2u((int)((u >> (4 * c)) & 3) - 1, (int)((u >> (4 * c + 2)) & 3) - 1);
     }
 }
 
@@ -748,7 +779,6 @@ GEMM_QUANT(q4_k, true)
 GEMM_QUANT(q6_k, false)
 GEMM_QUANT(q8_0, true)
 GEMM_QUANT(q4_0, true)
-GEMM_QUANT(q2_0, true)
 
 // Prism Hadamard fold (src/hadamard.rs): y[t][f] = (H . (D . x'))[f] per block of bs features, H
 // normalized Sylvester, D = signs, x' = x (or, with hd > 0, ssm_out's tiled DeltaNet heads
@@ -776,7 +806,7 @@ extern "C" __global__ void hadamard_fwd(const float* x, float* y, int k, const f
     y[t + f] = s[i] * rsqrtf((float)bs);
 }
 
-// ---- int8 prefill GEMM (MXFP4, Q8_0: weights exact in int8), MMQ-style but with two-level x:
+// ---- int8 prefill GEMM (MXFP4, Q2_0: weights exact in int8), MMQ-style but with two-level x:
 // per token per 32, x = (254 qh + ql) * d / 254 with d = amax / 127 (qh = rint(x / d), ql the
 // residual in units of d / 254), ~16 bits against the block's amax (one level was 13x the f32
 // error of f16 hi+lo on gpt-oss). Per 16 rows x 8 tokens x 32: p = W.qh (mma.m16n8k32 s8),
@@ -795,71 +825,89 @@ __device__ __forceinline__ uint32_t e2m1x2_s8x4(uint32_t b) {
     const uint32_t m = ((b >> 3) & 0x01010101u) * 0xFF;
     return (pos & ~m) | (neg & m);
 }
-// Block j of a row as 32 int8 (8 words, element 4c + i in byte i of word c) and its scale.
-__device__ __forceinline__ void q8deq_mxfp4(const uint8_t* row, int j, uint32_t* q, float* sc) {
-    const uint8_t* b = row + j * 17;
-    const unsigned e = b[0];
+// The int8 GEMM's weights, loaded a step ahead (gemm_tile_i8): q8blk_X gives sub-block j's
+// block, ld_blk20 loads the 5 aligned words over its first 17-18 bytes, q8dec_X decodes the
+// block's bytes (w[i] = bytes 4i..4i+3) into 32 int8 (8 words, element 4c + i in byte i of word c)
+// and the scale. Every word read holds a byte of the block, so none leaves the allocation.
+__device__ __forceinline__ void ld_blk20(const uint8_t* p, uint32_t* raw, int* sh) {
+    const uint32_t* a = (const uint32_t*)((size_t)p & ~(size_t)3);
+#pragma unroll
+    for (int i = 0; i < 5; i++) raw[i] = a[i];
+    *sh = 8 * ((size_t)p & 3);
+}
+__device__ __forceinline__ const uint8_t* q8blk_mxfp4(const uint8_t* row, int j) { return row + j * 17; }
+__device__ __forceinline__ void q8dec_mxfp4(const uint32_t* w, int, uint32_t* q, float* sc) {
+    const unsigned e = w[0] & 0xFF;
     *sc = __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
-    unsigned v[4];
-    ld16_a1(b + 1, v);
 #pragma unroll
     for (int c = 0; c < 4; c++) {
-        q[c] = e2m1x2_s8x4(v[c] & 0x0F0F0F0Fu);
-        q[c + 4] = e2m1x2_s8x4((v[c] >> 4) & 0x0F0F0F0Fu);
+        const uint32_t v = __funnelshift_r(w[c], w[c + 1], 8);
+        q[c] = e2m1x2_s8x4(v & 0x0F0F0F0Fu);
+        q[c + 4] = e2m1x2_s8x4((v >> 4) & 0x0F0F0F0Fu);
     }
 }
-__device__ __forceinline__ void q8deq_q8_0(const uint8_t* row, int j, uint32_t* q, float* sc) {
-    const uint8_t* b = row + j * 34;
-    *sc = ld_f16(b);
-    ld32_a2(b + 2, q);
+// Q2_0: 64 ternary codes per 18-byte block (f16 d, 2 bits each, low bits first, code - 1);
+// sub-block j is half j & 1 of block j >> 1, and its byte c holds elements 4c..4c+3.
+__device__ __forceinline__ const uint8_t* q8blk_q2_0(const uint8_t* row, int j) { return row + (j >> 1) * 18; }
+__device__ __forceinline__ void q8dec_q2_0(const uint32_t* w, int j, uint32_t* q, float* sc) {
+    *sc = __half2float(__ushort_as_half((unsigned short)(w[0] & 0xFFFF)));
+    const unsigned long long qs = (j & 1) ? (w[2] >> 16) | ((unsigned long long)w[3] << 16) | ((unsigned long long)w[4] << 48)
+                                          : (w[0] >> 16) | ((unsigned long long)w[1] << 16) | ((unsigned long long)w[2] << 48);
+#pragma unroll
+    for (int c = 0; c < 8; c++) {
+        const uint32_t x = (uint32_t)(qs >> (8 * c)) & 0xFF;
+        q[c] = __vsub4((x & 3) | ((x << 6) & 0x300) | ((x << 12) & 0x30000) | ((x << 18) & 0x3000000), 0x01010101u);
+    }
 }
 #define G8_KS 12  // words per smem row: 8 + 4 pad keeps fragment loads conflict free
-template <void (*DEQ)(const uint8_t*, int, uint32_t*, float*), int NT, int WN>
-__device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long long row_bytes, int k, const float* x, int xst,
+template <const uint8_t* (*BLK)(const uint8_t*, int), void (*DEC)(const uint32_t*, int, uint32_t*, float*), int NT, int WN>
+__device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long long row_bytes, int k, const uint32_t* xq8, const float* xd8,
                                              int n_rows, int r0, int t0, int ts, int te, float (*acc)[(NT / 8 / WN)][4],
                                              uint32_t (*wq)[G8_KS], float* wsc, uint32_t (*xq)[G8_KS], uint32_t (*xr)[G8_KS], float* xd) {
     const int tid = threadIdx.x, lane = tid & 31, wr = ((tid >> 5) & 3) * 32, tn = (tid >> 7) * (NT / WN);
     const int g = lane >> 2, tq = lane & 3;
+    // Step j + 1's weights and x are loaded into registers while step j's mmas run.
+    // x: one token per thread, pre-quantized (quant_x8): 8 words qh, 8 words ql, d / 254.
+    const bool wrole = (WN == 1 || tid < GB_R) && r0 + (tid & 127) < n_rows;
+    const int xt = tid & 127;
+    const bool xrole = (WN == 1 || tid >= GB_R) && xt < NT && xt >= ts && xt < te;
+    const uint8_t* wrow = w + (size_t)(r0 + (tid & 127)) * row_bytes;
+    uint32_t raw[5] = {};
+    int sh = 0;
+    uint4 xv[4] = {};
+    float xdv = 0.0f;
+    auto load = [&](int j) {
+        if (wrole) ld_blk20(BLK(wrow, j), raw, &sh);
+        if (xrole) {
+            const uint4* p = (const uint4*)(xq8 + ((size_t)(t0 + xt) * k / 32 + j) * 16);
+            xv[0] = p[0]; xv[1] = p[1]; xv[2] = p[2]; xv[3] = p[3];
+            xdv = xd8[(size_t)(t0 + xt) * k / 32 + j];
+        }
+    };
+    load(0);
     for (int j = 0; j < k / 32; j++) {
         __syncthreads();
         if (WN == 1 || tid < GB_R) {
             uint32_t q[8] = {};
             float sc = 0.0f;
-            if (r0 + tid < n_rows) DEQ(w + (size_t)(r0 + tid) * row_bytes, j, q, &sc);
+            if (wrole) {
+                uint32_t bw[5];
+#pragma unroll
+                for (int i = 0; i < 4; i++) bw[i] = __funnelshift_r(raw[i], raw[i + 1], sh);
+                bw[4] = raw[4] >> sh;
+                DEC(bw, j, q, &sc);
+            }
             *(uint4*)&wq[tid][0] = make_uint4(q[0], q[1], q[2], q[3]);
             *(uint4*)&wq[tid][4] = make_uint4(q[4], q[5], q[6], q[7]);
             wsc[tid] = sc;
         }
-        // x: 8 lanes per (token, 32); each quantizes 4 floats with the group's amax.
-        if (WN == 1 || tid >= GB_R)
-            for (int i = tid & 127; i < 8 * NT; i += 128) {
-                const int t = i >> 3, l = i & 7;
-                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                if (t >= ts && t < te) v = *(const float4*)&x[(size_t)(t0 + t) * xst + 32 * j + 4 * l];
-                float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-                am = fmaxf(am, __shfl_xor_sync(0xffffffff, am, 1));
-                am = fmaxf(am, __shfl_xor_sync(0xffffffff, am, 2));
-                am = fmaxf(am, __shfl_xor_sync(0xffffffff, am, 4));
-                const float d = am / 127.0f, id = am > 0.0f ? 127.0f / am : 0.0f;
-                const float f[4] = {v.x * id, v.y * id, v.z * id, v.w * id};
-                uint32_t hq = 0, lq = 0;
-#pragma unroll
-                for (int c = 0; c < 4; c++) {
-                    const float h = rintf(f[c]);
-                    hq |= (uint32_t)((int)h & 0xFF) << 8 * c;
-                    lq |= (uint32_t)(__float2int_rn((f[c] - h) * 254.0f) & 0xFF) << 8 * c;
-                }
-                xq[t][l] = hq;
-                xr[t][l] = lq;
-                if (l == 0) xd[t] = d * (1.0f / 254.0f);
-            }
-        __syncthreads();
-        if (j + 1 < k / 32) {
-            if ((WN == 1 || tid < GB_R) && r0 + (tid & 127) < n_rows)
-                asm volatile("prefetch.global.L1 [%0];" ::"l"(w + (size_t)(r0 + (tid & 127)) * row_bytes + (size_t)(j + 1) * row_bytes / (k / 32)));
-            if ((WN == 1 || tid >= GB_R) && (tid & 127) >= ts && (tid & 127) < te && (tid & 127) < NT)
-                asm volatile("prefetch.global.L1 [%0];" ::"l"(x + (size_t)(t0 + (tid & 127)) * xst + 32 * (j + 1)));
+        if ((WN == 1 || tid >= GB_R) && xt < NT) {
+            *(uint4*)&xq[xt][0] = xv[0]; *(uint4*)&xq[xt][4] = xv[1];
+            *(uint4*)&xr[xt][0] = xv[2]; *(uint4*)&xr[xt][4] = xv[3];
+            xd[xt] = xdv;
         }
+        __syncthreads();
+        if (j + 1 < k / 32) load(j + 1);
         uint32_t a[2][4];
         float sc[2][2];
 #pragma unroll
@@ -889,19 +937,44 @@ __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long lon
         }
     }
 }
-// gemm8_X / gemm8_X_ids: as gemm_X / gemm_X_ids (same grids and blocks).
+// T rows of k floats -> the int8 GEMM's two-level x (x8): per row per 32, 16 words (8 of qh, 8
+// of ql, element 4c + i in byte i of word c), then all T * k / 32 scales d / 254 after the T rows.
+// grid (k / 256, T), block 64: 8 lanes per 32, 4 floats each.
+extern "C" __global__ void quant_x8(const float* x, uint32_t* x8, int k, int T) {
+    const int t = blockIdx.y, j = blockIdx.x * 8 + (threadIdx.x >> 3), l = threadIdx.x & 7;
+    if (32 * j >= k) return;  // whole 8-lane groups
+    const float4 v = *(const float4*)&x[(size_t)t * k + 32 * j + 4 * l];
+    float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffff, am, 1));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffff, am, 2));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffff, am, 4));
+    const float d = am / 127.0f, id = am > 0.0f ? 127.0f / am : 0.0f;
+    const float f[4] = {v.x * id, v.y * id, v.z * id, v.w * id};
+    uint32_t hq = 0, lq = 0;
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+        const float h = rintf(f[c]);
+        hq |= (uint32_t)((int)h & 0xFF) << 8 * c;
+        lq |= (uint32_t)(__float2int_rn((f[c] - h) * 254.0f) & 0xFF) << 8 * c;
+    }
+    uint32_t* o = x8 + ((size_t)t * k / 32 + j) * 16;
+    o[l] = hq;
+    o[8 + l] = lq;
+    if (l == 0) ((float*)(x8 + (size_t)T * k / 2))[(size_t)t * k / 32 + j] = d * (1.0f / 254.0f);
+}
+// gemm8_X / gemm8_X_ids: as gemm_X / gemm_X_ids (same grids and blocks), x pre-quantized by quant_x8.
 #define GEMM_I8(name)                                                                              \
     extern "C" __global__ void __launch_bounds__(256) gemm8_##name(const uint8_t* w, unsigned long long row_bytes, int k, \
-                                                                   const float* x, float* y, int n_rows, int T) { \
+                                                                   const uint32_t* x8, float* y, int n_rows, int T) { \
         __shared__ __align__(16) uint32_t wq[GB_R][G8_KS], xq[GB_T][G8_KS], xr[GB_T][G8_KS];                        \
         __shared__ float wsc[GB_R], xd[GB_T];                                                      \
         const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_T;                                  \
         float acc[2][GB_T / 16][4] = {};                                                           \
-        gemm_tile_i8<q8deq_##name, GB_T, 2>(w, row_bytes, k, x, k, n_rows, r0, t0, 0, min(GB_T, T - t0), acc, wq, wsc, xq, xr, xd); \
+        gemm_tile_i8<q8blk_##name, q8dec_##name, GB_T, 2>(w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, r0, t0, 0, min(GB_T, T - t0), acc, wq, wsc, xq, xr, xd); \
         gemm_store<GB_T, 2>(y, n_rows, n_rows, r0, t0, T, acc);                                    \
     }                                                                                              \
     extern "C" __global__ void __launch_bounds__(128) gemm8_##name##_ids(const unsigned long long* wp, unsigned long long off, \
-                                                                         unsigned long long row_bytes, int k, const float* x, \
+                                                                         unsigned long long row_bytes, int k, const uint32_t* x8, \
                                                                          float* y, int n_rows, int T) { \
         __shared__ __align__(16) uint32_t wq[GB_R][G8_KS], xq[GB_TI][G8_KS], xr[GB_TI][G8_KS];                       \
         __shared__ float wsc[GB_R], xd[GB_TI];                                                     \
@@ -910,13 +983,13 @@ __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long lon
         for (int s = 0; s < n;) {                                                                  \
             int e = s + 1;                                                                         \
             while (e < n && wp[t0 + e] == wp[t0 + s]) e++;                                         \
-            gemm_tile_i8<q8deq_##name, GB_TI, 1>((const uint8_t*)(wp[t0 + s] + off), row_bytes, k, x, k, n_rows, r0, t0, s, e, acc, wq, wsc, xq, xr, xd); \
+            gemm_tile_i8<q8blk_##name, q8dec_##name, GB_TI, 1>((const uint8_t*)(wp[t0 + s] + off), row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, r0, t0, s, e, acc, wq, wsc, xq, xr, xd); \
             s = e;                                                                                 \
         }                                                                                          \
         gemm_store<GB_TI, 1>(y, n_rows, n_rows, r0, t0, T, acc);                                   \
     }
 GEMM_I8(mxfp4)
-GEMM_I8(q8_0)
+GEMM_I8(q2_0)
 
 // Row-wise RMSNorm, y may alias x. grid rows.
 __device__ __forceinline__ void rmsnorm_row(float* yr, const float* xr, const float* w, int n, float eps) {
@@ -1058,7 +1131,7 @@ __device__ __forceinline__ void attention_dec_impl(const float* q, const __half*
     const int lo = window > 0 ? max(0, n_past + t0 + 1 - window) / FA_KT * FA_KT : 0;
     const int span = (n_pos - lo + FA_KT * gridDim.z - 1) / (FA_KT * gridDim.z) * FA_KT;
     const int pb = lo + blockIdx.z * span, pe = min(n_pos, pb + span);
-    const bool live = t0 + R * w / G < T;  // warp has at least one real row
+    const bool live = R * w < QT * G && t0 + R * w / G < T;  // warp has at least one real row
     for (int p0 = pb; p0 < pe; p0 += FA_KT) {
         __syncthreads();  // previous tile fully consumed (and sq written, first time)
         for (int i = threadIdx.x; i < FA_KT * C8; i += 256) {  // C8 x 8 halves per row
@@ -1109,7 +1182,7 @@ __device__ __forceinline__ void attention_dec_impl(const float* q, const __half*
     }
     for (int i = 0; i < R; i++) {
         const int r = R * w + i, t = t0 + r / G;
-        if (t >= T) continue;
+        if (r >= QT * G || t >= T) continue;  // padding row (G not dividing NR)
         const size_t row = (size_t)t * nh + hk * G + r % G;
         if (sinks && blockIdx.z == 0) {  // as attention_tc: folded into split 0 only
             const float sk = sinks[hk * G + r % G], mn = fmaxf(m[i], sk), c = m[i] == -INFINITY ? 0.0f : expf(m[i] - mn);
@@ -1151,7 +1224,7 @@ extern "C" __global__ void __launch_bounds__(256) attention_dec64(const float* q
 // Q and P are fed as f16 hi + lo pairs (two mmas each): ~f32 accuracy; K and V are exact f16.
 // HD 128: Q as f16 hi + lo, K tiles of 64. HD 256 (qwen35): Q plain f16 (as llama.cpp's FA) and K
 // tiles of 32, so Q, the output and the scores fit in registers. HD 64 (gpt-oss): as 128.
-// Requires 64 % G == 0. window > 0: position p is visible from t only if p > t - window (tiles
+// G <= 64: a block holds 64 / G tokens, rows past (64 / G) * G are padding. window > 0: position p is visible from t only if p > t - window (tiles
 // wholly before the block's first visible position are skipped). sinks (may be null): per-head
 // logit added to the softmax denominator, folded into split 0's state.
 // grid (nkv, ceil(T*G/64), S), block 128. Split-K as above, partials (m, l, acc[HD]) HD + 2 apart.
@@ -1274,7 +1347,7 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const __half* 
     }
     for (int i = 0; i < 2; i++) {
         const int r = rr[i], t = t0 + r / G;
-        if (t >= T) continue;
+        if (r >= QT * G || t >= T) continue;  // padding row (G not dividing 64)
         const size_t row = (size_t)t * nh + hk * G + r % G;
         if (sinks && blockIdx.z == 0) {
             const float sk = sinks[hk * G + r % G], mn = fmaxf(m[i], sk), c = m[i] == -INFINITY ? 0.0f : expf(m[i] - mn);

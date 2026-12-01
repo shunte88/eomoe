@@ -40,7 +40,7 @@ fn run() -> Result<(), String> {
             let limits = server::Limits { max_body: s.max_request_mb << 20, queue: s.queue_limit, timeout: s.req_timeout.map(std::time::Duration::from_secs), think_budget: s.reasoning_budget };
             // The engine is built on, and stays on, the server's model thread.
             let app = server::App::new(tok, tpl, s.alias.clone(), server::ollama::describe(&g, &s.model), s.cache_ram, limits, move || {
-                let mut m = GpuModel::with_cache(Gguf::open(&path)?, ctx, cache)?;
+                let mut m = GpuModel::with_seqs(Gguf::open(&path)?, ctx, cache, par)?;
                 m.set_n_seq(par);
                 if let Some(n) = moe {
                     m.set_n_expert_used(n)?;

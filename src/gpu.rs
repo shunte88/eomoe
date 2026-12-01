@@ -117,10 +117,8 @@ struct Kernels {
     gemm_q4_0_ids: CudaFunction,
     mm_q2_0: CudaFunction,
     mm_q2_0_t8: CudaFunction,
-    gemm_q2_0: CudaFunction,
     mm_q2_0_ids: CudaFunction,
     mm_q2_0_ids_t8: CudaFunction,
-    gemm_q2_0_ids: CudaFunction,
     hadamard_fwd: CudaFunction,
     geglu: CudaFunction,
     add_scale: CudaFunction,
@@ -130,6 +128,9 @@ struct Kernels {
     mm_mxfp4_ids_t8: CudaFunction,
     gemm8_mxfp4: CudaFunction,
     gemm8_mxfp4_ids: CudaFunction,
+    gemm8_q2_0: CudaFunction,
+    gemm8_q2_0_ids: CudaFunction,
+    quant_x8: CudaFunction,
     rmsnorm: CudaFunction,
     qk_norm_rope: CudaFunction,
     attention: CudaFunction,
@@ -272,6 +273,9 @@ pub struct GpuModel {
     /// Bonsai: `mm`'s transformed input (had_len floats).
     had_x: Ptr,
     had_len: usize,
+    /// The int8 GEMMs' quantized input (quant_x8), for x8_len input floats.
+    x8: Ptr,
+    x8_len: usize,
     stream: Arc<CudaStream>,
     k: Kernels,
     layers: Vec<DLayer>,
@@ -416,6 +420,12 @@ impl GpuModel {
     /// `cache_mib` of expert slots (capped by free VRAM, so `usize::MAX >> 20` = all that fits),
     /// split so each group caches the same fraction of its experts.
     pub fn with_cache(g: Gguf, n_ctx: usize, cache_mib: usize) -> Result<Self, String> {
+        Self::with_seqs(g, n_ctx, cache_mib, SERVE_SEQS)
+    }
+
+    /// `with_cache` with per-sequence state (DeltaNet recurrent state, SWA KV rings) for `n_seq`
+    /// sequences taken before the expert cache claims the rest of VRAM (`serve --parallel`).
+    pub fn with_seqs(g: Gguf, n_ctx: usize, cache_mib: usize, n_seq: usize) -> Result<Self, String> {
         let w = Weights::load(g)?;
         let ctx = CudaContext::new(0).map_err(err)?;
         let stream = ctx.default_stream();
@@ -449,10 +459,8 @@ impl GpuModel {
             gemm_q4_0_ids: f("gemm_q4_0_ids")?,
             mm_q2_0: f("mm_q2_0")?,
             mm_q2_0_t8: f("mm_q2_0_t8")?,
-            gemm_q2_0: f("gemm_q2_0")?,
             mm_q2_0_ids: f("mm_q2_0_ids")?,
             mm_q2_0_ids_t8: f("mm_q2_0_ids_t8")?,
-            gemm_q2_0_ids: f("gemm_q2_0_ids")?,
             hadamard_fwd: f("hadamard_fwd")?,
             geglu: f("geglu")?,
             add_scale: f("add_scale")?,
@@ -462,6 +470,9 @@ impl GpuModel {
             mm_mxfp4_ids_t8: f("mm_mxfp4_ids_t8")?,
             gemm8_mxfp4: f("gemm8_mxfp4")?,
             gemm8_mxfp4_ids: f("gemm8_mxfp4_ids")?,
+            gemm8_q2_0: f("gemm8_q2_0")?,
+            gemm8_q2_0_ids: f("gemm8_q2_0_ids")?,
+            quant_x8: f("quant_x8")?,
             rmsnorm: f("rmsnorm")?,
             qk_norm_rope: f("qk_norm_rope")?,
             attention: f("attention")?,
@@ -512,6 +523,7 @@ impl GpuModel {
         // Hadamard signs on the device, one copy per width.
         let signs = std::cell::RefCell::new(std::collections::HashMap::<usize, Ptr>::new());
         let had_k = std::cell::Cell::new(0usize);
+        let gemm8 = std::cell::Cell::new(false); // any int8-GEMM (quant_x8) experts
         let had_of = |name: &str| -> Result<Option<HadG>, String> {
             let Some(h) = w.had.as_ref().and_then(|h| h.folded.get(name)) else { return Ok(None) };
             if h.bs > 1024 {
@@ -647,6 +659,7 @@ impl GpuModel {
             });
             if let Some(m) = &l.moe {
                 for t in [&m.gate, &m.up, &m.down] {
+                    gemm8.set(gemm8.get() || matches!(t.ty, GgmlType::Q2_0 | GgmlType::MXFP4));
                     if !matches!(t.ty, GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4) {
                         return Err(format!("{}: {:?} experts have no CUDA kernel yet", t.name, t.ty));
                     }
@@ -685,7 +698,7 @@ impl GpuModel {
             unsafe { result::memcpy_htod_sync(pt, &row) }.map_err(err)?;
             let mut r = Ring { bufs: vec![], layer: ring_l.clone(), n_layers: n_ring, pages, kvd: row_of(true), window, pt };
             // `serve`'s default 4 sequences, before the expert cache claims the rest (as `rs`).
-            r.bufs = (0..SERVE_SEQS).map(|_| alloc(r.seq_bytes())).collect::<Result<_, _>>()?;
+            r.bufs = (0..n_seq).map(|_| alloc(r.seq_bytes())).collect::<Result<_, _>>()?;
             Some(r)
         } else {
             None
@@ -700,9 +713,9 @@ impl GpuModel {
                 return Err(format!("qwen35: state_size {} / conv_kernel {} / rope dims {} unsupported by the DeltaNet kernels", q.dk, q.d_conv, hp.n_rot));
             }
         }
-        // Recurrent state for `serve`'s default 4 sequences, taken before the expert cache claims
-        // the rest of VRAM. ponytail: more sequences allocate in set_n_seq and may not fit.
-        let rs = if n_delta > 0 { (0..SERVE_SEQS).map(|_| alloc(n_delta * rs_layer * F)).collect::<Result<_, _>>()? } else { vec![] };
+        // Recurrent state for n_seq sequences, taken before the expert cache claims the rest of
+        // VRAM (a 27B's is 157 MiB per sequence). More allocate in set_n_seq and may not fit.
+        let rs = if n_delta > 0 { (0..n_seq).map(|_| alloc(n_delta * rs_layer * F)).collect::<Result<_, _>>()? } else { vec![] };
         let n_pool = (0..is_delta.len()).filter(|&i| kind(i) == (false, false)).count();
         let kv = alloc(n_pool * kv_arrays(hp) * n_ctx * kv_row * H)?;
         let pt = alloc(MAX_SEQ * (n_ctx / KV_PAGE) * 4)?;
@@ -726,7 +739,8 @@ impl GpuModel {
         let host_bytes: usize = w.layers.iter().map(|l| ebytes(l) * hp.n_expert).sum();
         let stage_bytes = layouts.iter().map(|l| l.3).max().unwrap_or(0);
         let host = pin_experts(&ctx, &w, host_bytes);
-        let half = (STAGE / 2).min(STAGE_BYTES / (2 * stage_bytes.max(1))).max(1);
+        // A wave is at most a layer's experts (one for a dense FFN).
+        let half = (STAGE / 2).min(STAGE_BYTES / (2 * stage_bytes.max(1))).min(hp.n_expert).max(1);
         let stage = alloc(2 * half * stage_bytes)?;
         let (b, span) = (n_ctx.min(512), n_ctx.min(SPAN));
         // Per token FFN widths: the routed experts' or the widest dense / shared FFN.
@@ -756,6 +770,9 @@ impl GpuModel {
         };
         let had_len = b * had_k.get();
         let had_x = if had_len > 0 { alloc(had_len * F)? } else { 0 };
+        // quant_x8's output for the int8 GEMMs: 2 bytes + a 32nd of a float per input element.
+        let x8_len = if gemm8.get() || had_len > 0 { b * (kk * e).max(ff_tok).max(had_k.get()) } else { 0 };
+        let x8 = if x8_len > 0 { alloc(x8_len * 17 / 8)? } else { 0 };
         let rl_host = unsafe { ctx.alloc_pinned_with_flags::<f32>(2 * (b + 1) * hp.n_expert, 0) }.map_err(err)?;
         let cpu_out = unsafe { ctx.alloc_pinned_with_flags::<f32>(CACHE_MAX_BATCH * e, 0) }.map_err(err)?;
         let meta_host = unsafe { ctx.alloc_pinned_with_flags::<u8>(meta_bytes(span, b, kk, hp.n_expert, half), 0) }.map_err(err)?;
@@ -821,6 +838,8 @@ impl GpuModel {
             s,
             had_x,
             had_len,
+            x8,
+            x8_len,
             n_ctx,
             max_batch: b,
             span,
@@ -900,9 +919,9 @@ impl GpuModel {
             (GgmlType::Q4_0, 1) => (&self.k.mm_q4_0, m.n_rows.div_ceil(4), 1),
             (GgmlType::Q4_0, ..GEMM_MIN) => (&self.k.mm_q4_0_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q4_0, _) => (&self.k.gemm_q4_0, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
-            (GgmlType::Q2_0, 1) => (&self.k.mm_q2_0, m.n_rows.div_ceil(4), 1),
+            (GgmlType::Q2_0, 1) => (&self.k.mm_q2_0, m.n_rows.div_ceil(16), 1), // Q2R (4) rows per warp
             (GgmlType::Q2_0, ..GEMM_MIN) => (&self.k.mm_q2_0_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
-            (GgmlType::Q2_0, _) => (&self.k.gemm_q2_0, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
+            (GgmlType::Q2_0, _) => (&self.k.gemm8_q2_0, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
             (GgmlType::MXFP4, 1) => (&self.k.mm_mxfp4, m.n_rows.div_ceil(4), 1),
             (GgmlType::Q8_0, ..GEMM_MIN) => (&self.k.mm_q8_0_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q8_0, _) => (&self.k.gemm_q8_0, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
@@ -911,7 +930,16 @@ impl GpuModel {
             (t, _) => unreachable!("checked at load: {t:?}"),
         };
         let bs = if ntok >= GEMM_MIN { 256 } else { 128 }; // gemm_*: 256 threads
+        let x = if ntok >= GEMM_MIN && matches!(m.ty, GgmlType::Q2_0 | GgmlType::MXFP4) { self.quant_x8(x, m.k, ntok) } else { x };
         launch!(self, f, (gx as u32, gy as u32, 1), bs, [p, rb, k, x, y, n, ti]);
+    }
+
+    /// ntok rows of k floats at x as the int8 GEMMs' input (quant_x8), in self.x8.
+    fn quant_x8(&self, x: Ptr, k: usize, ntok: usize) -> Ptr {
+        assert!(ntok * k <= self.x8_len, "quant_x8 scratch too small");
+        let (y, ki, ti) = (self.x8, k as i32, ntok as i32);
+        launch!(self, self.k.quant_x8, (k.div_ceil(256) as u32, ntok as u32, 1), 64, [x, y, ki, ti]);
+        y
     }
 
     /// Grouped expert matvec: gathered row j reads the weights at wp[j] + off. The kernel is
@@ -931,15 +959,16 @@ impl GpuModel {
             (GgmlType::Q4_0, ..4) => (&self.k.mm_q4_0_ids, n_rows.div_ceil(4), ntok),
             (GgmlType::Q4_0, ..GEMM_MIN) => (&self.k.mm_q4_0_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q4_0, _) => (&self.k.gemm_q4_0_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
-            (GgmlType::Q2_0, ..4) => (&self.k.mm_q2_0_ids, n_rows.div_ceil(4), ntok),
+            (GgmlType::Q2_0, ..4) => (&self.k.mm_q2_0_ids, n_rows.div_ceil(16), ntok), // Q2R (4) rows per warp
             (GgmlType::Q2_0, ..GEMM_MIN) => (&self.k.mm_q2_0_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
-            (GgmlType::Q2_0, _) => (&self.k.gemm_q2_0_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
+            (GgmlType::Q2_0, _) => (&self.k.gemm8_q2_0_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
             (GgmlType::MXFP4, ..4) => (&self.k.mm_mxfp4_ids_r2, n_rows.div_ceil(8), ntok),
             (GgmlType::Q8_0, _) => (&self.k.mm_q8_0_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::MXFP4, ..GEMM_MIN) => (&self.k.mm_mxfp4_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::MXFP4, _) => (&self.k.gemm8_mxfp4_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
             (t, _) => unreachable!("checked at load: {t:?}"),
         };
+        let x = if per_expert >= GEMM_MIN && matches!(ty, GgmlType::Q2_0 | GgmlType::MXFP4) { self.quant_x8(x, k, ntok) } else { x };
         let (rb, k, n, ti) = (row_bytes as u64, k as i32, n_rows as i32, ntok as i32);
         launch!(self, f, (gx as u32, gy as u32, 1), 128, [wp, off, rb, k, x, y, n, ti]);
     }
@@ -1322,8 +1351,8 @@ impl GpuModel {
                   let small = tc <= 4;
                   // Tensor cores (prefill) and the dec kernels (decode), hd 64/128/256 with sinks
                   // and window.
-                  let tc_ok = !small && matches!(hd, 64 | 128 | 256) && 64 % gq == 0;
-                  let dec_ok = small && matches!(hd, 64 | 128 | 256) && 8 % gq == 0;
+                  let tc_ok = !small && matches!(hd, 64 | 128 | 256) && gq <= 64;
+                  let dec_ok = small && matches!(hd, 64 | 128 | 256) && gq <= 8;
                   if tc_ok || dec_ok {
                     // Decode (<= 4 tokens): attention_dec, one row per warp. Prefill: tensor-core
                     // attention_tc. Both split the positions when blocks are few, partials in s.gu
@@ -1334,8 +1363,9 @@ impl GpuModel {
                         128 => (&self.k.attention_tc, &self.k.attention_dec),
                         _ => (&self.k.attention_tc256, &self.k.attention_dec256),
                     };
-                    let (f, gy, bs) = if small { (decf, (tc * gq).div_ceil(8), 256) }
-                        else { (tcf, (tc * gq).div_ceil(64), 128) };
+                    // A block holds 8 (64) / gq whole tokens; leftover rows idle when gq doesn't divide.
+                    let (f, gy, bs) = if small { (decf, tc.div_ceil(8 / gq), 256) }
+                        else { (tcf, tc.div_ceil(64 / gq), 128) };
                     // Fill the GPU: split positions until ~240 blocks (decode: every ATT_SPLIT).
                     let want = if small { usize::MAX } else { (240 / (nkv * gy)).max(1) };
                     // A windowed block sees at most window + its 64 rows' positions.
