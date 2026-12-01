@@ -53,8 +53,14 @@ const SPAN: usize = 8192;
 const SPAN_DENSE: usize = 2048;
 /// Positions per split-K block of decode attention.
 const ATT_SPLIT: usize = 128;
-/// Logit rows per output matmul (all-logits calls): 64 x n_vocab x 4 bytes = 39 MiB.
+/// Logit rows per output matmul at most (all-logits calls).
 const LOGIT_ROWS: usize = 64;
+/// Logit rows per output matmul: LOGIT_ROWS, or for a dense model (whose decode is bound by the
+/// FFN layers that fit in VRAM) ~16 MiB of them (a 248k vocab: 16 rows). MoE models keep 64: the
+/// VRAM it frees reshuffles their expert cache, and hybrid decode numerics with it.
+fn logit_rows(hp: &Hparams) -> usize {
+    if hp.n_expert == 1 { ((16 << 20) / (hp.n_vocab * F)).clamp(1, LOGIT_ROWS) } else { LOGIT_ROWS }
+}
 /// KV positions per page (kernels/eomoe.cu KV_PAGE). Sequences take pages from one shared pool.
 const KV_PAGE: usize = 256;
 /// Hybrid: the fraction of a layer's cache misses uploaded and run on the GPU; the rest run on
@@ -764,7 +770,7 @@ impl GpuModel {
         // A wave is at most a layer's experts (one for a dense FFN).
         let half = (STAGE / 2).min(STAGE_BYTES / (2 * stage_bytes.max(1))).min(hp.n_expert).max(1);
         let stage = alloc(2 * half * stage_bytes)?;
-        let (b, span) = (n_ctx.min(512), n_ctx.min(if hp.n_expert == 1 { SPAN_DENSE } else { SPAN }));
+        let (b, span) = if hp.n_expert == 1 { (n_ctx.min(256), n_ctx.min(SPAN_DENSE)) } else { (n_ctx.min(512), n_ctx.min(SPAN)) };
         // Per token FFN widths: the routed experts' or the widest dense / shared FFN.
         let ff_tok = layers.iter().filter_map(|l| l.ffn.map(|f| f.0.n_rows / 2)).fold(kk * hp.n_ff_exp, usize::max);
         let gu_len = b * 2 * ff_tok;
@@ -780,7 +786,7 @@ impl GpuModel {
             gu: alloc(gu_len * F)?,
             act: alloc(b * ff_tok * F)?,
             db: alloc(b * kk * e * F)?,
-            logits: alloc(LOGIT_ROWS.min(b) * hp.n_vocab * F)?,
+            logits: alloc(logit_rows(hp).min(b) * hp.n_vocab * F)?,
             meta: alloc(meta_bytes(span, b, kk, hp.n_expert, half))?,
             mo: if hp.gemma.is_some() { alloc(span * e * F)? } else { 0 },
             ml: if hp.gemma.is_some() { alloc(span * e * F)? } else { 0 },
@@ -1455,6 +1461,9 @@ impl GpuModel {
                     launch!(self, self.k.add_inplace, ((tc * e).div_ceil(256) as u32, 1, 1), 256, [x, o, n]);
                 }
                 let Some(router) = &l.router else { continue };
+                if n_expert == 1 {
+                    continue; // a dense FFN: routed below without the router or its readback
+                }
                 if l.router_norm != 0 {
                     let wn = l.router_norm;
                     launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [o, x, wn, ei, eps]);
@@ -1485,6 +1494,10 @@ impl GpuModel {
             }
             if let Some(p) = pending {
                 route(p);
+            }
+            if n_expert == 1 && l.router.is_some() {
+                // Every token to the one expert at weight 1.
+                sels = chunks.iter().map(|&(_, tc)| vec![vec![(0, 1.0)]; tc]).collect();
             }
             if let (Some(_), Some((g, _))) = (&l.router, l.ehad) {
                 // Routed on the plain h; the experts read it transformed.
@@ -1693,7 +1706,7 @@ impl GpuModel {
         let mut rows: Vec<(usize, usize)> = vec![];
         for r in want {
             match rows.last_mut() {
-                Some(l) if l.0 + l.1 == r && l.1 < LOGIT_ROWS => l.1 += 1,
+                Some(l) if l.0 + l.1 == r && l.1 < logit_rows(hp).min(self.max_batch.max(1)) => l.1 += 1,
                 _ => rows.push((r, 1)),
             }
         }
@@ -1727,11 +1740,12 @@ fn pin_experts(ctx: &Arc<CudaContext>, w: &Weights, total: usize) -> Option<Host
     let mut buf = loop {
         match unsafe { ctx.alloc_pinned_with_flags::<u8>(want, 0) } {
             Ok(b) => break b,
-            Err(e) if want / 2 < 1 << 30 => {
+            // Step down by a quarter (Windows caps page-locked memory well below free RAM).
+            Err(e) if want * 3 / 4 < 1 << 30 => {
                 log::warn!("gpu: pinning {} MiB of experts failed ({e:?}), using pageable copies", want >> 20);
                 return None;
             }
-            Err(_) => want /= 2,
+            Err(_) => want = want * 3 / 4,
         }
     };
     let lbytes = |l| w.expert(l, 0).iter().map(|b| b.len()).sum::<usize>() * w.hp.n_expert;

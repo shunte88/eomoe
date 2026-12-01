@@ -1075,10 +1075,29 @@ GEMM_I8(q2_0, 2)
 
 // Row-wise RMSNorm, y may alias x. grid rows.
 __device__ __forceinline__ void rmsnorm_row(float* yr, const float* xr, const float* w, int n, float eps) {
+    // Four strided elements per step, loaded before use (latency; y may alias x), summed in the
+    // same order as one at a time (out-of-range lanes add 0).
+    const int b = blockDim.x;
     float ss = 0.0f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
+    for (int i = threadIdx.x; i < n; i += 4 * b) {
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) v[j] = i + j * b < n ? xr[i + j * b] : 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; j++) ss = __fmaf_rn(v[j], v[j], ss);  // as the one-at-a-time loop contracted
+    }
     const float s = 1.0f / sqrtf(block_sum(ss) / n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * s * w[i];
+    for (int i = threadIdx.x; i < n; i += 4 * b) {
+        float v[4], g[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            v[j] = i + j * b < n ? xr[i + j * b] : 0.0f;
+            g[j] = i + j * b < n ? w[i + j * b] : 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            if (i + j * b < n) yr[i + j * b] = v[j] * s * g[j];
+    }
 }
 extern "C" __global__ void rmsnorm(float* y, const float* x, const float* w, int n, float eps) {
     rmsnorm_row(y + (size_t)blockIdx.x * n, x + (size_t)blockIdx.x * n, w, n, eps);
