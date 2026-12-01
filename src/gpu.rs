@@ -41,6 +41,10 @@ const fn g8_smem(nt: usize, kb: usize, l1: bool) -> usize {
     if l1 { 8 * ((128 + nt) * (8 * kb + 4) + kb * nt + 5 * 128 + 128) } else { 8 * ((128 + 2 * nt) * (8 * kb + 4) + 5 * 128 + 128 + nt) }
 }
 
+/// gemm8_q4_k_l1's and gemm8_q4_k's dynamic shared memory (eomoe.cu G8_SMEM_L1M / G8_SMEM_M (GB_T, 2, 12)).
+const G8_SMEM_Q4K_L1: usize = 8 * ((128 + GEMM_T) * 20 + 4 * GEMM_T + 12 * 128 + 4 * 128);
+const G8_SMEM_Q4K: usize = 8 * ((128 + 2 * GEMM_T) * 20 + 2 * GEMM_T + 12 * 128 + 4 * 128 + GEMM_T);
+
 /// The int8 GEMMs' sub-blocks of 32 per step (GEMM_I8's KB).
 fn g8_kb(ty: GgmlType) -> usize {
     if ty == GgmlType::Q2_0 { 2 } else { 1 }
@@ -160,6 +164,8 @@ struct Kernels {
     gemm8_mxfp4_ids: CudaFunction,
     gemm8_q2_0: CudaFunction,
     gemm8_q2_0_l1: CudaFunction,
+    gemm8_q4_k_l1: CudaFunction,
+    gemm8_q4_k: CudaFunction,
     gemm8_q2_0_ids: CudaFunction,
     quant_x8: CudaFunction,
     rmsnorm: CudaFunction,
@@ -528,6 +534,8 @@ impl GpuModel {
             gemm8_mxfp4_ids: f("gemm8_mxfp4_ids")?,
             gemm8_q2_0: f("gemm8_q2_0")?,
             gemm8_q2_0_l1: f("gemm8_q2_0_l1")?,
+            gemm8_q4_k_l1: f("gemm8_q4_k_l1")?,
+            gemm8_q4_k: f("gemm8_q4_k")?,
             gemm8_q2_0_ids: f("gemm8_q2_0_ids")?,
             quant_x8: f("quant_x8")?,
             rmsnorm: f("rmsnorm")?,
@@ -570,6 +578,9 @@ impl GpuModel {
         // Past the 48 KB static default: the int8 GEMMs' double-buffered tiles.
         for (f, nt, ty, l1) in [(&k.gemm8_q2_0, GEMM_T, GgmlType::Q2_0, false), (&k.gemm8_q2_0_l1, GEMM_T, GgmlType::Q2_0, true), (&k.gemm8_q2_0_ids, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_mxfp4, GEMM_T, GgmlType::MXFP4, false), (&k.gemm8_mxfp4_ids, GEMM_TI, GgmlType::MXFP4, false)] {
             f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, g8_smem(nt, g8_kb(ty), l1) as i32).map_err(|e| format!("gemm8 shared memory: {e}"))?;
+        }
+        for (f, b) in [(&k.gemm8_q4_k_l1, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k, G8_SMEM_Q4K)] {
+            f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, b as i32).map_err(|e| format!("gemm8 shared memory: {e}"))?;
         }
 
         let bufs = std::cell::RefCell::new(vec![]);
@@ -720,7 +731,7 @@ impl GpuModel {
             });
             if let Some(m) = &l.moe {
                 for t in [&m.gate, &m.up, &m.down] {
-                    gemm8.set(gemm8.get() || matches!(t.ty, GgmlType::Q2_0 | GgmlType::MXFP4));
+                    gemm8.set(gemm8.get() || matches!(t.ty, GgmlType::Q2_0 | GgmlType::MXFP4 | GgmlType::Q4_K)); // Q4_K: gemm8_q4_k(_l1)
                     if !matches!(t.ty, GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4) {
                         return Err(format!("{}: {:?} experts have no CUDA kernel yet", t.name, t.ty));
                     }
@@ -841,9 +852,9 @@ impl GpuModel {
         };
         let had_len = b * had_k.get();
         let had_x = if had_len > 0 { alloc(had_len * F)? } else { 0 };
-        // quant_x8's output for the int8 GEMMs: 2 bytes + a 32nd of a float per input element.
+        // quant_x8's output for the int8 GEMMs: 2 bytes + two 32nds of a float (scale, sum) per input element.
         let x8_len = if gemm8.get() || had_len > 0 { b * (kk * e).max(ff_tok).max(had_k.get()) } else { 0 };
-        let x8 = if x8_len > 0 { alloc(x8_len * 17 / 8)? } else { 0 };
+        let x8 = if x8_len > 0 { alloc(x8_len * 18 / 8)? } else { 0 };
         let rl_host = unsafe { ctx.alloc_pinned_with_flags::<f32>(2 * (b + 1) * hp.n_expert, 0) }.map_err(err)?;
         let cpu_out = unsafe { ctx.alloc_pinned_with_flags::<f32>(CACHE_MAX_BATCH * e, 0) }.map_err(err)?;
         let meta_host = unsafe { ctx.alloc_pinned_with_flags::<u8>(meta_bytes(span, b, kk, hp.n_expert, half), 0) }.map_err(err)?;
@@ -996,9 +1007,10 @@ impl GpuModel {
         self.mm_l1(m, x, y, ntok, false)
     }
 
-    /// `mm`; l1: Q2_0's GEMM takes x at one level (gemm8_q2_0_l1), faster and coarser.
+    /// `mm`; l1 (dense FFN): Q2_0 and Q4_K GEMMs take x at one level (gemm8_*_l1), faster and coarser.
     fn mm_l1(&self, m: &Mat, x: Ptr, y: Ptr, ntok: usize, l1: bool) {
-        let l1 = l1 && m.ty == GgmlType::Q2_0;  // other types have no L1 kernel (nor its smaller smem)
+        let q4l1 = l1 && m.ty == GgmlType::Q4_K;
+        let l1 = l1 && m.ty == GgmlType::Q2_0;  // other types have no two-level L1 kernel (nor its smaller smem)
         // Quantized kernels: one warp per row, MM_ROWS (= 4) rows per block; tiles of 8 tokens
         // (prefill) or one token (decode) per grid row.
         let x = match m.had {
@@ -1015,6 +1027,14 @@ impl GpuModel {
         }
         if m.ty == GgmlType::F32 {
             return launch!(self, self.k.mm_f32, (m.n_rows as u32, ntok as u32, 1), 256, [p, rb, k, x, y, n]);
+        }
+        // Q4_K: int8 tensor cores with per-32 x sums for the mins. The dense FFN takes x at one
+        // level (as llama.cpp's MMQ); elsewhere that is too coarse (GLM long prefill p50 0.008 ->
+        // 0.035), so x goes at two levels (qh + ql / 254).
+        if m.ty == GgmlType::Q4_K && ntok >= GEMM_MIN && ntok * m.k <= self.x8_len && m.k.is_multiple_of(256) {
+            let (f, qb, smem) = if q4l1 { (&self.k.gemm8_q4_k_l1, 1, G8_SMEM_Q4K_L1) } else { (&self.k.gemm8_q4_k, 2, G8_SMEM_Q4K) };
+            let x = self.quant_x8(x, m.k, ntok, qb);
+            return launch!(self, f, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_T) as u32, 1), 256, smem, [p, rb, k, x, y, n, ti]);
         }
         let (f, gx, gy) = match (m.ty, ntok) {
             (GgmlType::Q4_K, 1) => (&self.k.mm_q4_k, m.n_rows.div_ceil(4), 1),

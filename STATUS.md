@@ -1923,3 +1923,9 @@ Why: llama.cpp `--spec-type draft-mtp` takes Qwen3.8 decode 3.1 -> 7.3 tok/s (ac
 | llama.cpp tuned + draft-mtp | 305.7 | 7.3 |
 
 - Gap to llama.cpp is 6.0 vs 7.3. Plain step 370 vs ~320 ms, and acceptance on the bench prompt. Next: the int8 Q4_K GEMM (prefill), and the plain-step cost.
+
+## Qwen3.8 prefill: int8 Q4_K GEMM (2026-12-01)
+
+- `gemm_tile_i8` gains MIN (a scale and a min per sub-block, min term from x's per-32 sums that quant_x8 now writes), RW raw words and WOFF word offsets. New `gemm8_q4_k_l1` (one-level x, the dense FFN, as llama.cpp's MMQ) and `gemm8_q4_k` (two-level x, everything else).
+- One-level x everywhere gave 398.7 tok/s but failed the GLM long-prefill CPU-reference gate (p50 0.035 > 0.015); two levels off the FFN bring it back to p50 0.006, mean 0.032.
+- Qwen3.8 prefill 229.7 -> 370.8 tok/s (llama.cpp 316.4); FFN-only int8 measured 324.2. Decode unchanged (5.9-6.2, noise).
