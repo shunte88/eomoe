@@ -1023,7 +1023,11 @@ impl GpuModel {
     /// `mm`; l1 (dense FFN): Q2_0 and Q4_K GEMMs take x at one level (gemm8_*_l1), faster and coarser.
     fn mm_l1(&self, m: &Mat, x: Ptr, y: Ptr, ntok: usize, l1: bool) {
         let q4l1 = l1 && m.ty == GgmlType::Q4_K;
-        let l1 = l1 && m.ty == GgmlType::Q2_0;  // other types have no two-level L1 kernel (nor its smaller smem)
+        // Q2_0 also takes one level for every projection of the normed residual (k = n_embd):
+        // Bonsai prefill 676 -> 717 tok/s, gate mean 0.0178 -> 0.0170. Not for the output
+        // projections (attention / DeltaNet out): one level everywhere missed the floor (0.0198).
+        // Other types have no two-level L1 kernel (nor its smaller smem).
+        let l1 = m.ty == GgmlType::Q2_0 && (l1 || m.k == self.w.hp.n_embd);
         // Quantized kernels: one warp per row, MM_ROWS (= 4) rows per block; tiles of 8 tokens
         // (prefill) or one token (decode) per grid row.
         let x = match m.had {

@@ -1971,3 +1971,11 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
 - `SPAN_DENSE` 2048 -> 768 frees 50 MiB: 57 FFN layers on the GPU (was 56, llama.cpp 56). Bench (`--parallel 1 --cache-mib 4300`, ~5.2K-token prompt): eomoe 676.2 / 23.4 vs llama.cpp 793.2 / 23.1. Decode now leads; prefill unchanged.
 - CPU `dot_q2_0`: four FMA chains instead of one. `bench_q2_0_dense_ffn` 22.4 -> 26.6 GB/s (synthetic weights); no change in real decode, which already ran ~2.8 ms per layer.
 - Not done: q8 KV would free ~250 MiB (3 more layers) but is opt-in in llama.cpp too (`-ctk/-ctv q8_0`), so it is a separate flag, not a default.
+
+## Bonsai prefill gap (2026-12-01)
+
+- nsys over one 5167-token prefill (`--cuda-flush-interval=200`: without it eomoe's short traces lose every CUPTI buffer at exit). Kernel ms, eomoe vs llama.cpp: int8 GEMMs 4841 vs 4035 (MMQ), gated delta 537 vs 258, attention 461 vs 183, f32 GEMM 249 vs 44, ssm_conv 149 vs 47; all kernels 6893 vs 5665.
+- Q2_0 GEMMs on projections of the normed residual (k = n_embd) now take x at one level, as the FFN does: prefill 676 -> 717 tok/s, gate mean 0.0178 -> 0.0170. One level for every Q2_0 GEMM gave 731 but missed the floor (0.0198 > 0.0197): the output projections need two.
+- Tried for the f32 GEMM: split K over ~60 blocks (717 -> 732) changed outputs ~1e-5 and moved the gate to 0.0198, deterministically; a bit-identical 16 x 16 tile kernel kept 0.0170 but gave no speedup (709). Both dropped: the gate sits 0.0027 under its floor, so changes there must keep summation order.
+- Gates (gates26): clippy clean; lib 49; phase19_bonsai 2/2 (prefill 0.0170, floor 0.0197); gpt-oss 3, Qwen3.8 4, Qwen3.6 6, gemma4 6, GLM 3, 11b 2, Coder-Next 2: all pass.
+- Next: gated delta, attention and ssm_conv (~660 ms over llama.cpp together).
