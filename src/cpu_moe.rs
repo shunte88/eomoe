@@ -190,12 +190,14 @@ mod avx2 {
         let (sh, m3, one) = (_mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14), _mm256_set1_epi32(3), _mm256_set1_ps(1.0));
         for (bi, b) in row.as_chunks::<18>().0.iter().enumerate() {
             let xb = x.as_ptr().add(bi * 64);
-            let mut s = _mm256_setzero_ps();
+            // Four chains: one fmadd chain (4-cycle latency) capped the layer at ~22 GB/s.
+            let mut s = [_mm256_setzero_ps(); 4];
             for i in 0..8 {
                 let u = u16::from_le_bytes([b[2 + 2 * i], b[3 + 2 * i]]) as i32;
                 let q = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(u), sh), m3);
-                s = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(q), one), _mm256_loadu_ps(xb.add(8 * i)), s);
+                s[i % 4] = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(q), one), _mm256_loadu_ps(xb.add(8 * i)), s[i % 4]);
             }
+            let s = _mm256_add_ps(_mm256_add_ps(s[0], s[1]), _mm256_add_ps(s[2], s[3]));
             acc = _mm256_fmadd_ps(_mm256_set1_ps(f16(b, 0)), s, acc);
         }
         hsum(acc)

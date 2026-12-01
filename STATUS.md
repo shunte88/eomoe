@@ -1963,3 +1963,11 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
 - `mm8_q2_0` / `mm8_q2_0_ids` replace the float Q2_0 decode matvecs. x goes through quant_x8 (qb 1) first; `(w >> 2j) & 0x03030303` puts codes j, j+4, j+8, j+12 of a word in bytes, x's int8 words are 4x4 byte-transposed to match, so one dp4a covers 4 weights (the float kernel needed ~4 instructions per weight). No shared memory or `__syncthreads`.
 - x at both levels (qh + ql / 254, the second level quant_x8 already writes; sum x by dp4a with ones). qh alone failed the decode gate: mean |dlogprob| 0.0209 > floor 0.0197, top-1 0/78 fails. Both levels: 0.0152, the float kernel's figure, at the same speed.
 - Decode probe (2 x 200 greedy tokens, `--parallel 1 --cache-mib 4300`): 21.2 -> 22.8-23.4 tok/s (llama.cpp 23.1). The same trick on Q4_K (Qwen3.8) gained nothing; Q2_0 was issue-bound, Q4_K is not.
+
+## Bonsai decode: one more resident FFN layer (2026-12-01)
+
+- Profile after the dp4a matvec: Q2_0 matvecs 15.4 ms per step (from 19.4); the 8 CPU FFN layers ~2.8 ms each, ~23 ms, already at the RAM read roof in real decode.
+- VRAM by allocation (Bonsai, ctx 8192): output head 341, DeltaNet state 149, KV 512 (f16, as llama.cpp's), stage 71, x/h 40 + 40 (SPAN_DENSE 2048 rows), rest of scratch ~170 MiB.
+- `SPAN_DENSE` 2048 -> 768 frees 50 MiB: 57 FFN layers on the GPU (was 56, llama.cpp 56). Bench (`--parallel 1 --cache-mib 4300`, ~5.2K-token prompt): eomoe 676.2 / 23.4 vs llama.cpp 793.2 / 23.1. Decode now leads; prefill unchanged.
+- CPU `dot_q2_0`: four FMA chains instead of one. `bench_q2_0_dense_ffn` 22.4 -> 26.6 GB/s (synthetic weights); no change in real decode, which already ran ~2.8 ms per layer.
+- Not done: q8 KV would free ~250 MiB (3 more layers) but is opt-in in llama.cpp too (`-ctk/-ctv q8_0`), so it is a separate flag, not a default.

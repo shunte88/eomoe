@@ -54,8 +54,9 @@ fn g8_kb(ty: GgmlType) -> usize {
 const SPAN: usize = 8192;
 /// A dense FFN (one-expert MoE) streams only its non-resident layers per span, small next to a
 /// dense model's prefill time per span (Bonsai 27B: ~0.1 s vs ~5 s), so a short span frees VRAM
-/// for resident layers instead (n_embd 5120: 252 MiB, ~3 more layers).
-const SPAN_DENSE: usize = 2048;
+/// for resident layers instead. Bonsai at 768 (vs 2048): 57 resident FFN layers instead of 56,
+/// bench decode 23.4 tok/s (with the dp4a matvec), prefill unchanged (676).
+const SPAN_DENSE: usize = 768;
 /// Positions per split-K block of decode attention.
 const ATT_SPLIT: usize = 128;
 /// Logit rows per output matmul at most (all-logits calls).
