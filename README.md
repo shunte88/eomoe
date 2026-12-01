@@ -18,7 +18,7 @@ Experts live in RAM. The ones in use are cached in VRAM, and misses are streamed
 | GLM-4.7-Flash | **977 / 35.6** | 863 / 29.2 | does not load |
 | Qwen3-Coder-Next (80B-A3B, 64 GB RAM) | **909 / 42.8** | 389 / 26.1 | does not load |
 | Ternary-Bonsai-2.5-27B (dense, Q2_0) | 717 / **23.8** | **793** / 23.1 | not tested |
-| Qwen3.8-27B (dense, MTP drafts on both) | **371** / 6.2 | 316 / **7.3** | not tested |
+| Qwen3.8-27B (dense, MTP drafts on both) | **371** / 6.2 | 306 / **7.3** | not tested |
 
 Default context is 32K tokens (f16 KV). A Claude Code fix-a-bug session on Qwen3.6 (19K-token prompt) takes 29 s.
 
@@ -72,7 +72,7 @@ Settings come from flags, environment variables, or a YAML file (`--config`, or 
 | `--host` | | 127.0.0.1 |
 | `--port` | `PORT` | 8080 |
 | `--ctx-size` | `CTX_SIZE` | 32768 |
-| `--cache-mib` | `MOE_CACHE_MIB` | all free VRAM |
+| `--cache-mib` | `MOE_CACHE_MIB` | all free VRAM but 512 MiB of desktop headroom (an explicit size may use all but 128 MiB) |
 | `--moeexperts` | `MOE_EXPERTS` | the model's (Qwen3-Coder 8, gpt-oss and GLM 4): fewer experts per token is faster at some quality cost (Qwen3-Coder at 4: ~1.6x decode, 80% of greedy choices kept, one gate run) |
 | `--parallel` | `PARALLEL` | 4 (requests served at once; they share the KV pool, 1..=16) |
 | `--queue-limit` | `QUEUE_LIMIT` | no limit (requests that may wait beyond `--parallel`; more get 503 "server busy") |

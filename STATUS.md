@@ -1894,7 +1894,7 @@ BENCH (tools/bench.py, 5.2K-token prompt, 1 load x 3 runs, `--parallel 1 --cache
 | speed5 | 562.1 | 20.1 | 792.6 | 23.2 |
 | speed8 | 633.0 | 20.5 | 793.2 | 23.1 |
 
-eomoe still trails on Bonsai (prefill -20%, decode -11% at speed8). It is the one model where llama.cpp leads.
+eomoe still trails on Bonsai (prefill -20%, decode -11% at speed8). It was then the one model where llama.cpp led (since overtaken on decode: see the Bonsai decode sections below).
 
 ## Plan: Phase 17 MTP speculative decoding (qwen35 nextn; 2026-12-01)
 Why: llama.cpp `--spec-type draft-mtp` takes Qwen3.8 decode 3.1 -> 7.3 tok/s (acceptance ~0.55-0.6, 3 drafts). Decode is weight-read bound (CPU FFNs), so verifying 4 rows costs about one.
@@ -1977,5 +1977,11 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
 - nsys over one 5167-token prefill (`--cuda-flush-interval=200`: without it eomoe's short traces lose every CUPTI buffer at exit). Kernel ms, eomoe vs llama.cpp: int8 GEMMs 4841 vs 4035 (MMQ), gated delta 537 vs 258, attention 461 vs 183, f32 GEMM 249 vs 44, ssm_conv 149 vs 47; all kernels 6893 vs 5665.
 - Q2_0 GEMMs on projections of the normed residual (k = n_embd) now take x at one level, as the FFN does: prefill 676 -> 717 tok/s, gate mean 0.0178 -> 0.0170. One level for every Q2_0 GEMM gave 731 but missed the floor (0.0198 > 0.0197): the output projections need two.
 - Tried for the f32 GEMM: split K over ~60 blocks (717 -> 732) changed outputs ~1e-5 and moved the gate to 0.0198, deterministically; a bit-identical 16 x 16 tile kernel kept 0.0170 but gave no speedup (709). Both dropped: the gate sits 0.0027 under its floor, so changes there must keep summation order.
+- Bench with this change (`--parallel 1 --cache-mib 4300`, 2 loads x 5 runs): 716.8 / 23.8 tok/s (the README figures). README Qwen3.8 row: eomoe 371 prefill (int8 Q4_K) / 6.2 decode (MTP, bench range 6.1-6.3) vs llama.cpp tuned + draft-mtp 305.7 / 7.3.
 - Gates (gates26): clippy clean; lib 49; phase19_bonsai 2/2 (prefill 0.0170, floor 0.0197); gpt-oss 3, Qwen3.8 4, Qwen3.6 6, gemma4 6, GLM 3, 11b 2, Coder-Next 2: all pass.
 - Next: gated delta, attention and ssm_conv (~660 ms over llama.cpp together).
+
+## Known gaps at v0.3.0 (2026-12-01)
+
+- MTP gate P2 is half done: `gpu_spec_decode_matches_oracle` checks greedy tokens through the Spec engine, but nothing yet checks next logits after verify(4)/accept(2) within 0.002 of a plain run.
+- Update `auto` checks the archive against the release's SHA256SUMS: integrity (a corrupt or truncated download), not origin (both come from the same GitHub release). Signed releases would close that.

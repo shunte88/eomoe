@@ -35,8 +35,7 @@ const GEMM_T: usize = 128;
 const GEMM_TI: usize = 64;
 
 /// The int8 GEMMs' dynamic shared memory for nt tokens per tile and kb sub-blocks of 32 per
-/// step (kernels/eomoe.cu G8_SMEM).
-/// eomoe.cu's G8_SMEM (G8_SMEM_L1 when l1).
+/// step: kernels/eomoe.cu G8_SMEM (G8_SMEM_L1 when l1).
 const fn g8_smem(nt: usize, kb: usize, l1: bool) -> usize {
     if l1 { 8 * ((128 + nt) * (8 * kb + 4) + kb * nt + 5 * 128 + 128) } else { 8 * ((128 + 2 * nt) * (8 * kb + 4) + 5 * 128 + 128 + nt) }
 }

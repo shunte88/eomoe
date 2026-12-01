@@ -30,11 +30,11 @@ fn run() -> Result<(), String> {
         Command::Claude(a) => cli::claude(a),
         Command::Serve(a) => {
             let s = config.resolve_serve(a)?;
-            eomoe::update::spawn(s.update, cli::home());
             log::info!("model={} ctx={} cache={:?} MiB moeexperts={:?} parallel={} cache_ram={}MiB api_keys={} https={}", s.model.display(), s.ctx_size, s.cache_mib, s.moe_experts, s.parallel, s.cache_ram >> 20, s.api_keys.len(), s.tls.is_some());
             if !(1..=eomoe::gpu::MAX_SEQ).contains(&s.parallel) {
                 return Err(format!("--parallel must be 1..={}", eomoe::gpu::MAX_SEQ));
             }
+            eomoe::update::spawn(s.update, cli::home());
             let g = Gguf::open(&s.model)?;
             let (tok, tpl) = (Tokenizer::from_gguf(&g)?, ChatTemplate::from_gguf(&g)?);
             let (path, ctx, cache, par, moe) = (s.model.clone(), s.ctx_size, s.cache_mib.unwrap_or(usize::MAX >> 20), s.parallel, s.moe_experts);

@@ -1,11 +1,14 @@
 //! Release check at `serve` start (config `update: off | notify | auto`, default notify).
 //! One anonymous GET of the latest GitHub release: no user data is sent. `auto` also downloads
 //! this platform's archive, checks it against the release's SHA256SUMS and swaps the binary in
-//! place; the running server keeps the old one until it restarts. Package managers should set
+//! place; the running server keeps the old one until it restarts. The checksum proves integrity,
+//! not origin (SHA256SUMS comes from the same release). Package managers should set
 //! `off`. Source builds (the binary under a `target` directory) never self-replace.
 
 use std::path::{Path, PathBuf};
 use std::process::Command as Proc;
+
+use crate::cli::run;
 
 const REPO: &str = "shunte88/eomoe";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -98,10 +101,10 @@ fn install(rel: &serde_json::Value, tag: &str, exe: &Path, dir: &Path) -> Result
     let (url, sums_url) = (link(&name).ok_or(format!("{name} not in release"))?, link("SHA256SUMS").ok_or("SHA256SUMS not in release")?);
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let sums = ureq::get(&sums_url).set("User-Agent", "eomoe").call().map_err(|e| e.to_string())?.into_string().map_err(|e| e.to_string())?;
+    let sums = ureq::get(&sums_url).set("User-Agent", "eomoe").timeout(std::time::Duration::from_secs(30)).call().map_err(|e| e.to_string())?.into_string().map_err(|e| e.to_string())?;
     let want = sum_for(&sums, &name).ok_or(format!("{name} not in SHA256SUMS"))?.to_ascii_lowercase();
     let file = dir.join(&name);
-    run(Proc::new("curl").args(["--fail", "--silent", "--location", "--output"]).arg(&file).arg(&url))?;
+    run(Proc::new("curl").args(["--fail", "--silent", "--location", "--max-time", "1800", "--output"]).arg(&file).arg(&url))?;
     if sha256(&file)? != want {
         return Err(format!("{name}: checksum mismatch, not installed"));
     }
@@ -119,11 +122,6 @@ fn install(rel: &serde_json::Value, tag: &str, exe: &Path, dir: &Path) -> Result
     }
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
-}
-
-fn run(cmd: &mut Proc) -> Result<(), String> {
-    let st = cmd.status().map_err(|e| format!("{cmd:?}: {e}"))?;
-    if st.success() { Ok(()) } else { Err(format!("{cmd:?} failed: {st}")) }
 }
 
 /// Lower-case hex sha256 via the platform's tool (sha256sum; certutil on Windows).

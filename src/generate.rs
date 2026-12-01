@@ -66,9 +66,9 @@ pub struct Request {
     pub sink: Box<dyn FnMut(Event) -> bool + Send>,
 }
 
-/// Prefill chunk while other streams are decoding, so they keep getting tokens.
 /// Draft tokens per speculative step (llama.cpp's draft-mtp default n_max).
 const SPEC_DRAFTS: usize = 3;
+/// Prefill chunk while other streams are decoding, so they keep getting tokens.
 const PREFILL_CHUNK: usize = 512;
 /// Recurrent engines checkpoint their state this many tokens before a prompt's end: the next
 /// turn's prompt diverges there (Qwen3.6's history drops the `<think>\n` or the empty

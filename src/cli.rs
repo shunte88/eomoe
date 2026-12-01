@@ -150,7 +150,7 @@ fn client(name: &str) -> Result<PathBuf, String> {
     if p.exists() { Ok(p) } else { Err(format!("{} not found: run `eomoe install`", p.display())) }
 }
 
-fn run(cmd: &mut Proc) -> Result<(), String> {
+pub(crate) fn run(cmd: &mut Proc) -> Result<(), String> {
     let st = cmd.status().map_err(|e| format!("{cmd:?}: {e}"))?;
     if st.success() { Ok(()) } else { Err(format!("{cmd:?} failed: {st}")) }
 }

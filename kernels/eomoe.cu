@@ -1208,12 +1208,13 @@ __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long lon
 extern "C" __global__ void quant_x8(const float* x, uint32_t* x8, int k, int T, int qb) {
     const int t = blockIdx.y, j = blockIdx.x * 8 + (threadIdx.x >> 3), l = threadIdx.x & 7;
     if (32 * j >= k) return;  // whole 8-lane groups (16 for qb 2: k is a multiple of 64)
+    const unsigned live = __activemask();  // the shuffles stay within groups, which exit whole
     const float4 v = *(const float4*)&x[(size_t)t * k + 32 * j + 4 * l];
     float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    am = fmaxf(am, __shfl_xor_sync(0xffffffff, am, 1));
-    am = fmaxf(am, __shfl_xor_sync(0xffffffff, am, 2));
-    am = fmaxf(am, __shfl_xor_sync(0xffffffff, am, 4));
-    if (qb == 2) am = fmaxf(am, __shfl_xor_sync(0xffffffff, am, 8));
+    am = fmaxf(am, __shfl_xor_sync(live, am, 1));
+    am = fmaxf(am, __shfl_xor_sync(live, am, 2));
+    am = fmaxf(am, __shfl_xor_sync(live, am, 4));
+    if (qb == 2) am = fmaxf(am, __shfl_xor_sync(live, am, 8));
     const float d = am / 127.0f, id = am > 0.0f ? 127.0f / am : 0.0f;
     const float f[4] = {v.x * id, v.y * id, v.z * id, v.w * id};
     uint32_t hq = 0, lq = 0;
@@ -1235,9 +1236,9 @@ extern "C" __global__ void quant_x8(const float* x, uint32_t* x8, int k, int T, 
         const float h = rintf(f[c]);
         hs += h + (qb == 1 ? 0.0f : (float)__float2int_rn((f[c] - h) * 254.0f) * (1.0f / 254.0f));
     }
-    hs += __shfl_xor_sync(0xffffffff, hs, 1);
-    hs += __shfl_xor_sync(0xffffffff, hs, 2);
-    hs += __shfl_xor_sync(0xffffffff, hs, 4);
+    hs += __shfl_xor_sync(live, hs, 1);
+    hs += __shfl_xor_sync(live, hs, 2);
+    hs += __shfl_xor_sync(live, hs, 4);
     if (l == 0) ((float*)(x8 + (size_t)T * k / 2))[(size_t)(k / 32 / qb + j) * T + t] = d * hs;
 }
 // gemm8_X / gemm8_X_ids: as gemm_X / gemm_X_ids (same grids and blocks), x pre-quantized by
