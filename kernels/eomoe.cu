@@ -321,7 +321,8 @@ __device__ __forceinline__ void dot_mxfp4(const uint8_t* row, const float* xt, i
 // mm_X_ids: the weights of token t start at wp[t] + off (grouped experts: one launch per
 // projection for all the experts of a layer, each gathered row reading its own expert).
 // A tile whose tokens straddle two experts falls back to one token at a time.
-// _t8 variants tile 8 tokens (prefill); the plain ones take one token per grid row (decode).
+// _t8 variants tile 8 tokens (prefill); _t4 4 (MTP verify: fewer registers than _t8's 8
+// accumulators); the plain ones take one token per grid row (decode).
 template <int TT, void (*DOT)(const uint8_t*, const float*, int, int, int, float*)>
 __device__ __forceinline__ void mm_tile(const uint8_t* w, unsigned long long row_bytes, int k,
                                         const float* x, float* y, int n_rows, int T) {
@@ -368,6 +369,8 @@ MM_QUANT(q4_k, 1, )
 MM_QUANT(q6_k, 1, )
 MM_QUANT(q4_k, 8, _t8)
 MM_QUANT(q6_k, 8, _t8)
+MM_QUANT(q4_k, 4, _t4)
+MM_QUANT(q6_k, 4, _t4)
 MM_QUANT(q8_0, 1, )
 MM_QUANT(q8_0, 8, _t8)
 MM_QUANT(q4_0, 1, )
