@@ -913,7 +913,8 @@ __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_all;" ::
 // window and scale, and the x scale is per 32 KB, quant_x8's qb). Step j + 1's weights (cp.async
 // raw words, decoded a step later) and x (cp.async) fill one buffer while step j's mmas read the
 // other, so a step costs one barrier; the int sums of a step's KB sub-blocks share one epilogue.
-template <const uint8_t* (*BLK)(const uint8_t*, int), void (*DEC)(const uint32_t*, int, uint32_t*, float*), int NT, int WN, int KB>
+// L1: x's qh only (one level, as llama.cpp's q8_1 MMQ): half the x loads and mmas.
+template <const uint8_t* (*BLK)(const uint8_t*, int), void (*DEC)(const uint32_t*, int, uint32_t*, float*), int NT, int WN, int KB, bool L1 = false>
 __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long long row_bytes, int k, const uint32_t* xq8, const float* xd8,
                                              int n_rows, int T, int r0, int t0, int ts, int te, float (*acc)[(NT / 8 / WN)][4], uint8_t* sm) {
     constexpr int KS = G8_KSB(KB);
@@ -941,11 +942,16 @@ __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long lon
 #pragma unroll
         for (int i = 0; i < NT * 4 * KB / (128 * WN); i++) {
             const int q = tid + i * 128 * WN, tok = q / (4 * KB), ci = q % (4 * KB), part = ci & 3;
+            if (L1 && part >= 2) continue;
             const bool ok = tok >= ts && tok < te;
             const uint32_t* p = xq8 + ((size_t)(t0 + tok) * (k / 32) + KB * j) * 16 + 4 * ci;
             cp16(&(part < 2 ? xq : xr)[b * NT + tok][8 * (ci >> 2) + 4 * (part & 1)], p, ok ? 16 : 0);
         }
-        if (tid < NT) cp4(&xd[b * NT + tid], xd8 + (size_t)j * T + t0 + tid, tid >= ts && tid < te ? 4 : 0);
+        if constexpr (L1) {  // a scale per 32 (quant_x8 qb 1), in the unused xr: [buffer][KB][NT]
+#pragma unroll
+            for (int kk = 0; kk < KB; kk++)
+                if (tid < NT) cp4((float*)xr + (b * KB + kk) * NT + tid, xd8 + (size_t)(KB * j + kk) * T + t0 + tid, tid >= ts && tid < te ? 4 : 0);
+        } else if (tid < NT) cp4(&xd[b * NT + tid], xd8 + (size_t)j * T + t0 + tid, tid >= ts && tid < te ? 4 : 0);
     };
     auto stw = [&](int j, int b) {
         if (!wme) return;
@@ -997,9 +1003,32 @@ __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long lon
             uint32_t bx[KB][4];
             const int t = c * NT + tn + 8 * n + lr;
 #pragma unroll
-            for (int kk = 0; kk < KB; kk++) ldsm4(bx[kk], lane < 16 ? &xq[t][8 * kk + l8 * 4] : &xr[t][8 * kk + l8 * 4]);
+            if constexpr (L1) {
+                static_assert(KB == 2, "L1 loads both sub-blocks' qh in one ldmatrix");
+                uint32_t r[4];
+                ldsm4(r, &xq[t][8 * (lane >> 4) + l8 * 4]);
+                bx[0][0] = r[0]; bx[0][1] = r[1]; bx[1][0] = r[2]; bx[1][1] = r[3];
+            } else {
+#pragma unroll
+                for (int kk = 0; kk < KB; kk++) ldsm4(bx[kk], lane < 16 ? &xq[t][8 * kk + l8 * 4] : &xr[t][8 * kk + l8 * 4]);
+            }
             const int tc = c * NT + tn + 8 * n + 2 * tq;
             const float d0 = xd[tc], d1 = xd[tc + 1];
+            if constexpr (L1) {
+                const float* xl = (const float*)xr + c * KB * NT + tn + 8 * n + 2 * tq;
+                const float a0 = 254.0f * xl[0], a1 = 254.0f * xl[1], b0 = 254.0f * xl[NT], b1 = 254.0f * xl[NT + 1];
+#pragma unroll
+                for (int m = 0; m < 2; m++) {
+                    int p[4] = {0, 0, 0, 0}, q[4] = {0, 0, 0, 0};
+                    mma16832s8(p, a[0][m], bx[0][0], bx[0][1]);
+                    mma16832s8(q, a[1][m], bx[1][0], bx[1][1]);
+                    acc[m][n][0] += sc[m][0] * (a0 * (float)p[0] + b0 * (float)q[0]);
+                    acc[m][n][1] += sc[m][0] * (a1 * (float)p[1] + b1 * (float)q[1]);
+                    acc[m][n][2] += sc[m][1] * (a0 * (float)p[2] + b0 * (float)q[2]);
+                    acc[m][n][3] += sc[m][1] * (a1 * (float)p[3] + b1 * (float)q[3]);
+                }
+                continue;
+            }
 #pragma unroll
             for (int m = 0; m < 2; m++) {
                 int p[4] = {0, 0, 0, 0};
@@ -1047,16 +1076,16 @@ extern "C" __global__ void quant_x8(const float* x, uint32_t* x8, int k, int T, 
 }
 // gemm8_X / gemm8_X_ids: as gemm_X / gemm_X_ids (same grids and blocks), x pre-quantized by
 // quant_x8 (qb = KB), G8_SMEM(GB_T or GB_TI, KB) bytes of dynamic shared memory.
-#define GEMM_I8(name, KB)                                                                          \
-    extern "C" __global__ void __launch_bounds__(256) gemm8_##name(const uint8_t* w, unsigned long long row_bytes, int k, \
+#define GEMM_I8(name, KB, L1, sfx)                                                                          \
+    extern "C" __global__ void __launch_bounds__(256) gemm8_##name##sfx(const uint8_t* w, unsigned long long row_bytes, int k, \
                                                                    const uint32_t* x8, float* y, int n_rows, int T) { \
         extern __shared__ __align__(16) uint8_t g8sm[];                                            \
         const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_T;                                  \
         float acc[2][GB_T / 16][4] = {};                                                           \
-        gemm_tile_i8<q8blk_##name, q8dec_##name, GB_T, 2, KB>(w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, 0, min(GB_T, T - t0), acc, g8sm); \
+        gemm_tile_i8<q8blk_##name, q8dec_##name, GB_T, 2, KB, L1>(w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, 0, min(GB_T, T - t0), acc, g8sm); \
         gemm_store<GB_T, 2>(y, n_rows, n_rows, r0, t0, T, acc);                                    \
     }                                                                                              \
-    extern "C" __global__ void __launch_bounds__(128) gemm8_##name##_ids(const unsigned long long* wp, unsigned long long off, \
+    extern "C" __global__ void __launch_bounds__(128) gemm8_##name##sfx##_ids(const unsigned long long* wp, unsigned long long off, \
                                                                          unsigned long long row_bytes, int k, const uint32_t* x8, \
                                                                          float* y, int n_rows, int T) { \
         extern __shared__ __align__(16) uint8_t g8sm[];                                            \
@@ -1065,13 +1094,14 @@ extern "C" __global__ void quant_x8(const float* x, uint32_t* x8, int k, int T, 
         for (int s = 0; s < n;) {                                                                  \
             int e = s + 1;                                                                         \
             while (e < n && wp[t0 + e] == wp[t0 + s]) e++;                                         \
-            gemm_tile_i8<q8blk_##name, q8dec_##name, GB_TI, 1, KB>((const uint8_t*)(wp[t0 + s] + off), row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, s, e, acc, g8sm); \
+            gemm_tile_i8<q8blk_##name, q8dec_##name, GB_TI, 1, KB, L1>((const uint8_t*)(wp[t0 + s] + off), row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, s, e, acc, g8sm); \
             s = e;                                                                                 \
         }                                                                                          \
         gemm_store<GB_TI, 1>(y, n_rows, n_rows, r0, t0, T, acc);                                   \
     }
-GEMM_I8(mxfp4, 1)
-GEMM_I8(q2_0, 2)
+GEMM_I8(mxfp4, 1, false, )
+GEMM_I8(q2_0, 2, false, )
+GEMM_I8(q2_0, 2, true, _l1)  // the dense FFN's (gpu.rs mm_ids `one`)
 
 // Row-wise RMSNorm, y may alias x. grid rows.
 __device__ __forceinline__ void rmsnorm_row(float* yr, const float* xr, const float* w, int n, float eps) {
