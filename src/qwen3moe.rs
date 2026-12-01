@@ -244,6 +244,19 @@ pub struct Weights {
     pub output: TensorInfo,
     /// Bonsai 2.5 (prism.hadamard): Hadamard-folded weights, their activation transforms.
     pub had: Option<crate::hadamard::Hadamard>,
+    /// qwen35's MTP (nextn) block, a draft head for speculative decoding.
+    pub mtp: Option<Mtp>,
+}
+
+/// The MTP block: x = eh_proj([rms(emb(tok)) enorm | rms(h) hnorm]) through `layer` (full
+/// attention, dense FFN), then rms(.) head_norm into the main `output`. h is the main model's
+/// final-normed hidden state of the previous position, or the MTP's own for a chained draft.
+pub struct Mtp {
+    pub layer: Layer,
+    pub eh_proj: TensorInfo,
+    pub enorm: TensorInfo,
+    pub hnorm: TensorInfo,
+    pub head_norm: TensorInfo,
 }
 
 impl Weights {
@@ -336,11 +349,12 @@ impl Weights {
             qwen35,
             gemma,
         };
-        let layers = (0..hp.n_layer)
-            .map(|i| {
+        // Layer i; i = n_layer is qwen35's MTP block: full attention and a dense FFN.
+        let layer = |i: usize| -> Result<Layer, String> {
                 let b = |s: &str| t(format!("blk.{i}.{s}.weight"));
                 let bias = |s: &str| t(format!("blk.{i}.{s}.bias"));
-                let (is_glm, is_q35, delta) = (hp.glm.is_some(), hp.qwen35.is_some(), recurrent[i]);
+                let mtp = i >= hp.n_layer;
+                let (is_glm, is_q35, delta) = (hp.glm.is_some(), hp.qwen35.is_some(), recurrent.get(i).copied().unwrap_or(false));
                 let qwen = |s: &str| if oai || is_glm || delta { Ok(None) } else { b(s).map(Some) };
                 Ok(Layer {
                     attn_norm: b("attn_norm")?,
@@ -372,7 +386,7 @@ impl Weights {
                         None
                     },
                     sinks: if oai { Some(b("attn_sinks")?) } else { None },
-                    moe: if i < n_dense {
+                    moe: if i < n_dense || mtp {
                         None
                     } else if is_gemma {
                         // gate | up fused per expert: rows [gate (ff) | up (ff)] of expert ex.
@@ -392,7 +406,7 @@ impl Weights {
                             shared_gate: if is_q35 && !dense { Some(b("ffn_gate_inp_shexp")?) } else { None },
                         })
                     },
-                    dense: if i < n_dense { Some([b("ffn_gate")?, b("ffn_up")?, b("ffn_down")?]) } else { None },
+                    dense: if i < n_dense || mtp { Some([b("ffn_gate")?, b("ffn_up")?, b("ffn_down")?]) } else { None },
                     gemma: if is_gemma {
                         Some(GemmaLayer {
                             post_attn: b("post_attention_norm")?,
@@ -408,11 +422,18 @@ impl Weights {
                         None
                     },
                 })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        };
+        let layers = (0..hp.n_layer).map(layer).collect::<Result<Vec<_>, String>>()?;
+        let nb = |s: &str| t(format!("blk.{}.nextn.{s}.weight", hp.n_layer));
+        let mtp = if dense && nb("eh_proj").is_ok() {
+            Some(Mtp { layer: layer(hp.n_layer)?, eh_proj: nb("eh_proj")?, enorm: nb("enorm")?, hnorm: nb("hnorm")?, head_norm: nb("shared_head_norm")? })
+        } else {
+            None
+        };
         let gdn = hp.qwen35.as_ref().map(|q| (q.nv, q.nk));
         let had = crate::hadamard::Hadamard::load(&g, |n| g.tensor(n).map(|t| t.dims[0] as usize), gdn)?;
         Ok(Self {
+            mtp,
             had,
             tok_embd: t("token_embd.weight".into())?,
             out_norm: t("output_norm.weight".into())?,

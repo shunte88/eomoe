@@ -261,6 +261,15 @@ struct DLayer {
     gemma: Option<GemmaD>,
 }
 
+/// qwen35 MTP head: x = eh_proj([rms(emb) * enorm | rms(h) * hnorm]), the layer, then
+/// rms(.) * head_norm into the output head.
+struct DMtp {
+    eh: Mat,
+    enorm: Ptr,
+    hnorm: Ptr,
+    head_norm: Ptr,
+}
+
 /// gemma4's extra norms (see `forward_span`) and layer_output_scale.
 #[derive(Clone, Copy)]
 struct GemmaD {
@@ -307,7 +316,11 @@ pub struct GpuModel {
     x8_len: usize,
     stream: Arc<CudaStream>,
     k: Kernels,
+    /// The model's layers, then the MTP layer if any (run only by `mtp_forward`).
     layers: Vec<DLayer>,
+    mtp: Option<DMtp>,
+    /// MTP models: the normed final rows of the last forward's logit rows (the MTP's h input).
+    pub h_rows: Vec<f32>,
     out_norm: Ptr,
     output: Mat,
     /// YaRN cos/sin scale.
@@ -410,6 +423,8 @@ impl Ring {
 #[derive(Default)]
 struct SeqKv {
     n_past: usize,
+    /// MTP: rows in the MTP layer's KV (row k pairs target row k's h with token k + 1).
+    mtp_past: usize,
     pages: Vec<i32>,
     /// Recurrent models: (position, state) saved by `checkpoint`, oldest first, at most CKPTS.
     // ponytail: pageable host copy (~tens of MB, sync); pinned + async if the copy shows up.
@@ -619,7 +634,7 @@ impl GpuModel {
         };
         let ones = if w.hp.gemma.is_some() { upf(&vec![1.0; w.hp.head_dim])? } else { 0 };
         let mut layers = vec![];
-        for (li, l) in w.layers.iter().enumerate() {
+        for (li, l) in w.layers.iter().chain(w.mtp.as_ref().map(|m| &m.layer)).enumerate() {
             let attn = match &l.attn {
                 Attn::Gqa { wq, wk, wv } => DAttn::Gqa { wq: up(&[wq])?, wk: up(&[wk])?, wv: up(&[wv])? },
                 Attn::Mla { q_a, q_a_norm, q_b, kv_a, kv_a_norm, k_b, v_b } => {
@@ -705,6 +720,10 @@ impl GpuModel {
                 }
             }
         }
+        let mtp = match &w.mtp {
+            Some(m) => Some(DMtp { eh: up(&[&m.eh_proj])?, enorm: up(&[&m.enorm])?.p, hnorm: up(&[&m.hnorm])?.p, head_norm: up(&[&m.head_norm])?.p }),
+            None => None,
+        };
         let out_norm = up(&[&w.out_norm])?.p;
         let output = up(&[&w.output])?;
         let dense = vram.get();
@@ -852,6 +871,8 @@ impl GpuModel {
             stream,
             k,
             layers,
+            mtp,
+            h_rows: vec![],
             out_norm,
             output,
             rope_mscale: w.hp.rope_yarn.as_ref().map_or(1.0, |y| y.1),
@@ -890,6 +911,21 @@ impl GpuModel {
             vram_bytes: vram.get(),
             w,
         })
+    }
+
+    /// Whether the model carries an MTP head (see `mtp_forward`).
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// The MTP head over rows (toks[k], h[k]) of the current sequence, h[k] the normed final row
+    /// that came before toks[k] (`h_rows`), at MTP positions from its `mtp_past`: every row's
+    /// draft logits; `h_rows` becomes the head's own rows (the h of a chained draft).
+    pub fn mtp_forward(&mut self, toks: &[u32], h: &[f32]) -> Vec<f32> {
+        assert!(self.mtp.is_some(), "mtp_forward: no MTP head");
+        let (sq, e, b) = (self.cur, self.w.hp.n_embd, self.max_batch);
+        self.h_rows.clear();
+        toks.chunks(b).zip(h.chunks(b * e)).flat_map(|(c, hc)| self.forward_span(&[(sq, c)], true, Some(hc))).collect()
     }
 
     /// Expert cache counters since load (cached ubatches only).
@@ -1260,10 +1296,11 @@ impl GpuModel {
 
     /// Give sequence `seq` pages for `n` more positions and upload its page table.
     /// Panics if its context or the shared pool would overflow.
-    fn grow(&mut self, seq: usize, n: usize) {
+    /// Map pages for positions up to `end`.
+    fn grow(&mut self, seq: usize, end: usize) {
         let sq = &mut self.seqs[seq];
-        assert!(sq.n_past + n <= self.n_ctx, "context overflow: {} + {n} > {}", sq.n_past, self.n_ctx);
-        let need = (sq.n_past + n).div_ceil(KV_PAGE);
+        assert!(end <= self.n_ctx, "context overflow: {end} > {}", self.n_ctx);
+        let need = end.div_ceil(KV_PAGE);
         if need > sq.pages.len() {
             while sq.pages.len() < need {
                 sq.pages.push(self.free_pages.pop().expect("KV page pool exhausted"));
@@ -1283,9 +1320,13 @@ impl GpuModel {
     /// The span is segments (sequence, tokens), each continuing its own sequence: projections,
     /// routing and experts run over all their tokens together; RoPE, the KV store and attention
     /// run per segment, through its sequence's page table.
-    fn forward_span(&mut self, segs: &[(usize, &[u32])], all_logits: bool) -> Vec<f32> {
+    ///
+    /// `mtp`: run the MTP layer instead, row k of the (one) segment pairing its token with
+    /// `mtp[k]`, the normed final row (h) before it; positions continue `mtp_past`.
+    fn forward_span(&mut self, segs: &[(usize, &[u32])], all_logits: bool, mtp: Option<&[f32]>) -> Vec<f32> {
+        let past = |q: &SeqKv| if mtp.is_some() { q.mtp_past } else { q.n_past };
         for &(sq, toks) in segs {
-            self.grow(sq, toks.len());
+            self.grow(sq, past(&self.seqs[sq]) + toks.len());
         }
         let tokens: Vec<u32> = segs.iter().flat_map(|s| s.1.iter().copied()).collect();
         let hp = &self.w.hp;
@@ -1302,7 +1343,7 @@ impl GpuModel {
                     pieces.push(vec![]);
                 }
                 let n = (toks.len() - done).min(b - (row - c0));
-                pieces.last_mut().unwrap().push((sq, row - c0, n, self.seqs[sq].n_past + done));
+                pieces.last_mut().unwrap().push((sq, row - c0, n, past(&self.seqs[sq]) + done));
                 (row, done) = (row + n, done + n);
             }
         }
@@ -1323,12 +1364,24 @@ impl GpuModel {
             let sc = (e as f32).sqrt();
             xe.iter_mut().for_each(|v| *v *= sc);
         }
-        self.htod(s.x, &xe);
-
         let (ei, eps) = (e as i32, hp.eps);
+        if let (Some(h), Some(m)) = (mtp, &self.mtp) {
+            // Rows [emb | h] in s.gu (free until the FFN), each half normed in place, projected.
+            assert!(t <= b && h.len() == t * e, "mtp_forward: one ubatch, an h row per token");
+            let cat: Vec<f32> = xe.chunks_exact(e).zip(h.chunks_exact(e)).flat_map(|(a, b)| a.iter().chain(b).copied()).collect();
+            self.htod(s.gu, &cat);
+            let (g, gh, (en, hn), e2) = (s.gu, s.gu + (e * F) as u64, (m.enorm, m.hnorm), 2 * ei);
+            launch!(self, self.k.rmsnorm_strided, (t as u32, 1, 1), 256, [g, g, en, ei, e2, eps]);
+            launch!(self, self.k.rmsnorm_strided, (t as u32, 1, 1), 256, [gh, gh, hn, ei, e2, eps]);
+            self.mm(&m.eh, s.gu, s.x, t);
+        } else {
+            self.htod(s.x, &xe);
+        }
+
         let gated = hp.qwen35.is_some();
         let pt_row = |sq: usize| self.pt + (sq * (self.n_ctx / KV_PAGE) * 4) as u64;
-        for (li, l) in self.layers.iter().enumerate() {
+        let n_main = self.w.layers.len();
+        for (li, l) in self.layers.iter().enumerate().skip(if mtp.is_some() { n_main } else { 0 }).take(if mtp.is_some() { 1 } else { n_main }) {
             let (hd, nkv) = (l.hd, l.nkv);
             let kvd = nkv * hd;
             let (nhi, nkvi, hdi) = (nh as i32, nkv as i32, hd as i32);
@@ -1730,7 +1783,8 @@ impl GpuModel {
             }
         }
         for &(sq, toks) in segs {
-            self.seqs[sq].n_past += toks.len();
+            let q = &mut self.seqs[sq];
+            *(if mtp.is_some() { &mut q.mtp_past } else { &mut q.n_past }) += toks.len();
         }
 
         // Logit rows: all, or each segment's last, in runs of consecutive rows.
@@ -1747,9 +1801,20 @@ impl GpuModel {
             }
         }
         let mut out = Vec::with_capacity(rows.iter().map(|r| r.1).sum::<usize>() * nv);
+        let wn = match (mtp, &self.mtp) {
+            (Some(_), Some(m)) => m.head_norm,
+            _ => self.out_norm,
+        };
+        if !all_logits {
+            self.h_rows.clear(); // all_logits callers clear once and gather every span's rows
+        }
         for (r0, nr) in rows {
-            let (x, h, wn, nrn) = (at(s.x, r0, e), s.h, self.out_norm, nr as u32);
+            let (x, h, nrn) = (at(s.x, r0, e), s.h, nr as u32);
             launch!(self, self.k.rmsnorm, (nrn, 1, 1), 256, [h, x, wn, ei, eps]);
+            if self.mtp.is_some() {
+                let hr = self.dtoh(h, nr * e);
+                self.h_rows.extend(hr);
+            }
             self.mm(&self.output, h, s.logits, nr);
             out.extend(self.dtoh(s.logits, nr * nv));
         }
@@ -1928,6 +1993,7 @@ impl Engine for GpuModel {
         }
         let sq = &mut self.seqs[self.cur];
         sq.n_past = sq.n_past.min(n_past);
+        sq.mtp_past = sq.mtp_past.min(sq.n_past);
         let keep = sq.n_past.div_ceil(KV_PAGE);
         self.free_pages.extend(sq.pages.drain(keep..));
     }
@@ -1936,7 +2002,8 @@ impl Engine for GpuModel {
     fn forward(&mut self, tokens: &[u32]) -> Vec<f32> {
         let sq = self.cur;
         assert!(self.seqs[sq].n_past + tokens.len() <= self.n_ctx, "context overflow");
-        tokens.chunks(self.span).flat_map(|c| self.forward_span(&[(sq, c)], true)).collect()
+        self.h_rows.clear();
+        tokens.chunks(self.span).flat_map(|c| self.forward_span(&[(sq, c)], true, None)).collect()
     }
 
     fn forward_last(&mut self, tokens: &[u32]) -> Vec<f32> {
@@ -1945,7 +2012,7 @@ impl Engine for GpuModel {
         let n = tokens.len().div_ceil(self.span);
         let mut last = vec![];
         for (i, c) in tokens.chunks(self.span).enumerate() {
-            last = self.forward_span(&[(sq, c)], false);
+            last = self.forward_span(&[(sq, c)], false, None);
             if i + 1 < n {
                 last.clear();
             }
@@ -1957,7 +2024,7 @@ impl Engine for GpuModel {
         let toks: Vec<[u32; 1]> = rows.iter().map(|r| [r.1]).collect();
         let segs: Vec<(usize, &[u32])> = rows.iter().zip(&toks).map(|(r, t)| (r.0, &t[..])).collect();
         assert!(segs.len() <= self.span);
-        self.forward_span(&segs, false)
+        self.forward_span(&segs, false, None)
     }
 }
 

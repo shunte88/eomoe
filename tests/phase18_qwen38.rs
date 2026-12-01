@@ -59,3 +59,34 @@ fn speed_probe() {
     m.forward_last(&toks);
     eprintln!("SPEED prefill {:.1} tok/s", toks.len() as f64 / t.elapsed().as_secs_f64());
 }
+
+/// Phase 17 P1: the MTP head, teacher-forced over each case (prompt + greedy tokens): row k
+/// pairs the target's h_k with token k + 1 and drafts token k + 2. Scored on the greedy tokens;
+/// llama.cpp's draft-mtp accepts ~0.55-0.6 of its (chained) drafts on this model.
+#[test]
+#[ignore = "needs the Qwen3.8-27B model file and a CUDA GPU"]
+fn gpu_mtp_drafts_the_greedy_tokens() {
+    use eomoe::qwen3moe::Engine;
+    let mut m = GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
+    assert!(m.has_mtp());
+    let (mut hit, mut n) = (0, 0);
+    for case in golden("greedy_qwen38.json").as_array().unwrap() {
+        let prompt: Vec<u32> = serde_json::from_value(case["prompt_tokens"].clone()).unwrap();
+        let gen: Vec<u32> = serde_json::from_value(case["tokens"].clone()).unwrap();
+        let seq = [prompt.clone(), gen].concat();
+        m.reset();
+        m.forward(&seq);
+        let h = std::mem::take(&mut m.h_rows);
+        let e = h.len() / seq.len();
+        let lg = m.mtp_forward(&seq[1..], &h[..(seq.len() - 1) * e]);
+        let nv = m.n_vocab();
+        for k in prompt.len().saturating_sub(2)..seq.len() - 2 {
+            let row = &lg[k * nv..][..nv];
+            let top = (0..nv).max_by(|&a, &b| row[a].total_cmp(&row[b])).unwrap();
+            hit += (top as u32 == seq[k + 2]) as usize;
+            n += 1;
+        }
+    }
+    eprintln!("MTP accept {hit}/{n} = {:.3}", hit as f64 / n as f64);
+    assert!(hit as f64 >= 0.45 * n as f64, "MTP acceptance {hit}/{n} below 0.45");
+}
