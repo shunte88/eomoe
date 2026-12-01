@@ -30,6 +30,7 @@ ap.add_argument("--prompt-chars", type=int, default=16000, help="of tests/golden
 ap.add_argument("--max-tokens", type=int, default=128)
 ap.add_argument("--llama-flags", action="append", help="one llama-server config per flag; default: -ot exps=CPU")
 ap.add_argument("--eomoe", default=str(ROOT / "target/release/eomoe"))
+ap.add_argument("--eomoe-flags", default="", help="extra eomoe serve args, e.g. '--parallel 1' to match llama-server -np 1")
 ap.add_argument("--llama", default=str(HOME / ".local/share/local-code-llm/build/bin/llama-server"))
 ap.add_argument("--strata", default=str(HOME / ".local/share/eomoe/bench/rustingstrata/rustingstrata"))
 ap.add_argument("--port", type=int, default=8197)
@@ -47,7 +48,7 @@ def configs():
     out = []
     for e in a.engines.split(","):
         if e == "eomoe":
-            out.append(("eomoe", "eomoe", a.mem or "26G", [a.eomoe, "serve", "--model", M, "--ctx-size", str(a.ctx), "--port", str(PORT)]))
+            out.append(("eomoe", "eomoe", a.mem or "26G", [a.eomoe, "serve", "--model", M, "--ctx-size", str(a.ctx), "--port", str(PORT)] + a.eomoe_flags.split()))
         elif e == "llama":
             for f in a.llama_flags or ["-ot exps=CPU"]:
                 out.append((f"llama.cpp {f}", "llama-server", a.mem or "18G", [a.llama, "-m", M, "-ngl", "99", "-fa", "on", "-c", str(a.ctx),

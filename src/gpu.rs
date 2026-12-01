@@ -33,9 +33,24 @@ const GEMM_MIN: usize = 16;
 const GEMM_T: usize = 128;
 /// Tokens per expert (_ids) GEMM tile (GB_TI).
 const GEMM_TI: usize = 64;
+
+/// The int8 GEMMs' dynamic shared memory for nt tokens per tile and kb sub-blocks of 32 per
+/// step (kernels/eomoe.cu G8_SMEM).
+const fn g8_smem(nt: usize, kb: usize) -> usize {
+    8 * ((128 + 2 * nt) * (8 * kb + 4) + 5 * 128 + 128 + nt)
+}
+
+/// The int8 GEMMs' sub-blocks of 32 per step (GEMM_I8's KB), which is also quant_x8's qb.
+fn g8_kb(ty: GgmlType) -> usize {
+    if ty == GgmlType::Q2_0 { 2 } else { 1 }
+}
 /// Tokens per layer-major prefill pass: the experts move once per SPAN tokens. Costs
 /// 2 x SPAN x n_embd x 4 bytes of VRAM (128 MiB at n_embd 2048) for the hidden states.
 const SPAN: usize = 8192;
+/// A dense FFN (one-expert MoE) streams only its non-resident layers per span, small next to a
+/// dense model's prefill time per span (Bonsai 27B: ~0.1 s vs ~5 s), so a short span frees VRAM
+/// for resident layers instead (n_embd 5120: 252 MiB, ~3 more layers).
+const SPAN_DENSE: usize = 2048;
 /// Positions per split-K block of decode attention.
 const ATT_SPLIT: usize = 128;
 /// Logit rows per output matmul (all-logits calls): 64 x n_vocab x 4 bytes = 39 MiB.
@@ -64,12 +79,12 @@ struct Group {
 
 /// Every expert in page-locked RAM in slot layout (gate | up | down), so a miss is one async
 /// DMA at full PCIe speed (pageable copies are ~30% slower and block the host).
-/// ponytail: pins all expert bytes (~16 GiB for Qwen3-30B); a RAM-tight host gets the
-/// pageable fallback, add a config switch / partial pinning if that needs tuning.
+/// A host that can't pin them all (32 GB RAM vs ~16 GiB for Qwen3-30B) pins the leading layers
+/// that fit (halving the ask until it succeeds); the rest copy from pageable memory.
 struct HostExperts {
     buf: PinnedHostSlice<u8>,
-    /// [n_layer] offset of expert 0 of the layer.
-    base: Vec<usize>,
+    /// [n_layer] offset of expert 0 of the layer; None: not pinned.
+    base: Vec<Option<usize>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -81,8 +96,11 @@ pub struct CacheStats {
 }
 
 macro_rules! launch {
-    ($s:expr, $f:expr, $grid:expr, $block:expr, [$($a:ident),*]) => {{
-        let cfg = LaunchConfig { grid_dim: $grid, block_dim: ($block, 1, 1), shared_mem_bytes: 0 };
+    ($s:expr, $f:expr, $grid:expr, $block:expr, [$($a:ident),*]) => {
+        launch!($s, $f, $grid, $block, 0, [$($a),*])
+    };
+    ($s:expr, $f:expr, $grid:expr, $block:expr, $smem:expr, [$($a:ident),*]) => {{
+        let cfg = LaunchConfig { grid_dim: $grid, block_dim: ($block, 1, 1), shared_mem_bytes: $smem as u32 };
         let mut b = $s.stream.launch_builder(&$f);
         $(b.arg(&$a);)*
         unsafe { b.launch(cfg) }.expect("kernel launch");
@@ -510,6 +528,10 @@ impl GpuModel {
             mul_sigmoid: f("mul_sigmoid")?,
             sigmoid_dot_scale: f("sigmoid_dot_scale")?,
         };
+        // Past the 48 KB static default: the int8 GEMMs' double-buffered tiles.
+        for (f, nt, ty) in [(&k.gemm8_q2_0, GEMM_T, GgmlType::Q2_0), (&k.gemm8_q2_0_ids, GEMM_TI, GgmlType::Q2_0), (&k.gemm8_mxfp4, GEMM_T, GgmlType::MXFP4), (&k.gemm8_mxfp4_ids, GEMM_TI, GgmlType::MXFP4)] {
+            f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, g8_smem(nt, g8_kb(ty)) as i32).map_err(|e| format!("gemm8 shared memory: {e}"))?;
+        }
 
         let bufs = std::cell::RefCell::new(vec![]);
         let vram = std::cell::Cell::new(0usize);
@@ -742,7 +764,7 @@ impl GpuModel {
         // A wave is at most a layer's experts (one for a dense FFN).
         let half = (STAGE / 2).min(STAGE_BYTES / (2 * stage_bytes.max(1))).min(hp.n_expert).max(1);
         let stage = alloc(2 * half * stage_bytes)?;
-        let (b, span) = (n_ctx.min(512), n_ctx.min(SPAN));
+        let (b, span) = (n_ctx.min(512), n_ctx.min(if hp.n_expert == 1 { SPAN_DENSE } else { SPAN }));
         // Per token FFN widths: the routed experts' or the widest dense / shared FFN.
         let ff_tok = layers.iter().filter_map(|l| l.ffn.map(|f| f.0.n_rows / 2)).fold(kk * hp.n_ff_exp, usize::max);
         let gu_len = b * 2 * ff_tok;
@@ -864,9 +886,9 @@ impl GpuModel {
     fn upload_expert(&self, li: usize, ex: usize, dst: Ptr, st: &CudaStream) -> usize {
         let parts = self.w.expert(&self.w.layers[li], ex);
         let n: usize = parts.iter().map(|b| b.len()).sum();
-        match &self.host {
-            Some(h) => {
-                let src = &h.buf.as_slice().expect("pinned")[h.base[li] + ex * n..][..n];
+        match self.host.as_ref().and_then(|h| Some((h, h.base[li]?))) {
+            Some((h, base)) => {
+                let src = &h.buf.as_slice().expect("pinned")[base + ex * n..][..n];
                 unsafe { result::memcpy_htod_async(dst, src, st.cu_stream()) }.expect("htod async");
             }
             None => {
@@ -930,24 +952,31 @@ impl GpuModel {
             (t, _) => unreachable!("checked at load: {t:?}"),
         };
         let bs = if ntok >= GEMM_MIN { 256 } else { 128 }; // gemm_*: 256 threads
-        let x = if ntok >= GEMM_MIN && matches!(m.ty, GgmlType::Q2_0 | GgmlType::MXFP4) { self.quant_x8(x, m.k, ntok) } else { x };
-        launch!(self, f, (gx as u32, gy as u32, 1), bs, [p, rb, k, x, y, n, ti]);
+        let g8 = ntok >= GEMM_MIN && matches!(m.ty, GgmlType::Q2_0 | GgmlType::MXFP4);
+        let x = if g8 { self.quant_x8(x, m.k, ntok, g8_kb(m.ty)) } else { x };
+        let smem = if g8 { g8_smem(GEMM_T, g8_kb(m.ty)) } else { 0 };
+        launch!(self, f, (gx as u32, gy as u32, 1), bs, smem, [p, rb, k, x, y, n, ti]);
     }
 
     /// ntok rows of k floats at x as the int8 GEMMs' input (quant_x8), in self.x8.
-    fn quant_x8(&self, x: Ptr, k: usize, ntok: usize) -> Ptr {
+    fn quant_x8(&self, x: Ptr, k: usize, ntok: usize, qb: usize) -> Ptr {
         assert!(ntok * k <= self.x8_len, "quant_x8 scratch too small");
         let (y, ki, ti) = (self.x8, k as i32, ntok as i32);
-        launch!(self, self.k.quant_x8, (k.div_ceil(256) as u32, ntok as u32, 1), 64, [x, y, ki, ti]);
+        let qbi = qb as i32;
+        launch!(self, self.k.quant_x8, (k.div_ceil(256) as u32, ntok as u32, 1), 64, [x, y, ki, ti, qbi]);
         y
     }
 
     /// Grouped expert matvec: gathered row j reads the weights at wp[j] + off. The kernel is
     /// picked by rows per expert: tiles share decoded weights only within one expert (the
     /// GEMM re-decodes them per expert a tile straddles; the 8-token tile falls back to one
-    /// token at a time), so decode's ~1 row per expert runs one row per grid row.
+    /// token at a time), so decode's ~1 row per expert runs one row per grid row. `one`: every
+    /// row's weights (one expert, e.g. a dense FFN), which takes the dense GEMM's bigger tile.
     #[allow(clippy::too_many_arguments)]
-    fn mm_ids(&self, ty: GgmlType, wp: Ptr, off: u64, row_bytes: usize, k: usize, x: Ptr, y: Ptr, n_rows: usize, ntok: usize, per_expert: usize) {
+    fn mm_ids(&self, ty: GgmlType, wp: Ptr, one: Option<Ptr>, off: u64, row_bytes: usize, k: usize, x: Ptr, y: Ptr, n_rows: usize, ntok: usize, per_expert: usize) {
+        if let Some(p) = one.filter(|_| per_expert >= GEMM_MIN) {
+            return self.mm(&Mat { p: p + off, ty, row_bytes, k, n_rows, had: None }, x, y, ntok);
+        }
         let (f, gx, gy) = match (ty, per_expert) {
             (GgmlType::Q4_K, ..4) => (&self.k.mm_q4_k_ids, n_rows.div_ceil(4), ntok),
             (GgmlType::Q6_K, ..4) => (&self.k.mm_q6_k_ids, n_rows.div_ceil(4), ntok),
@@ -968,9 +997,11 @@ impl GpuModel {
             (GgmlType::MXFP4, _) => (&self.k.gemm8_mxfp4_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
             (t, _) => unreachable!("checked at load: {t:?}"),
         };
-        let x = if per_expert >= GEMM_MIN && matches!(ty, GgmlType::Q2_0 | GgmlType::MXFP4) { self.quant_x8(x, k, ntok) } else { x };
+        let g8 = per_expert >= GEMM_MIN && matches!(ty, GgmlType::Q2_0 | GgmlType::MXFP4);
+        let x = if g8 { self.quant_x8(x, k, ntok, g8_kb(ty)) } else { x };
+        let smem = if g8 { g8_smem(GEMM_TI, g8_kb(ty)) } else { 0 };
         let (rb, k, n, ti) = (row_bytes as u64, k as i32, n_rows as i32, ntok as i32);
-        launch!(self, f, (gx as u32, gy as u32, 1), 128, [wp, off, rb, k, x, y, n, ti]);
+        launch!(self, f, (gx as u32, gy as u32, 1), 128, smem, [wp, off, rb, k, x, y, n, ti]);
     }
 
     /// Per-head matvec: head h's n_rows rows of m (at h * n_rows) against the k floats at
@@ -1093,9 +1124,9 @@ impl GpuModel {
             .iter()
             .map(|&ex| {
                 let mut parts = self.w.expert(wl, ex);
-                if let Some(hx) = &self.host {
+                if let Some((hx, base)) = self.host.as_ref().and_then(|h| Some((h, h.base[li]?))) {
                     // The same parts, from the pinned copy (slot layout).
-                    let mut o = hx.base[li] + ex * parts.iter().map(|b| b.len()).sum::<usize>();
+                    let mut o = base + ex * parts.iter().map(|b| b.len()).sum::<usize>();
                     let all = hx.buf.as_slice().expect("pinned");
                     for p in &mut parts {
                         (*p, o) = (&all[o..o + p.len()], o + p.len());
@@ -1540,7 +1571,7 @@ impl GpuModel {
             // Routing for every pass, one async copy per layer: a pass is up to `b * kk` gathered
             // rows of one wave, from the whole span (so each expert sees all its span tokens).
             // The pinned buffer is free: the router dtoh above waited for the previous layer's copy.
-            let mut passes = vec![]; // (wave, rows, offset of this pass's routing, rows per expert)
+            let mut passes = vec![]; // (wave, rows, offset of this pass's routing, rows per expert, the one expert's weights)
             let mut blob: Vec<u8> = vec![];
             for (wi, wave) in waves.iter().enumerate() {
                 // (span token, expert, weight), grouped by expert
@@ -1563,7 +1594,7 @@ impl GpuModel {
                         fill[r.0] += 1;
                     }
                     let n_ex = 1 + rows.windows(2).filter(|w| w[0].1 != w[1].1).count();
-                    passes.push((wi, rows.len(), blob.len(), rows.len() / n_ex));
+                    passes.push((wi, rows.len(), blob.len(), rows.len() / n_ex, (n_ex == 1).then(|| ptr[rows[0].1])));
                     blob.extend(rows.iter().flat_map(|r| (r.0 as i32).to_le_bytes()));
                     blob.extend(off.iter().flat_map(|v| v.to_le_bytes()));
                     blob.extend(crow.iter().flat_map(|v| v.to_le_bytes()));
@@ -1602,14 +1633,14 @@ impl GpuModel {
                 if let Some(hf) = half[wi] {
                     self.stream.wait(&self.ready[hf]).expect("wait");
                 }
-                for &(_, r, o, per_ex) in passes.iter().filter(|p| p.0 == wi) {
+                for &(_, r, o, per_ex, one) in passes.iter().filter(|p| p.0 == wi) {
                     let (x, h) = (moe_out, s.h);
                     let gidx = s.meta + o as u64;
                     let off = gidx + (4 * r) as u64;
                     let (crow, cw) = (off + (4 * (t + 1)) as u64, off + (4 * (t + 1) + 4 * r) as u64);
                     let wp = s.meta + (o + 4 * r + 4 * (t + 1) + 8 * r).next_multiple_of(8) as u64;
                     launch!(self, self.k.gather_rows, (r as u32, 1, 1), 256, [xg, h, gidx, ei]);
-                    self.mm_ids(wm.gate.ty, wp, 0, wm.gate.row_bytes(), e, xg, gu, 2 * ff, r, per_ex);
+                    self.mm_ids(wm.gate.ty, wp, one, 0, wm.gate.row_bytes(), e, xg, gu, 2 * ff, r, per_ex);
                     let (ffi, ri, oai) = (ff as i32, r as i32, hp.oai);
                     let (bo, bdo, ff2, ei2) = (self.bias_off as u64, (self.bias_off + 2 * ff * F) as u64, 2 * ff as i32, e as i32);
                     if oai {
@@ -1624,7 +1655,7 @@ impl GpuModel {
                     if let Some((_, d)) = l.ehad {
                         self.hadamard(d, ff, act, act, r);
                     }
-                    self.mm_ids(wm.down.ty, wp, down_off, wm.down.row_bytes(), ff, act, dbuf, e, r, per_ex);
+                    self.mm_ids(wm.down.ty, wp, one, down_off, wm.down.row_bytes(), ff, act, dbuf, e, r, per_ex);
                     if oai {
                         launch!(self, self.k.bias_ids, (r as u32, 1, 1), 256, [dbuf, wp, bdo, ei2]);
                     }
@@ -1691,24 +1722,32 @@ fn meta_bytes(t: usize, b: usize, kk: usize, n_expert: usize, half: usize) -> us
 
 /// Copy every expert into pinned RAM in slot layout; None (pageable fallback) if pinning fails.
 fn pin_experts(ctx: &Arc<CudaContext>, w: &Weights, total: usize) -> Option<HostExperts> {
-    log::info!("gpu: pinning {} MiB of experts", total >> 20);
     let t0 = std::time::Instant::now();
-    let mut buf = match unsafe { ctx.alloc_pinned_with_flags::<u8>(total, 0) } {
-        Ok(b) => b,
-        Err(e) => {
-            log::warn!("gpu: pinning {} MiB of experts failed ({e:?}), using pageable copies", total >> 20);
-            return None;
+    let mut want = total;
+    let mut buf = loop {
+        match unsafe { ctx.alloc_pinned_with_flags::<u8>(want, 0) } {
+            Ok(b) => break b,
+            Err(e) if want / 2 < 1 << 30 => {
+                log::warn!("gpu: pinning {} MiB of experts failed ({e:?}), using pageable copies", want >> 20);
+                return None;
+            }
+            Err(_) => want /= 2,
         }
     };
+    let lbytes = |l| w.expert(l, 0).iter().map(|b| b.len()).sum::<usize>() * w.hp.n_expert;
     let (mut base, mut off) = (vec![], 0);
     for l in &w.layers {
-        base.push(off);
-        off += w.expert(l, 0).iter().map(|b| b.len()).sum::<usize>() * w.hp.n_expert;
+        let fits = off + lbytes(l) <= want;
+        base.push(fits.then_some(off));
+        off += if fits { lbytes(l) } else { 0 };
     }
     let dst = buf.as_mut_slice().expect("pinned");
     let mut chunks = vec![];
     let mut rest = &mut dst[..];
-    for l in &w.layers {
+    for (l, b) in w.layers.iter().zip(&base) {
+        if b.is_none() {
+            continue;
+        }
         for ex in 0..w.hp.n_expert {
             let parts = w.expert(l, ex);
             let (c, r) = rest.split_at_mut(parts.iter().map(|b| b.len()).sum());
@@ -1723,7 +1762,12 @@ fn pin_experts(ctx: &Arc<CudaContext>, w: &Weights, total: usize) -> Option<Host
             o += b.len();
         }
     });
-    log::info!("gpu: pinned {} MiB of experts in {:.1}s", total >> 20, t0.elapsed().as_secs_f32());
+    let n = base.iter().flatten().count();
+    if n < base.len() {
+        log::warn!("gpu: pinned {} MiB of {} MiB of experts ({n} of {} layers; the rest use pageable copies) in {:.1}s", off >> 20, total >> 20, base.len(), t0.elapsed().as_secs_f32());
+    } else {
+        log::info!("gpu: pinned {} MiB of experts in {:.1}s", total >> 20, t0.elapsed().as_secs_f32());
+    }
     Some(HostExperts { buf, base })
 }
 
