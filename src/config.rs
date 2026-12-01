@@ -15,6 +15,8 @@ pub struct EomoeConfig {
     pub model: ModelSection,
     pub server: ServerSection,
     pub logging: LoggingSection,
+    /// Release check at `serve` start: off | notify | auto.
+    pub update: Option<crate::update::Mode>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -77,6 +79,7 @@ pub struct ServeSettings {
     pub api_keys: Vec<String>,
     /// (key, cert): serve HTTPS.
     pub tls: Option<(PathBuf, PathBuf)>,
+    pub update: crate::update::Mode,
 }
 
 impl EomoeConfig {
@@ -119,6 +122,7 @@ impl EomoeConfig {
             },
             api_keys,
             tls,
+            update: cli.update.or(self.update).unwrap_or(crate::update::Mode::Notify),
         })
     }
 }
@@ -130,7 +134,7 @@ mod tests {
     #[test]
     fn cli_overrides_config_overrides_defaults() {
         let cfg: EomoeConfig = serde_yaml::from_str("model:\n  path: /cfg/model.gguf\n  cache_mib: 2000\nserver:\n  host: 0.0.0.0\n  port: 9000\n").unwrap();
-        let cli = ServeArgs { model: None, host: None, port: Some(7000), ctx_size: None, cache_mib: None, moe_experts: None, parallel: None, cache_ram: None, max_request_mb: None, queue_limit: None, req_timeout: None, reasoning_budget: None, alias: None, api_key: None, api_key_file: None, ssl_key_file: None, ssl_cert_file: None };
+        let cli = ServeArgs { model: None, host: None, port: Some(7000), ctx_size: None, cache_mib: None, moe_experts: None, parallel: None, cache_ram: None, max_request_mb: None, queue_limit: None, req_timeout: None, reasoning_budget: None, alias: None, api_key: None, api_key_file: None, ssl_key_file: None, ssl_cert_file: None, update: None };
         let s = cfg.resolve_serve(&cli).unwrap();
         assert_eq!(s.model, PathBuf::from("/cfg/model.gguf")); // config
         assert_eq!(s.cache_mib, Some(2000)); // config
@@ -138,6 +142,11 @@ mod tests {
         assert_eq!(s.port, 7000); // CLI beats config
         assert_eq!((s.ctx_size, s.alias.as_str()), (DEFAULT_CTX, "local-code")); // defaults
         assert_eq!(EomoeConfig::default().resolve_serve(&cli).unwrap().cache_mib, None);
+        use crate::update::Mode;
+        assert_eq!(EomoeConfig::default().resolve_serve(&cli).unwrap().update, Mode::Notify); // default: notify, never auto
+        let off: EomoeConfig = serde_yaml::from_str("update: off\n").unwrap();
+        assert_eq!(off.resolve_serve(&cli).unwrap().update, Mode::Off);
+        assert_eq!(off.resolve_serve(&ServeArgs { update: Some(Mode::Auto), ..cli }).unwrap().update, Mode::Auto);
     }
 
     /// Keys as llama-server reads them: CSV from the flag plus the file's non-comment lines.
@@ -145,7 +154,7 @@ mod tests {
     fn api_keys_from_flag_and_file() {
         let f = std::env::temp_dir().join(format!("eomoe-keys-{}", std::process::id()));
         std::fs::write(&f, "# team keys\nk3\n\nk4\n").unwrap();
-        let cli = ServeArgs { model: None, host: None, port: None, ctx_size: None, cache_mib: None, moe_experts: None, parallel: None, cache_ram: None, max_request_mb: None, queue_limit: None, req_timeout: None, reasoning_budget: None, alias: None, api_key: Some("k1,,k2".into()), api_key_file: Some(f.clone()), ssl_key_file: None, ssl_cert_file: Some("c.pem".into()) };
+        let cli = ServeArgs { model: None, host: None, port: None, ctx_size: None, cache_mib: None, moe_experts: None, parallel: None, cache_ram: None, max_request_mb: None, queue_limit: None, req_timeout: None, reasoning_budget: None, alias: None, api_key: Some("k1,,k2".into()), api_key_file: Some(f.clone()), ssl_key_file: None, ssl_cert_file: Some("c.pem".into()), update: None };
         let cfg = EomoeConfig::default();
         assert!(cfg.resolve_serve(&cli).is_err(), "cert without key");
         let cli = ServeArgs { ssl_cert_file: None, ..cli };

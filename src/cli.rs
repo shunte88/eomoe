@@ -91,6 +91,9 @@ pub struct ServeArgs {
     /// PEM certificate chain for HTTPS [config: server.ssl_cert_file]
     #[clap(long, env = "LLAMA_ARG_SSL_CERT_FILE")]
     pub ssl_cert_file: Option<PathBuf>,
+    /// Release check at start: off, notify (log a newer release) or auto (also install it, checksum-verified, used from the next start) [config: update, default: notify]
+    #[clap(long, env = "EOMOE_UPDATE")]
+    pub update: Option<crate::update::Mode>,
 }
 
 #[derive(Args)]

@@ -78,6 +78,7 @@ Settings come from flags, environment variables, or a YAML file (`--config`, or 
 | `--queue-limit` | `QUEUE_LIMIT` | no limit (requests that may wait beyond `--parallel`; more get 503 "server busy") |
 | `--req-timeout` | `REQ_TIMEOUT` | no limit (seconds per request, queueing included; then generation stops with finish reason `length`) |
 | `--max-request-mb` | `MAX_REQUEST_MB` | 32 (larger request bodies get 413) |
+| `--update` | `EOMOE_UPDATE` | `notify`: at start, one anonymous GitHub query logs a newer release. `auto` also installs it (SHA256SUMS-verified, used from the next start; never for source builds), `off` skips the check (package managers) |
 | `--alias` | | `local-code` |
 | `--api-key` | `LLAMA_API_KEY` | none (comma-separated keys; requests then need `Authorization: Bearer KEY` or `x-api-key: KEY`) |
 | `--api-key-file` | `LLAMA_ARG_API_KEY_FILE` | none (one key per line, `#` comments) |

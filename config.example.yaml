@@ -17,5 +17,8 @@ server:
   # ssl_key_file: "/etc/eomoe/key.pem"    # both set: serve HTTPS
   # ssl_cert_file: "/etc/eomoe/cert.pem"
 
+# update: notify          # release check at serve start: off | notify (log a newer release) | auto (also install it,
+                          # SHA256SUMS-verified, used from the next start). Package managers: set off.
+
 logging:
   level: "info"
