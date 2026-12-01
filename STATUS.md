@@ -1942,3 +1942,11 @@ Why: llama.cpp `--spec-type draft-mtp` takes Qwen3.8 decode 3.1 -> 7.3 tok/s (ac
   - Streaming every k-th non-resident FFN layer over PCIe beside the CPU. A microbench promised 32.6 GB/s combined (CPU 18.6 + DMA 14.0) against 26.2 for the CPU alone. In decode the CPU layers slowed to 7.75 ms (from 5.5) and the GPU waited on uploads: ~1% plain, worse with spec.
   - dp4a matvecs on int8 x (quant_x8 qb 1): no faster than the f32 ones (verify 398 vs 395 ms).
   - Unrolling the matvec super-block loops: no change.
+
+## Bonsai decode profile (2026-12-01)
+
+- Placement is not the gap: `--parallel 1 --cache-mib 4300` puts 56 of 64 FFN layers on the GPU (cache 4016 MiB, capped by free VRAM to leave 128 MiB), the same split as llama.cpp's `-ot blk.(56-63).ffn=CPU`. Bench: eomoe 673.0 / 21.3, llama.cpp 793.2 / 23.1.
+- nsys over a 200-token greedy reply (47 ms per step): GPU kernels 22.2 ms, the 8 CPU FFN layers 23 ms (2.9 ms each incl. copies; the GPU idles meanwhile, dense layers depend in order), launch gaps ~1.9 ms.
+- GPU time: Q2_0 matvecs 19.4 ms (`mm_q2_0_ids` FFN 12.2, `mm_q2_0` 7.2). They run at ~335 GB/s (gate_up 47 MB in 140 us, down 24 MB in 75 us, output 338 MB in 971 us) against the card's 448. Everything else (rmsnorm, gated_delta, hadamard x285, attention, ...) ~2.8 ms in ~1200 launches per step.
+- Tried: 8 rows per warp (Q2R 8, halving x's L2 reads per weight byte): 21.5 vs 21.2 tok/s, noise. Reverted.
+- Headroom: matvecs at ~400 GB/s would save ~3 ms; CUDA graphs / fusing the small kernels ~2-3 ms. llama.cpp's 43 ms step implies its GPU part is ~19-20 ms.
