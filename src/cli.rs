@@ -52,7 +52,7 @@ pub struct ServeArgs {
     /// Context size in tokens [config: model.ctx_size, default: 32768]
     #[clap(long, env = "CTX_SIZE")]
     pub ctx_size: Option<usize>,
-    /// VRAM expert cache in MiB [config: model.cache_mib, default: all free VRAM]
+    /// VRAM expert cache in MiB; an explicit size may use all but 128 MiB of free VRAM [config: model.cache_mib, default: all free VRAM but 512 MiB of desktop headroom]
     #[clap(long, env = "MOE_CACHE_MIB")]
     pub cache_mib: Option<usize>,
     /// Experts per token, fewer than the model's for speed at some quality cost [config: model.moe_experts, default: the model's]

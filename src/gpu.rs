@@ -74,6 +74,8 @@ pub const MAX_SEQ: usize = 16;
 const SERVE_SEQS: usize = 4;
 /// VRAM left free after sizing the expert cache to "as much as fits".
 const VRAM_RESERVE: usize = 512 << 20;
+/// VRAM always left free, even under an explicit --cache-mib.
+const VRAM_FLOOR: usize = 128 << 20;
 
 /// Layers whose experts have the same layout share one bank of slots and one cache.
 struct Group {
@@ -769,7 +771,8 @@ impl GpuModel {
         let host = pin_experts(&ctx, &w, host_bytes);
         // A wave is at most a layer's experts (one for a dense FFN).
         let half = (STAGE / 2).min(STAGE_BYTES / (2 * stage_bytes.max(1))).min(hp.n_expert).max(1);
-        let stage = alloc(2 * half * stage_bytes)?;
+        // A layer's misses fill half 1 only from their second wave on: never for a dense FFN.
+        let stage = alloc(if hp.n_expert > half { 2 } else { 1 } * half * stage_bytes)?;
         let (b, span) = if hp.n_expert == 1 { (n_ctx.min(256), n_ctx.min(SPAN_DENSE)) } else { (n_ctx.min(512), n_ctx.min(SPAN)) };
         // Per token FFN widths: the routed experts' or the widest dense / shared FFN.
         let ff_tok = layers.iter().filter_map(|l| l.ffn.map(|f| f.0.n_rows / 2)).fold(kk * hp.n_ff_exp, usize::max);
@@ -806,9 +809,14 @@ impl GpuModel {
         let meta_host = unsafe { ctx.alloc_pinned_with_flags::<u8>(meta_bytes(span, b, kk, hp.n_expert, half), 0) }.map_err(err)?;
         // The expert banks get what is left: the requested MiB, capped by free VRAM.
         let (free, _) = result::mem_get_info().map_err(err)?;
-        let budget = (cache_mib << 20).min(free.saturating_sub(VRAM_RESERVE));
-        if budget < cache_mib << 20 && cache_mib != usize::MAX >> 20 {
+        // An explicit --cache-mib may dip into the reserve (as a hand-tuned llama.cpp -ngl), down to VRAM_FLOOR.
+        let auto = cache_mib == usize::MAX >> 20;
+        let budget = (cache_mib << 20).min(free.saturating_sub(if auto { VRAM_RESERVE } else { VRAM_FLOOR }));
+        if budget < cache_mib << 20 && !auto {
             log::warn!("gpu: expert cache capped at {} MiB of free VRAM (asked {cache_mib})", budget >> 20);
+        }
+        if free.saturating_sub(budget) < VRAM_RESERVE {
+            log::warn!("gpu: --cache-mib leaves {} MiB of VRAM free, under the {} MiB desktop headroom", (free - budget) >> 20, VRAM_RESERVE >> 20);
         }
         let frac = (budget as f64 / host_bytes as f64).min(1.0);
         let mut groups = vec![];
@@ -820,11 +828,12 @@ impl GpuModel {
             groups.push(Group { cache: ExpertCache::new(hp.n_layer, hp.n_expert, n_slots), bank: alloc(n_slots * lay.3)?, slot_bytes: lay.3 });
         }
         log::info!(
-            "gpu: dense weights {} MiB, expert cache {} MiB ({:?} slots per group), total {} MiB (n_ctx {n_ctx}, batch {b})",
+            "gpu: dense weights {} MiB, expert cache {} MiB ({:?} slots per group), total {} MiB, {} MiB was free for the cache (n_ctx {n_ctx}, batch {b})",
             dense >> 20,
             groups.iter().map(|g| g.cache.n_slots() * g.slot_bytes).sum::<usize>() >> 20,
             groups.iter().map(|g| g.cache.n_slots()).collect::<Vec<_>>(),
-            vram.get() >> 20
+            vram.get() >> 20,
+            free >> 20
         );
         let ev = || ctx.new_event(None).map_err(err);
         let bias_off = w.layers.iter().find(|l| l.moe.is_some()).map_or(0, |l| w.expert(l, 0)[..3].iter().map(|b| b.len()).sum());
