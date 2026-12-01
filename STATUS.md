@@ -1810,6 +1810,17 @@ Gates (tests/phase18_qwen38.rs, fenced at 26G):
 - `template_matches_jinja` (`tests/golden/template_qwen35.json`): PASS.
 - Clippy `--all-targets`: clean.
 
+BENCH (2026-12-01; tools/bench.py, 5.2K-token prompt, 1 load x 3 runs, tok/s; eomoe `--parallel 1`, llama.cpp `-np 1` with FFNs of layers 7/8..64 on the CPU):
+
+| engine | prefill | decode |
+|---|---|---|
+| eomoe | 234.1 | 2.8 |
+| llama.cpp `-ot blk.(8-64).ffn=CPU` | 320.2 | 3.2 |
+| llama.cpp `-ot blk.(7-64).ffn=CPU` | 316.4 | 3.1 |
+| llama.cpp same + `--spec-type draft-mtp` (in-file MTP head) | 305.7 | 7.3 |
+
+llama.cpp e6443bd runs Qwen3.8's trailing MTP block as a draft head (acceptance 0.55-0.61, ~2.7 tokens per verify), more than doubling decode; it needs ~136 MiB more VRAM (one FFN layer fewer on the GPU). Decode on both engines is RAM-bound (~57 Q4_K FFN layers on the CPU), so eomoe needs MTP (Phase 17) to compete here. Prefill trails by ~27%: eomoe's Q4_K GEMM is f16, llama.cpp's MMQ is int8.
+
 ## Phase 16: gemma-4-26B-A4B on the CUDA engine (2026-11-30)
 
 - **Model:** gemma-4-26B-A4B-it Q4_0 (llama.cpp arch `gemma4`). 30 layers, of which 25 use sliding-window attention (window 1024) and 5 are global. SWA layers use head_dim 256 with 8 KV heads; global layers use head_dim 512. Each layer runs a dense GeGLU MLP in parallel with a 128-expert MoE (8 active). The model also has per-layer norms before and after attention, the MLP and the MoE, a per-layer output scale, and a final logit softcap.
