@@ -147,6 +147,7 @@ struct Kernels {
     mm_q2_0_ids: CudaFunction,
     mm_q2_0_ids_t8: CudaFunction,
     hadamard_fwd: CudaFunction,
+    hadamard_fwd1024: CudaFunction,
     geglu: CudaFunction,
     add_scale: CudaFunction,
     mm_mxfp4: CudaFunction,
@@ -490,6 +491,7 @@ impl GpuModel {
             mm_q2_0_ids: f("mm_q2_0_ids")?,
             mm_q2_0_ids_t8: f("mm_q2_0_ids_t8")?,
             hadamard_fwd: f("hadamard_fwd")?,
+            hadamard_fwd1024: f("hadamard_fwd1024")?,
             geglu: f("geglu")?,
             add_scale: f("add_scale")?,
             mm_mxfp4: f("mm_mxfp4")?,
@@ -927,7 +929,11 @@ impl GpuModel {
     fn hadamard(&self, h: HadG, k: usize, x: Ptr, y: Ptr, ntok: usize) {
         let (ki, sg, (hd, nk, rep)) = (k as i32, h.signs, h.perm);
         debug_assert!(x != y || hd == 0);
-        launch!(self, self.k.hadamard_fwd, ((k / h.bs as usize) as u32, ntok as u32, 1), h.bs, [x, y, ki, sg, hd, nk, rep]);
+        if h.bs == 1024 {
+            launch!(self, self.k.hadamard_fwd1024, ((k / 1024) as u32, ntok as u32, 1), 128, [x, y, ki, sg, hd, nk, rep]);
+        } else {
+            launch!(self, self.k.hadamard_fwd, ((k / h.bs as usize) as u32, ntok as u32, 1), h.bs, [x, y, ki, sg, hd, nk, rep]);
+        }
     }
 
     fn mm(&self, m: &Mat, x: Ptr, y: Ptr, ntok: usize) {

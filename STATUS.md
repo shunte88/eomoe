@@ -1865,4 +1865,22 @@ Gates (tests/phase19_bonsai.rs, fenced at 26G):
 - `gpu_matches_oracle`: PASS. 0/78 top-1 fails, mean |dlogprob| 0.0152 (floor 0.0197), top-5 set differs on 1 step.
 - `gpu_decode_matches_oracle` (token by token, hybrid CPU FFNs): PASS. 0/78, mean 0.0152. Test-loop decode 7.3 tok/s (2.3 before the AVX2 Q2_0 dot).
 - Unit: `q2_0_packs_four_codes_per_byte_low_bits_first`, `fwht_is_the_normalized_sylvester_matrix_and_inv_undoes_fwd`, `dots_match_dequant_reference` (Q2_0 AVX2).
-- Not done: PQ2_0 / PTQ1_0 (Prism fork types), prism.hadamard v2 (tied output), the `-mtp` draft head (Phase 17 spec decoding). BENCH: pending (tools/bench.py needs user approval).
+- Not done: PQ2_0 / PTQ1_0 (Prism fork types), prism.hadamard v2 (tied output), the `-mtp` draft head (Phase 17 spec decoding).
+
+Speed work (19-speed1..9; `speed_probe` = 4K-token prefill in the test loop, numerics unchanged at 0.0152 / 0.0178 unless noted):
+- speed5 `gemm8_q2_0_l1`: one-level x for the dense Q2_0 FFN GEMM, 524 -> 599 tok/s.
+- speed6: L1 GEMM smem 68 -> 48 KiB, so two blocks per SM, -> 638. Only Q2_0 has the L1 kernel; MXFP4 through `one` keeps the full smem.
+- speed7: branch-free dense int8 GEMM epilogue, -> 659.
+- speed8: dense FFN reads h in place and adds its output directly (no gather_rows / moe_combine), -> 682.
+- speed9: `hadamard_fwd1024`, 128 threads with registers + warp shuffles and one smem transpose (old kernel: 1024 threads, 20 barriers; 7.7% of prefill), -> 724.
+- Rejected: per-64 L1 scales (margin 0.0188 vs floor 0.0197), magic int->float, 64-token two-level tiles, L2 prefetch (flat), 254 folded into scales (numerics moved), split weight decode (slower).
+- Profile (nsys): prefill is GPU-bound (94% busy), weight uploads overlap on their own stream; the int8 GEMM is issue-bound (~790 instructions per k-step per warp, 32 of them IMMA). ncu needs admin perf counters.
+
+BENCH (tools/bench.py, 5.2K-token prompt, 1 load x 3 runs, `--parallel 1 --cache-mib 4300` vs llama.cpp `-np 1 -ot blk.(56-63).ffn=CPU`, tok/s):
+
+| build | eomoe prefill | eomoe decode | llama.cpp prefill | llama.cpp decode |
+|---|---|---|---|---|
+| speed5 | 562.1 | 20.1 | 792.6 | 23.2 |
+| speed8 | 633.0 | 20.5 | 793.2 | 23.1 |
+
+eomoe still trails on Bonsai (prefill -20%, decode -11% at speed8). It is the one model where llama.cpp leads.

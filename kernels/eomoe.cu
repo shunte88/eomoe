@@ -838,6 +838,58 @@ extern "C" __global__ void hadamard_fwd(const float* x, float* y, int k, const f
     y[t + f] = s[i] * rsqrtf((float)bs);
 }
 
+// hadamard_fwd for bs 1024 (Bonsai's): 128 threads of 8, the same stages in the same order with
+// no block barrier inside a stage. Thread i holds 8i..8i+7 for h 1..4 (registers) and h 8..128
+// (lane shuffles), then, after one shared transpose, c, c+256, c+512, c+768 (c = i, i + 128) for
+// h 256, 512. grid (k / 1024, T), block 128.
+extern "C" __global__ void __launch_bounds__(128) hadamard_fwd1024(const float* x, float* y, int k, const float* signs, int hd, int nk, int rep) {
+    __shared__ float s[1024];
+    const int i = threadIdx.x, lane = i & 31, b0 = blockIdx.x * 1024;
+    const size_t t = (size_t)blockIdx.y * k;
+    float v[8];
+#pragma unroll
+    for (int e = 0; e < 8; e++) {
+        const int f = b0 + 8 * i + e;
+        int src = f;
+        if (hd > 0) {
+            const int d = f % hd, r = (f / hd) % rep, n = f / (hd * rep);
+            src = d + hd * (n + nk * r);
+        }
+        v[e] = x[t + src] * signs[f];
+    }
+#pragma unroll
+    for (int h = 1; h < 8; h *= 2)
+#pragma unroll
+        for (int e = 0; e < 8; e++)
+            if (!(e & h)) { const float a = v[e], c = v[e + h]; v[e] = a + c; v[e + h] = a - c; }
+#pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+        const bool lo = !(lane & d);
+#pragma unroll
+        for (int e = 0; e < 8; e++) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[e], d);
+            v[e] = lo ? v[e] + o : o - v[e];
+        }
+    }
+#pragma unroll
+    for (int e = 0; e < 8; e++) s[8 * i + e] = v[e];
+    __syncthreads();
+#pragma unroll
+    for (int c2 = 0; c2 < 2; c2++) {
+        const int c = i + 128 * c2;
+        float w[4];
+#pragma unroll
+        for (int m = 0; m < 4; m++) w[m] = s[c + 256 * m];
+#pragma unroll
+        for (int h = 1; h < 4; h *= 2)
+#pragma unroll
+            for (int m = 0; m < 4; m++)
+                if (!(m & h)) { const float a = w[m], cc = w[m + h]; w[m] = a + cc; w[m + h] = a - cc; }
+#pragma unroll
+        for (int m = 0; m < 4; m++) y[t + b0 + c + 256 * m] = w[m] * rsqrtf(1024.0f);
+    }
+}
+
 // ---- int8 prefill GEMM (MXFP4, Q2_0: weights exact in int8), MMQ-style but with two-level x:
 // per token per 32, x = (254 qh + ql) * d / 254 with d = amax / 127 (qh = rint(x / d), ql the
 // residual in units of d / 254), ~16 bits against the block's amax (one level was 13x the f32
