@@ -43,3 +43,19 @@ fn gpu_decode_matches_oracle() {
     let m = GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
     common::greedy_floor_gate(&mut common::Decode(m), "greedy_qwen38.json", common::QWEN38_TIE, common::QWEN38_FLOOR_MEAN);
 }
+
+/// Speed probe (no gate): a 4096-token prefill, then 32 decode steps.
+/// Run under `nsys profile` to see where the time goes.
+#[test]
+#[ignore = "speed probe; needs the Qwen3.8-27B model file and a CUDA GPU"]
+fn speed_probe() {
+    use eomoe::qwen3moe::Engine;
+    // As `serve --ctx-size 8192 --parallel 1`: all free VRAM to the cache.
+    let mut m = GpuModel::with_seqs(Gguf::open(path()).unwrap(), 8192, usize::MAX >> 20, 1).unwrap();
+    let toks: Vec<u32> = (0..4096u32).map(|i| 1000 + (i * 7919) % 50000).collect();
+    m.forward_last(&toks[..64]);
+    m.truncate(0);
+    let t = std::time::Instant::now();
+    m.forward_last(&toks);
+    eprintln!("SPEED prefill {:.1} tok/s", toks.len() as f64 / t.elapsed().as_secs_f64());
+}

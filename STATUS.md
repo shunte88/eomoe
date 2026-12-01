@@ -1895,3 +1895,13 @@ BENCH (tools/bench.py, 5.2K-token prompt, 1 load x 3 runs, `--parallel 1 --cache
 | speed8 | 633.0 | 20.5 | 793.2 | 23.1 |
 
 eomoe still trails on Bonsai (prefill -20%, decode -11% at speed8). It is the one model where llama.cpp leads.
+
+## Plan: Phase 17 MTP speculative decoding (qwen35 nextn; 2026-12-01)
+Why: llama.cpp `--spec-type draft-mtp` takes Qwen3.8 decode 3.1 -> 7.3 tok/s (acceptance ~0.55-0.6, 3 drafts). Decode is weight-read bound (CPU FFNs), so verifying 4 rows costs about one.
+- MTP block = blk.{n_layer} (`nextn.eh_proj` [2e->e], `nextn.enorm/hnorm/shared_head_norm`, one gated full-attention layer + dense FFN; reuses `token_embd` and `output`). x = eh_proj([rms(emb(tok))*enorm | rms(h)*hnorm]); h = the main model's post-`output_norm` row of the previous position; logits = output(rms(out)*shared_head_norm). Drafts chain on the MTP's own h'. It has its own KV (one layer), kept in sync by a catch-up pass over every target batch (prefill too): token k+1 paired with target row k, first row from `pending_h`.
+- Load (qwen3moe.rs): `Weights.mtp: Option<..>` outside `layers` (n_layer stays block_count - nextn). GPU: resident dense FFN, one extra KV layer on the sequence's pages.
+- Verify: `forward_span(all_logits)` over [pending + drafts]; DeltaNet kernels (`ssm_conv`, `gated_delta`) take `persist`: verify does not write state. `delta_net` stashes each layer's projection rows (~13 MB at k=3); `accept(n)` replays conv + gated_delta over the first n with persist, sets n_past and `pending_h`. No snapshot. `checkpoint` saves `pending_h`.
+- Batcher: Engine `draft(k)` / `verify(toks)` / `accept(n)` (defaults: no spec). One job only (`--parallel 1`) at first. Sample-and-match through `emit` (keeps logit_bias, schema, think budget, EOG; exact target distribution).
+- Gates: P1 draft head: teacher-forced acceptance on greedy_qwen38 >= 0.45. P2 verify/accept/replay: greedy floor gate through a Spec engine + after verify(4)/accept(2) next logits within 0.002 of a plain run. P3 batcher unit test with a fake MTP engine: spec on == spec off. P4 bench (target Qwen3.8 decode 2.8 -> 6+).
+- Risks: CPU FFN with 4 rows may go compute-bound (dequant per token in cpu_moe `dot`); 3 drafts read the 1 GB output head (~10%); ~263 MB VRAM for MTP weights.
+- Also queued: int8 Q4_K GEMM (Qwen3.8 prefill 234 vs llama.cpp 320; gemm_q4_k/q6_k are 16.3 of 17.5 s GPU time). Needs per-sub-block x sums for the min term (d*sc*sum(q*x) - dmin*m*sum(x)).
