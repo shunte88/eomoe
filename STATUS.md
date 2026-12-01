@@ -714,7 +714,7 @@ Implementation:
 - ponytail: every candidate token re-parses the output from the start (O(len)). Add an incremental parser state if long structured outputs get slow.
 - Regression gates after the change (driver restored 2026-11-27): lib 24/24, and phase 3, 4, 5, 6, 7, 8 and 11 all pass.
 
-## Phase 11b coded, gate not yet run: RAM KV snapshots
+## Phase 11b: RAM KV snapshots (gate passed 2026-12-01, see the end of this file)
 
 - `Engine::kv_save`/`kv_restore` copy a sequence's GPU KV pages to and from host RAM.
 - `Batcher::ram_swap`/`ram_save` follow llama-server's prompt-cache rules (`update_cache`, `alloc`, `find_better`, `load`).
@@ -1950,3 +1950,10 @@ Why: llama.cpp `--spec-type draft-mtp` takes Qwen3.8 decode 3.1 -> 7.3 tok/s (ac
 - GPU time: Q2_0 matvecs 19.4 ms (`mm_q2_0_ids` FFN 12.2, `mm_q2_0` 7.2). They run at ~335 GB/s (gate_up 47 MB in 140 us, down 24 MB in 75 us, output 338 MB in 971 us) against the card's 448. Everything else (rmsnorm, gated_delta, hadamard x285, attention, ...) ~2.8 ms in ~1200 launches per step.
 - Tried: 8 rows per warp (Q2R 8, halving x's L2 reads per weight byte): 21.5 vs 21.2 tok/s, noise. Reverted.
 - Headroom: matvecs at ~400 GB/s would save ~3 ms; CUDA graphs / fusing the small kernels ~2-3 ms. llama.cpp's 43 ms step implies its GPU part is ~19-20 ms.
+
+## Phase 11b gate run (2026-12-01)
+
+Run once with the user's OK, prepared for a lockup (everything committed and pushed, memory written first, fenced 26G with no swap, heartbeat on, journal tags `START/END 11b #i`). The machine stayed up. The earlier lockups were the RAM at XMP with 4 DIMMs, not this test.
+- `kv_restore_round_trips_and_resumes` (was `..._bit_identical`): the first run failed "prefix restore diverges". A probe showed the restore is correct: a control with no save/restore differs between two identical runs by up to 0.015 (the expert path is not bit-invariant to expert-cache state; Coder-30B with a 1000 MiB cache), and one save/restore run came out exact. The gate now checks what a snapshot promises: the image re-saved after restore matches the original page for page (byte-exact), plus same greedy tokens and max |dlogit| < 0.1 against the hot sequence. PASS: whole image 0, 200-of-300 prefix 0.0007 (48 MiB image).
+- `ram_cache_restores_displaced_prompts` (`--parallel 1 --cache-ram 4096`): PASS. Cached-token counts match llama-server's rules on all 6 steps (A 0, B 0, A2 1314, A2_hot 1327, B2 449, A2_restored 1327). A2_restored prompt 33 ms against 1224 ms cold.
+- `--cache-ram` stays default 0 (llama-server defaults 8192 MiB); turning it on is a separate call. 11b remains outside the routine gate chain.

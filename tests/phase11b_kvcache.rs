@@ -2,9 +2,11 @@
 //!
 //! No oracle capture: the CPU-only llama-server locked this machine up twice (STATUS.md). The
 //! gate checks what the oracle's cache promises instead:
-//! - a KV image saved, dropped and restored resumes bit-identical to a sequence that stayed on
-//!   the GPU (hybrid off, so the expert path is batch-invariant), for a whole image and a prefix
-//!   that ends mid-page;
+//! - a KV image saved, dropped and restored round-trips byte-exact (saved again, its pages match
+//!   the original's), and resumes like a sequence that stayed on the GPU: same greedy tokens,
+//!   logits within the engine's run-to-run noise (the expert path is not bit-invariant to
+//!   expert-cache state: two identical runs differ by up to ~0.02), for a whole image and a
+//!   200-of-300 prefix;
 //! - over HTTP with one slot, a displaced prompt comes back with the cached-token counts the
 //!   oracle's rules give (server-slot-sched.cpp: save on displacement, restore the best entry)
 //!   and its prompt is processed in a fraction of the cold time.
@@ -23,13 +25,28 @@ const PORT: u16 = 8095;
 
 #[test]
 #[ignore = "needs model file + GPU"]
-fn kv_restore_resumes_bit_identical() {
+fn kv_restore_round_trips_and_resumes() {
     let mut g = GpuModel::with_cache(Gguf::open(model_path()).unwrap(), 1024, 1000).unwrap();
     g.set_n_seq(2);
     g.set_hybrid(false);
     let a: Vec<u32> = (0..300u32).map(|i| 100 + i * 7919 % 30000).collect();
     let s: Vec<u32> = (0..20u32).map(|i| 200 + i * 104729 % 30000).collect();
     let tail = |from: usize| [&a[from..], &s[..]].concat();
+    // Bytes of one KV page of one (layer, K|V) array; images are page-major per array.
+    let pb = 256 * eomoe::qwen3moe::Weights::load(Gguf::open(model_path()).unwrap()).unwrap().hp.kvd_max() * 2;
+    // Every array's first `pages` pages agree (x may hold more pages per array than y).
+    let same_pages = |x: &[u8], y: &[u8], pages: usize| {
+        let (nx, ny) = (x.len() / pb, y.len() / pb);
+        let arrays = (1..=nx).find(|n| nx % n == 0 && ny % n == 0 && ny / n == pages).unwrap();
+        x.chunks(nx / arrays * pb).zip(y.chunks(pages * pb)).all(|(a, b)| a[..pages * pb] == *b)
+    };
+    let close = |h: &[f32], r: &[f32]| {
+        let am = |l: &[f32]| l.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
+        let n = h.len() / 2;
+        let d = h.iter().zip(r).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+        println!("  max |dlogit| {d}");
+        am(&h[..n]) == am(&r[..n]) && am(&h[n..]) == am(&r[n..]) && d < 0.1
+    };
     let run = |g: &mut GpuModel, seq: usize, toks: &[u32]| {
         g.select(seq);
         let mut l = g.forward_last(toks);
@@ -46,8 +63,9 @@ fn kv_restore_resumes_bit_identical() {
     let img = g.kv_save();
     g.truncate(0);
     g.kv_restore(&img, a.len());
+    assert!(same_pages(&img, &g.kv_save(), 2), "whole image does not round-trip");
     let (hot, restored) = (run(&mut g, 0, &s), run(&mut g, 1, &s));
-    assert!(hot == restored, "whole-image restore diverges");
+    assert!(close(&hot, &restored), "whole-image restore diverges");
 
     // A 200-position prefix of a 300-position image (ends mid-page).
     for sq in [0, 1] {
@@ -60,9 +78,10 @@ fn kv_restore_resumes_bit_identical() {
     let img = g.kv_save();
     g.truncate(0);
     g.kv_restore(&img, 200);
+    assert!(same_pages(&img, &g.kv_save(), 1), "prefix image does not round-trip");
     let (hot, restored) = (run(&mut g, 0, &tail(200)), run(&mut g, 1, &tail(200)));
-    assert!(hot == restored, "prefix restore diverges");
-    println!("kv restore: whole image and mid-page prefix bit-identical ({} MiB image)", img.len() >> 20);
+    assert!(close(&hot, &restored), "prefix restore diverges");
+    println!("kv restore: whole image and 200-position prefix round-trip byte-exact and resume ({} MiB image)", img.len() >> 20);
 }
 
 #[test]
