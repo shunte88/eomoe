@@ -393,6 +393,35 @@ mod tests {
         assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "Q2_0: {got} vs {want}");
     }
 
+    /// Qwen3.8's dense FFN (Q4_K gate/up, Q6_K down, 5120 x 17408) on the CPU, 1 and 4 rows
+    /// (decode, MTP verify): GB/s against a plain read of the same bytes.
+    #[test]
+    #[ignore = "timing"]
+    fn bench_q4_k_dense_ffn() {
+        let (e, ff) = (5120, 17408);
+        let ws: Vec<[Vec<u8>; 3]> = (0..8u64).map(|k| [blocks(GgmlType::Q4_K, e * ff / 256, 3 * k + 1), blocks(GgmlType::Q4_K, e * ff / 256, 3 * k + 2), blocks(GgmlType::Q6_K, e * ff / 256, 3 * k + 3)]).collect();
+        let h: Vec<f32> = (0..4 * e).map(|i| ((i * 13 % 29) as f32 - 14.0) / 140.0).collect();
+        let mut out = vec![0f32; 4 * e];
+        let bytes: usize = ws[0].iter().map(|b| b.len()).sum();
+        for rows in [1usize, 4] {
+            let t0 = std::time::Instant::now();
+            for it in 0..24 {
+                let w = &ws[it % 8];
+                let job = ExpertJob { w: [&w[0], &w[1], &w[2]], ty: [GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::Q6_K], bias: None, rows: (0..rows).map(|r| (r, 1.0)).collect(), down_had: None };
+                moe(&[job], &h, e, ff, crate::qwen3moe::Glu::Silu, &mut out);
+            }
+            let us = t0.elapsed().as_micros() as f64 / 24.0;
+            println!("q4_k dense ffn x {rows} rows: {:.1} ms/layer, {:.1} GB/s", us / 1e3, bytes as f64 / us / 1e3);
+        }
+        let t0 = std::time::Instant::now();
+        let mut tot = 0u64;
+        for it in 0..24 {
+            tot += ws[it % 8].iter().map(|b| b.par_chunks(1 << 16).map(|c| c.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).fold(0u64, u64::wrapping_add)).reduce(|| 0, u64::wrapping_add)).fold(0, u64::wrapping_add);
+        }
+        let us = t0.elapsed().as_micros() as f64 / 24.0;
+        println!("read: {:.1} ms/layer, {:.1} GB/s ({tot})", us / 1e3, bytes as f64 / us / 1e3);
+    }
+
     /// Bonsai's dense FFN (Q2_0, 5120 x 17408) on the CPU, one token: GB/s against the ~27 GB/s read roof.
     #[test]
     #[ignore = "timing"]

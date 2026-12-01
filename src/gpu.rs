@@ -870,13 +870,21 @@ impl GpuModel {
             log::warn!("gpu: --cache-mib leaves {} MiB of VRAM free, under the {} MiB desktop headroom", (free - budget) >> 20, VRAM_RESERVE >> 20);
         }
         let frac = (budget as f64 / host_bytes as f64).min(1.0);
+        let cap: Vec<usize> = (0..layouts.len()).map(|gi| group_of.iter().filter(|&&x| x == gi).count() * hp.n_expert).collect();
+        // At least one cached ubatch's worth of distinct experts.
+        let min_slots = hp.n_expert.min(hp.n_expert_used * CACHE_MAX_BATCH);
+        let mut n_slots: Vec<usize> = cap.iter().map(|&c| ((frac * c as f64) as usize).max(min_slots)).collect();
+        // Spend what flooring left (a dense FFN's slot is a whole layer) on the least-covered group.
+        let used = |n: &[usize]| n.iter().zip(&layouts).map(|(n, l)| n * l.3).sum::<usize>();
+        while let Some(gi) = (0..layouts.len())
+            .filter(|&g| n_slots[g] < cap[g] && used(&n_slots) + layouts[g].3 <= budget)
+            .min_by(|&a, &b| (n_slots[a] as f64 / cap[a] as f64).total_cmp(&(n_slots[b] as f64 / cap[b] as f64)))
+        {
+            n_slots[gi] += 1;
+        }
         let mut groups = vec![];
-        for (gi, lay) in layouts.iter().enumerate() {
-            let n_layers = group_of.iter().filter(|&&x| x == gi).count();
-            // At least one cached ubatch's worth of distinct experts.
-            let min_slots = hp.n_expert.min(hp.n_expert_used * CACHE_MAX_BATCH);
-            let n_slots = ((frac * (n_layers * hp.n_expert) as f64) as usize).max(min_slots);
-            groups.push(Group { cache: ExpertCache::new(hp.n_layer, hp.n_expert, n_slots), bank: alloc(n_slots * lay.3)?, slot_bytes: lay.3 });
+        for (lay, &n) in layouts.iter().zip(&n_slots) {
+            groups.push(Group { cache: ExpertCache::new(hp.n_layer, hp.n_expert, n), bank: alloc(n * lay.3)?, slot_bytes: lay.3 });
         }
         log::info!(
             "gpu: dense weights {} MiB, expert cache {} MiB ({:?} slots per group), total {} MiB, {} MiB was free for the cache (n_ctx {n_ctx}, batch {b})",
