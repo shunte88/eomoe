@@ -36,8 +36,9 @@ const GEMM_TI: usize = 64;
 
 /// The int8 GEMMs' dynamic shared memory for nt tokens per tile and kb sub-blocks of 32 per
 /// step (kernels/eomoe.cu G8_SMEM).
-const fn g8_smem(nt: usize, kb: usize) -> usize {
-    8 * ((128 + 2 * nt) * (8 * kb + 4) + 5 * 128 + 128 + nt)
+/// eomoe.cu's G8_SMEM (G8_SMEM_L1 when l1).
+const fn g8_smem(nt: usize, kb: usize, l1: bool) -> usize {
+    if l1 { 8 * ((128 + nt) * (8 * kb + 4) + kb * nt + 5 * 128 + 128) } else { 8 * ((128 + 2 * nt) * (8 * kb + 4) + 5 * 128 + 128 + nt) }
 }
 
 /// The int8 GEMMs' sub-blocks of 32 per step (GEMM_I8's KB).
@@ -539,8 +540,8 @@ impl GpuModel {
             sigmoid_dot_scale: f("sigmoid_dot_scale")?,
         };
         // Past the 48 KB static default: the int8 GEMMs' double-buffered tiles.
-        for (f, nt, ty) in [(&k.gemm8_q2_0, GEMM_T, GgmlType::Q2_0), (&k.gemm8_q2_0_l1, GEMM_T, GgmlType::Q2_0), (&k.gemm8_q2_0_ids, GEMM_TI, GgmlType::Q2_0), (&k.gemm8_mxfp4, GEMM_T, GgmlType::MXFP4), (&k.gemm8_mxfp4_ids, GEMM_TI, GgmlType::MXFP4)] {
-            f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, g8_smem(nt, g8_kb(ty)) as i32).map_err(|e| format!("gemm8 shared memory: {e}"))?;
+        for (f, nt, ty, l1) in [(&k.gemm8_q2_0, GEMM_T, GgmlType::Q2_0, false), (&k.gemm8_q2_0_l1, GEMM_T, GgmlType::Q2_0, true), (&k.gemm8_q2_0_ids, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_mxfp4, GEMM_T, GgmlType::MXFP4, false), (&k.gemm8_mxfp4_ids, GEMM_TI, GgmlType::MXFP4, false)] {
+            f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, g8_smem(nt, g8_kb(ty), l1) as i32).map_err(|e| format!("gemm8 shared memory: {e}"))?;
         }
 
         let bufs = std::cell::RefCell::new(vec![]);
@@ -935,6 +936,7 @@ impl GpuModel {
 
     /// `mm`; l1: Q2_0's GEMM takes x at one level (gemm8_q2_0_l1), faster and coarser.
     fn mm_l1(&self, m: &Mat, x: Ptr, y: Ptr, ntok: usize, l1: bool) {
+        let l1 = l1 && m.ty == GgmlType::Q2_0;  // other types have no L1 kernel (nor its smaller smem)
         // Quantized kernels: one warp per row, MM_ROWS (= 4) rows per block; tiles of 8 tokens
         // (prefill) or one token (decode) per grid row.
         let x = match m.had {
@@ -977,7 +979,7 @@ impl GpuModel {
         let bs = if ntok >= GEMM_MIN { 256 } else { 128 }; // gemm_*: 256 threads
         let g8 = ntok >= GEMM_MIN && matches!(m.ty, GgmlType::Q2_0 | GgmlType::MXFP4);
         let x = if g8 { self.quant_x8(x, m.k, ntok, if l1 { 1 } else { g8_kb(m.ty) }) } else { x };
-        let smem = if g8 { g8_smem(GEMM_T, g8_kb(m.ty)) } else { 0 };
+        let smem = if g8 { g8_smem(GEMM_T, g8_kb(m.ty), l1) } else { 0 };
         launch!(self, f, (gx as u32, gy as u32, 1), bs, smem, [p, rb, k, x, y, n, ti]);
     }
 
@@ -1022,7 +1024,7 @@ impl GpuModel {
         };
         let g8 = per_expert >= GEMM_MIN && matches!(ty, GgmlType::Q2_0 | GgmlType::MXFP4);
         let x = if g8 { self.quant_x8(x, k, ntok, g8_kb(ty)) } else { x };
-        let smem = if g8 { g8_smem(GEMM_TI, g8_kb(ty)) } else { 0 };
+        let smem = if g8 { g8_smem(GEMM_TI, g8_kb(ty), false) } else { 0 };
         let (rb, k, n, ti) = (row_bytes as u64, k as i32, n_rows as i32, ntok as i32);
         launch!(self, f, (gx as u32, gy as u32, 1), 128, smem, [wp, off, rb, k, x, y, n, ti]);
     }

@@ -909,6 +909,8 @@ __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_all;" ::
 // KS = 8 KB + 4 words: KB sub-blocks of 8 + 4 pad keeps the ldmatrix rows conflict free.
 #define G8_KSB(KB) (8 * (KB) + 4)
 #define G8_SMEM(NT, KB) (2 * 4 * ((GB_R + 2 * (NT)) * G8_KSB(KB) + 5 * GB_R + GB_R + (NT)))
+// L1: xr holds only the x scales [2][KB][NT] and there is no xd, so two blocks fit an SM.
+#define G8_SMEM_L1(NT, KB) (2 * 4 * ((GB_R + (NT)) * G8_KSB(KB) + (KB) * (NT) + 5 * GB_R + GB_R))
 // A step covers KB sub-blocks of 32 (one weight block of BLK when KB = 2: both halves share the
 // window and scale, and the x scale is per 32 KB, quant_x8's qb). Step j + 1's weights (cp.async
 // raw words, decoded a step later) and x (cp.async) fill one buffer while step j's mmas read the
@@ -921,9 +923,9 @@ __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long lon
     uint32_t (*wq)[KS] = (uint32_t (*)[KS])sm;
     uint32_t (*xq)[KS] = wq + 2 * GB_R;
     uint32_t (*xr)[KS] = xq + 2 * NT;
-    uint32_t (*wraw)[5] = (uint32_t (*)[5])(xr + 2 * NT);
+    uint32_t (*wraw)[5] = (uint32_t (*)[5])((uint32_t*)xr + (L1 ? 2 * KB * NT : 2 * NT * KS));
     float* wsc = (float*)(wraw + 2 * GB_R);
-    float* xd = wsc + 2 * GB_R;
+    float* xd = wsc + 2 * GB_R;  // not under L1
     const int tid = threadIdx.x, lane = tid & 31, wr = ((tid >> 5) & 3) * 32, tn = (tid >> 7) * (NT / WN);
     const int g = lane >> 2, tq = lane & 3;
         const bool wme = WN == 1 || tid < GB_R, wrole = wme && r0 + (tid & 127) < n_rows;
@@ -1012,8 +1014,6 @@ __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long lon
 #pragma unroll
                 for (int kk = 0; kk < KB; kk++) ldsm4(bx[kk], lane < 16 ? &xq[t][8 * kk + l8 * 4] : &xr[t][8 * kk + l8 * 4]);
             }
-            const int tc = c * NT + tn + 8 * n + 2 * tq;
-            const float d0 = xd[tc], d1 = xd[tc + 1];
             if constexpr (L1) {
                 const float* xl = (const float*)xr + c * KB * NT + tn + 8 * n + 2 * tq;
                 const float a0 = 254.0f * xl[0], a1 = 254.0f * xl[1], b0 = 254.0f * xl[NT], b1 = 254.0f * xl[NT + 1];
@@ -1029,6 +1029,8 @@ __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long lon
                 }
                 continue;
             }
+            const int tc = c * NT + tn + 8 * n + 2 * tq;
+            const float d0 = xd[tc], d1 = xd[tc + 1];
 #pragma unroll
             for (int m = 0; m < 2; m++) {
                 int p[4] = {0, 0, 0, 0};
