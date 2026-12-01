@@ -1865,8 +1865,9 @@ extern "C" __global__ void moe_combine(float* x, const float* d, const int* off,
 // Causal depthwise conv + SiLU over n tokens of one sequence. in: n rows `in_stride` apart (the
 // first ch floats of each are the raw qkv); state: the previous kc - 1 raw rows, [k][ch]; w: [ch][kc].
 // out: n x ch. grid ch / 256, block 256, one channel per thread.
+// persist 0: leave the state as it was (MTP verify rows, replayed once accepted).
 extern "C" __global__ void ssm_conv(float* out, const float* in, int in_stride, float* state,
-                                    const float* w, int ch, int n, int kc) {
+                                    const float* w, int ch, int n, int kc, int persist) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
     float hist[8], wc[8];
@@ -1880,7 +1881,8 @@ extern "C" __global__ void ssm_conv(float* out, const float* in, int in_stride, 
         for (int k = 0; k < kc - 2; k++) hist[k] = hist[k + 1];
         hist[kc - 2] = x;
     }
-    for (int k = 0; k < kc - 1; k++) state[k * ch + c] = hist[k];
+    if (persist)
+        for (int k = 0; k < kc - 1; k++) state[k * ch + c] = hist[k];
 }
 
 // x / sqrt(sum x^2 + eps) of the first `heads` d-wide pieces of rows `stride` apart.
@@ -1902,7 +1904,7 @@ extern "C" __global__ void l2norm_heads(float* x, int stride, int heads, int d, 
 #define GD_R 8
 extern "C" __global__ void gated_delta(const float* c, int ch, const float* dn, int dn_stride,
                                        int beta_off, int alpha_off, const float* dt, const float* a,
-                                       float* state, float* out, int out_stride, int nk, int nv, int n, int rep) {
+                                       float* state, float* out, int out_stride, int nk, int nv, int n, int rep, int persist) {
     const int lane = threadIdx.x & 31, j0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * GD_R, h = blockIdx.y, kh = rep ? h / rep : h % nk;
     float* rows = state + ((size_t)h * 128 + j0) * 128;
     float m[GD_R][4];
@@ -1963,6 +1965,7 @@ extern "C" __global__ void gated_delta(const float* c, int ch, const float* dn, 
             out[(size_t)t * out_stride + h * 128 + j0 + lane] = ol * 0.08838834764831845f;  // 1/sqrt(128)
         }
     }
+    if (!persist) return;
 #pragma unroll
     for (int r = 0; r < GD_R; r++)
 #pragma unroll

@@ -90,3 +90,74 @@ fn gpu_mtp_drafts_the_greedy_tokens() {
     eprintln!("MTP accept {hit}/{n} = {:.3}", hit as f64 / n as f64);
     assert!(hit as f64 >= 0.45 * n as f64, "MTP acceptance {hit}/{n} below 0.45");
 }
+
+/// Phase 17 P2: greedy speculative decoding (3 MTP drafts, verify, accept) emits the oracle's
+/// greedy tokens (a flip only where the oracle's top two are within the tie margin).
+#[test]
+#[ignore = "needs the Qwen3.8-27B model file and a CUDA GPU"]
+fn gpu_spec_decode_matches_oracle() {
+    use eomoe::qwen3moe::Engine;
+    let mut m = GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
+    let nv = m.n_vocab();
+    let top = |l: &[f32]| (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as u32;
+    let (mut steps, mut emitted) = (0, 0);
+    for (ci, case) in golden("greedy_qwen38.json").as_array().unwrap().iter().enumerate() {
+        let prompt: Vec<u32> = serde_json::from_value(case["prompt_tokens"].clone()).unwrap();
+        let gen: Vec<u32> = serde_json::from_value(case["tokens"].clone()).unwrap();
+        m.reset();
+        let mut t = top(&m.forward_last(&prompt));
+        let mut out = vec![t];
+        while out.len() < gen.len() {
+            let toks = [vec![t], m.draft(t, 3)].concat();
+            assert!(toks.len() > 1, "no drafts");
+            let lg = m.verify(&toks);
+            let mut n = 0;
+            t = loop {
+                let y = top(&lg[n * nv..][..nv]);
+                out.push(y);
+                n += 1;
+                if n == toks.len() || y != toks[n] {
+                    break y;
+                }
+            };
+            m.accept(n);
+            steps += 1;
+        }
+        emitted += out.len() - 1;
+        for (k, (&o, &g)) in out.iter().zip(&gen).enumerate() {
+            if o != g {
+                let tl = &case["probs"][k]["top_logprobs"];
+                let margin = tl[0]["logprob"].as_f64().unwrap() - tl[1]["logprob"].as_f64().unwrap();
+                assert!(margin < common::QWEN38_TIE as f64, "case {ci} step {k}: {o} vs oracle {g} (margin {margin:.3})");
+                break;
+            }
+        }
+    }
+    eprintln!("SPEC {emitted} tokens in {steps} verify steps = {:.2} per step", emitted as f64 / steps as f64);
+}
+
+/// Speed probe (no gate): a plain decode step vs a speculative one's parts.
+#[test]
+#[ignore = "speed probe; needs the Qwen3.8-27B model file and a CUDA GPU"]
+fn spec_probe() {
+    use eomoe::qwen3moe::Engine;
+    let mut m = GpuModel::with_seqs(Gguf::open(path()).unwrap(), 8192, usize::MAX >> 20, 1).unwrap();
+    let toks: Vec<u32> = (0..512u32).map(|i| 1000 + (i * 7919) % 50000).collect();
+    m.forward_last(&toks);
+    let el = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+    for _ in 0..4 {
+        let t = std::time::Instant::now();
+        m.forward_last(&[1234]);
+        let plain = el(t);
+        let t = std::time::Instant::now();
+        let d = m.draft(1234, 3);
+        let dr = el(t);
+        let t = std::time::Instant::now();
+        let v = [vec![1234], d].concat();
+        m.verify(&v);
+        let ve = el(t);
+        let t = std::time::Instant::now();
+        m.accept(v.len());
+        eprintln!("SPEC ms: plain {plain:.0}, draft {dr:.0}, verify({}) {ve:.0}, accept {:.1}", v.len(), el(t));
+    }
+}

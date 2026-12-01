@@ -65,11 +65,12 @@ fn moe_in_pool(jobs: &[ExpertJob], h: &[f32], e: usize, ff: usize, act: crate::q
         for (k, ov) in o.chunks_mut(n).enumerate() {
             let i = i0 + k;
             let (gr, ur) = (&j.w[0][i * rg..(i + 1) * rg], &j.w[1][i * ru..(i + 1) * ru]);
+            let xs: Vec<&[f32]> = j.rows.iter().map(|r| &h[r.0 * e..(r.0 + 1) * e]).collect();
+            let (mut g, mut u) = (vec![0f32; n], vec![0f32; n]);
+            dots(j.ty[0], gr, &xs, &mut g);
+            dots(j.ty[1], ur, &xs, &mut u);
             for (t, v) in ov.iter_mut().enumerate() {
-                let x = &h[j.rows[t].0 * e..(j.rows[t].0 + 1) * e];
-                let g = dot(j.ty[0], gr, x) + bias(j.bias.map(|b| b[0]), i);
-                let u = dot(j.ty[1], ur, x) + bias(j.bias.map(|b| b[1]), i);
-                *v = crate::qwen3moe::glu(act, g, u);
+                *v = crate::qwen3moe::glu(act, g[t] + bias(j.bias.map(|b| b[0]), i), u[t] + bias(j.bias.map(|b| b[1]), i));
             }
         }
     });
@@ -105,10 +106,11 @@ fn moe_in_pool(jobs: &[ExpertJob], h: &[f32], e: usize, ff: usize, act: crate::q
         let j = &jobs[ji];
         let n = j.rows.len();
         let rb = j.w[2].len() / e;
+        let xs: Vec<&[f32]> = acts[ji].chunks(ff).collect();
         for (i, ov) in o.chunks_mut(n).enumerate() {
-            let row = &j.w[2][(r0 + i) * rb..(r0 + i + 1) * rb];
-            for (t, v) in ov.iter_mut().enumerate() {
-                *v = dot(j.ty[2], row, &acts[ji][t * ff..(t + 1) * ff]) + bias(j.bias.map(|b| b[2]), r0 + i);
+            dots(j.ty[2], &j.w[2][(r0 + i) * rb..(r0 + i + 1) * rb], &xs, ov);
+            for v in ov.iter_mut() {
+                *v += bias(j.bias.map(|b| b[2]), r0 + i);
             }
         }
     });
@@ -137,6 +139,30 @@ pub fn dot(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
     let mut w = vec![0f32; x.len()];
     dequant_row(ty, row, &mut w);
     crate::quant::dot(&w, x)
+}
+
+/// `out[t] = dot(row, xs[t])`, decoding each weight block once for up to 4 rows.
+pub fn dots(ty: GgmlType, row: &[u8], xs: &[&[f32]], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if xs.len() > 1 && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K) && std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        for (x, o) in xs.chunks(4).zip(out.chunks_mut(4)) {
+            unsafe {
+                match (ty, x.len()) {
+                    (GgmlType::Q4_K, 4) => avx2::dot_q4_k_n::<4>(row, x, o),
+                    (GgmlType::Q4_K, 3) => avx2::dot_q4_k_n::<3>(row, x, o),
+                    (GgmlType::Q4_K, 2) => avx2::dot_q4_k_n::<2>(row, x, o),
+                    (GgmlType::Q6_K, 4) => avx2::dot_q6_k_n::<4>(row, x, o),
+                    (GgmlType::Q6_K, 3) => avx2::dot_q6_k_n::<3>(row, x, o),
+                    (GgmlType::Q6_K, 2) => avx2::dot_q6_k_n::<2>(row, x, o),
+                    _ => o[0] = dot(ty, row, x[0]),
+                }
+            }
+        }
+        return;
+    }
+    for (x, o) in xs.iter().zip(out) {
+        *o = dot(ty, row, x);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -211,6 +237,70 @@ mod avx2 {
         hsum(acc)
     }
 
+    /// Q4_K against N rows: each 8-weight group is dequantized once (w = d*s*q - dmin*m) and FMA'd into every row.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_q4_k_n<const N: usize>(row: &[u8], x: &[&[f32]], out: &mut [f32]) {
+        let mut acc = [_mm256_setzero_ps(); N];
+        let m4 = _mm256_set1_epi32(0xF);
+        for (sb, b) in row.as_chunks::<144>().0.iter().enumerate() {
+            let (d, dmin) = (f16(b, 0), f16(b, 2));
+            let (sc, qs) = (&b[4..16], &b[16..144]);
+            for j in 0..4 {
+                let (s1, m1) = crate::quant::scale_min_k4(2 * j, sc);
+                let (s2, m2) = crate::quant::scale_min_k4(2 * j + 1, sc);
+                let (a1, b1) = (_mm256_set1_ps(d * s1 as f32), _mm256_set1_ps(dmin * m1 as f32));
+                let (a2, b2) = (_mm256_set1_ps(d * s2 as f32), _mm256_set1_ps(dmin * m2 as f32));
+                for g in 0..4 {
+                    let v = u8x8(qs.as_ptr().add(32 * j + 8 * g));
+                    let wl = _mm256_fmsub_ps(_mm256_cvtepi32_ps(_mm256_and_si256(v, m4)), a1, b1);
+                    let wh = _mm256_fmsub_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(v, 4)), a2, b2);
+                    let o = sb * 256 + 64 * j + 8 * g;
+                    for t in 0..N {
+                        let xp = x[t].as_ptr().add(o);
+                        acc[t] = _mm256_fmadd_ps(wl, _mm256_loadu_ps(xp), acc[t]);
+                        acc[t] = _mm256_fmadd_ps(wh, _mm256_loadu_ps(xp.add(32)), acc[t]);
+                    }
+                }
+            }
+        }
+        for t in 0..N {
+            out[t] = hsum(acc[t]);
+        }
+    }
+
+    /// Q6_K against N rows, each weight group dequantized once.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_q6_k_n<const N: usize>(row: &[u8], x: &[&[f32]], out: &mut [f32]) {
+        let mut acc = [_mm256_setzero_ps(); N];
+        let (m4, m3, k32) = (_mm256_set1_epi32(0xF), _mm256_set1_epi32(3), _mm256_set1_epi32(32));
+        for (sb, b) in row.as_chunks::<210>().0.iter().enumerate() {
+            let d = f16(b, 208);
+            for n in 0..2 {
+                let (ql, qh, sc) = (b.as_ptr().add(64 * n), b.as_ptr().add(128 + 32 * n), &b[192 + 8 * n..200 + 8 * n]);
+                for l in (0..32).step_by(8) {
+                    let is = l / 16;
+                    let (a, c, h) = (u8x8(ql.add(l)), u8x8(ql.add(l + 32)), u8x8(qh.add(l)));
+                    let q = [
+                        _mm256_or_si256(_mm256_and_si256(a, m4), _mm256_slli_epi32(_mm256_and_si256(h, m3), 4)),
+                        _mm256_or_si256(_mm256_and_si256(c, m4), _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(h, 2), m3), 4)),
+                        _mm256_or_si256(_mm256_srli_epi32(a, 4), _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(h, 4), m3), 4)),
+                        _mm256_or_si256(_mm256_srli_epi32(c, 4), _mm256_slli_epi32(_mm256_srli_epi32(h, 6), 4)),
+                    ];
+                    for (k, qk) in q.iter().enumerate() {
+                        let w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(*qk, k32)), _mm256_set1_ps(d * (sc[is + 2 * k] as i8) as f32));
+                        let o = sb * 256 + 128 * n + l + 32 * k;
+                        for t in 0..N {
+                            acc[t] = _mm256_fmadd_ps(w, _mm256_loadu_ps(x[t].as_ptr().add(o)), acc[t]);
+                        }
+                    }
+                }
+            }
+        }
+        for t in 0..N {
+            out[t] = hsum(acc[t]);
+        }
+    }
+
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot_q6_k(row: &[u8], x: &[f32]) -> f32 {
         let mut acc = _mm256_setzero_ps();
@@ -278,6 +368,20 @@ mod tests {
             let want: f64 = w.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
             let got = dot(ty, &row, &x) as f64;
             assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{ty:?}: {got} vs {want}");
+        }
+        // Multi-row dots agree with the single-row ones for 1..=5 rows.
+        for ty in [GgmlType::Q4_K, GgmlType::Q6_K] {
+            let row = blocks(ty, 8, 11);
+            let xr: Vec<Vec<f32>> = (0..5).map(|t| (0..2048).map(|i| ((i * 37 + t * 11) % 101) as f32 / 50.0 - 1.0).collect()).collect();
+            for n in 1..=5 {
+                let xs: Vec<&[f32]> = xr[..n].iter().map(|v| v.as_slice()).collect();
+                let mut got = vec![0f32; n];
+                dots(ty, &row, &xs, &mut got);
+                for (t, g) in got.iter().enumerate() {
+                    let want = dot(ty, &row, xs[t]);
+                    assert!((g - want).abs() <= 1e-4 * want.abs().max(1.0), "{ty:?} n={n} t={t}: {g} vs {want}");
+                }
+            }
         }
         // Q2_0: 32 blocks of f16 d + 16 code bytes.
         let row: Vec<u8> = (0..32).flat_map(|b| half::f16::from_f32(0.01 * (b + 1) as f32).to_le_bytes().into_iter().chain((0..16).map(move |i| (b * 16 + i) as u8 * 37))).collect();

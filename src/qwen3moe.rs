@@ -59,6 +59,20 @@ pub trait Engine {
     fn kv_restore(&mut self, _data: &[u8], _n: usize) {
         unimplemented!("kv_restore without kv_save")
     }
+    /// Speculative decoding (MTP): up to `k` greedy draft tokens to follow `tok` (sampled, not
+    /// yet forwarded) in the selected sequence. Empty: no drafts.
+    fn draft(&mut self, _tok: u32, _k: usize) -> Vec<u32> {
+        vec![]
+    }
+    /// Forward `toks` (a sampled token, then its drafts) for verification: every row's logits.
+    /// Commit with `accept` before anything else runs on the engine.
+    fn verify(&mut self, _toks: &[u32]) -> Vec<f32> {
+        unimplemented!("verify without draft")
+    }
+    /// Keep the first `n` (>= 1) rows of the last `verify`, drop the rest.
+    fn accept(&mut self, _n: usize) {
+        unimplemented!("accept without draft")
+    }
     fn forward(&mut self, tokens: &[u32]) -> Vec<f32>;
     /// Logits of the last token only: prefill without T x n_vocab logits.
     fn forward_last(&mut self, tokens: &[u32]) -> Vec<f32> {

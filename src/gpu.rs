@@ -64,6 +64,8 @@ fn logit_rows(hp: &Hparams) -> usize {
 }
 /// KV positions per page (kernels/eomoe.cu KV_PAGE). Sequences take pages from one shared pool.
 const KV_PAGE: usize = 256;
+/// Most rows one MTP `verify` takes (the token and its drafts).
+const SPEC_ROWS: usize = 8;
 /// Hybrid: the fraction of a layer's cache misses uploaded and run on the GPU; the rest run on
 /// the CPU meanwhile. ~0.2 ms to upload an expert vs ~0.15 ms on the CPU (4 decode rows).
 const ADMIT_NUM: usize = 1;
@@ -321,6 +323,12 @@ pub struct GpuModel {
     mtp: Option<DMtp>,
     /// MTP models: the normed final rows of the last forward's logit rows (the MTP's h input).
     pub h_rows: Vec<f32>,
+    /// MTP verify: running one (DeltaNet state not advanced, projections into `stash`), its
+    /// first position, every row's normed h.
+    verifying: bool,
+    stash: Ptr,
+    spec_p: usize,
+    spec_h: Vec<f32>,
     out_norm: Ptr,
     output: Mat,
     /// YaRN cos/sin scale.
@@ -428,7 +436,10 @@ struct SeqKv {
     pages: Vec<i32>,
     /// Recurrent models: (position, state) saved by `checkpoint`, oldest first, at most CKPTS.
     // ponytail: pageable host copy (~tens of MB, sync); pinned + async if the copy shows up.
-    ckpt: Vec<(usize, Vec<u8>)>,
+    /// (position, state, MTP pending h) per checkpoint.
+    ckpt: Vec<(usize, Vec<u8>, Option<Vec<f32>>)>,
+    /// MTP: the normed final row of the last position, not yet paired with its next token.
+    pend_h: Option<Vec<f32>>,
 }
 
 const F: usize = std::mem::size_of::<f32>();
@@ -770,6 +781,11 @@ impl GpuModel {
         // Recurrent state for n_seq sequences, taken before the expert cache claims the rest of
         // VRAM (a 27B's is 157 MiB per sequence). More allocate in set_n_seq and may not fit.
         let rs = if n_delta > 0 { (0..n_seq).map(|_| alloc(n_delta * rs_layer * F)).collect::<Result<_, _>>()? } else { vec![] };
+        // MTP verify: every DeltaNet layer's projection rows, replayed by `accept`.
+        let stash = match &hp.qwen35 {
+            Some(q) if w.mtp.is_some() && n_delta > 0 => alloc(n_delta * SPEC_ROWS * dn_width(q) * F)?,
+            _ => 0,
+        };
         let n_pool = (0..is_delta.len()).filter(|&i| kind(i) == (false, false)).count();
         let kv = alloc(n_pool * kv_arrays(hp) * n_ctx * kv_row * H)?;
         let pt = alloc(MAX_SEQ * (n_ctx / KV_PAGE) * 4)?;
@@ -873,6 +889,10 @@ impl GpuModel {
             layers,
             mtp,
             h_rows: vec![],
+            verifying: false,
+            stash,
+            spec_p: 0,
+            spec_h: vec![],
             out_norm,
             output,
             rope_mscale: w.hp.rope_yarn.as_ref().map_or(1.0, |y| y.1),
@@ -1219,13 +1239,36 @@ impl GpuModel {
 
     /// qwen35 Gated DeltaNet over one ubatch of `tc` rows of h (pieces as in forward_span), each
     /// piece continuing its sequence's conv and ssm state. Returns the ssm_out input (s.attn).
-    fn delta_net(&self, a: &DAttn, di: usize, h: Ptr, tc: usize, ps: &[(usize, usize, usize, usize)]) -> Ptr {
-        let DAttn::Delta { w, dt, a, conv, norm } = a else { unreachable!() };
+    /// DeltaNet layer `di`'s conv, L2 norms and gated delta rule over `n` projection rows at `dnr`
+    /// of sequence `sq` (conv rows at row `r0` of the scratch), output rows to `out`; `persist`:
+    /// advance the sequence's state.
+    #[allow(clippy::too_many_arguments)]
+    fn delta_scan(&self, a: &DAttn, di: usize, sq: usize, dnr: Ptr, r0: usize, n: usize, out: Ptr, persist: bool) {
+        let DAttn::Delta { dt, a, conv, .. } = a else { unreachable!() };
         let (hp, s) = (&self.w.hp, self.s);
         let q = hp.qwen35.as_ref().unwrap();
         let (wd, vd) = (dn_width(q), q.nv * q.dk);
         let ch = 2 * q.nk * q.dk + vd;
         let cv = s.dn + (self.max_batch * wd.max(3 * hp.n_head * hp.head_dim) * F) as u64;
+        let (wdi, chi, kc, dk, nki, nvi, vdi) = (wd as i32, ch as i32, q.d_conv as i32, q.dk as i32, q.nk as i32, q.nv as i32, vd as i32);
+        let (boff, aoff) = ((ch + vd) as i32, (ch + vd + q.nv) as i32);
+        let (dt, a, conv, pi) = (*dt, *a, *conv, persist as i32);
+        let cst = self.rs[sq] + (di * self.rs_layer * F) as u64;
+        let sst = cst + ((q.d_conv - 1) * ch * F) as u64;
+        let c = cv + (r0 * ch * F) as u64;
+        let (ni, rep) = (n as i32, if q.grouped { (q.nv / q.nk) as i32 } else { 0 });
+        launch!(self, self.k.ssm_conv, (ch.div_ceil(256) as u32, 1, 1), 256, [c, dnr, wdi, cst, conv, chi, ni, kc, pi]);
+        let (qk_heads, l2eps) = ((2 * q.nk) as i32, hp.eps);
+        launch!(self, self.k.l2norm_heads, ((n * 2 * q.nk) as u32, 1, 1), q.dk as u32, [c, chi, qk_heads, dk, l2eps]);
+        launch!(self, self.k.gated_delta, ((q.dk / 32) as u32, q.nv as u32, 1), 128, [c, chi, dnr, wdi, boff, aoff, dt, a, sst, out, vdi, nki, nvi, ni, rep, pi]);
+    }
+
+    fn delta_net(&self, a: &DAttn, di: usize, h: Ptr, tc: usize, ps: &[(usize, usize, usize, usize)]) -> Ptr {
+        let DAttn::Delta { w, norm, .. } = a else { unreachable!() };
+        let (hp, s) = (&self.w.hp, self.s);
+        let q = hp.qwen35.as_ref().unwrap();
+        let (wd, vd) = (dn_width(q), q.nv * q.dk);
+        let ch = 2 * q.nk * q.dk + vd;
         if let [w] = &w[..] {
             self.mm(w, h, s.dn, tc);
         } else {
@@ -1242,19 +1285,18 @@ impl GpuModel {
                 col += w.n_rows;
             }
         }
-        let (wdi, chi, kc, dk, eps, nki, nvi, vdi) = (wd as i32, ch as i32, q.d_conv as i32, q.dk as i32, hp.eps, q.nk as i32, q.nv as i32, vd as i32);
-        let (boff, aoff) = ((ch + vd) as i32, (ch + vd + q.nv) as i32);
-        let (dt, a, conv, norm) = (*dt, *a, *conv, *norm);
-        for &(sq, r0, n, _) in ps {
-            let cst = self.rs[sq] + (di * self.rs_layer * F) as u64;
-            let sst = cst + ((q.d_conv - 1) * ch * F) as u64;
-            let (dnr, c, out) = (s.dn + (r0 * wd * F) as u64, cv + (r0 * ch * F) as u64, s.attn + (r0 * vd * F) as u64);
-            let (ni, rep) = (n as i32, if q.grouped { (q.nv / q.nk) as i32 } else { 0 });
-            launch!(self, self.k.ssm_conv, (ch.div_ceil(256) as u32, 1, 1), 256, [c, dnr, wdi, cst, conv, chi, ni, kc]);
-            let (qk_heads, l2eps) = ((2 * q.nk) as i32, hp.eps);
-            launch!(self, self.k.l2norm_heads, ((n * 2 * q.nk) as u32, 1, 1), q.dk as u32, [c, chi, qk_heads, dk, l2eps]);
-            launch!(self, self.k.gated_delta, ((q.dk / 32) as u32, q.nv as u32, 1), 128, [c, chi, dnr, wdi, boff, aoff, dt, a, sst, out, vdi, nki, nvi, ni, rep]);
+        if self.verifying {
+            // MTP verify: keep the projections to replay the accepted rows (`accept`).
+            assert!(tc <= SPEC_ROWS, "verify: at most {SPEC_ROWS} rows");
+            let dst = self.stash + (di * SPEC_ROWS * wd * F) as u64;
+            unsafe { result::memcpy_dtod_async(dst, s.dn, tc * wd * F, self.stream.cu_stream()) }.expect("dtod");
         }
+        for &(sq, r0, n, _) in ps {
+            let (dnr, out) = (s.dn + (r0 * wd * F) as u64, s.attn + (r0 * vd * F) as u64);
+            self.delta_scan(a, di, sq, dnr, r0, n, out, !self.verifying);
+        }
+        let (wdi, dk, eps, nvi) = (wd as i32, q.dk as i32, hp.eps, q.nv as i32);
+        let norm = *norm;
         let (attn, z) = (s.attn, s.dn + (ch * F) as u64);
         launch!(self, self.k.gated_rmsnorm, ((tc * q.nv) as u32, 1, 1), q.dk as u32, [attn, z, wdi, norm, nvi, dk, eps]);
         s.attn
@@ -1787,6 +1829,9 @@ impl GpuModel {
             *(if mtp.is_some() { &mut q.mtp_past } else { &mut q.n_past }) += toks.len();
         }
 
+        if mtp.is_some() && !all_logits {
+            return vec![]; // MTP catch-up: KV only
+        }
         // Logit rows: all, or each segment's last, in runs of consecutive rows.
         let want: Vec<usize> = if all_logits {
             (0..t).collect()
@@ -1821,7 +1866,46 @@ impl GpuModel {
         if let Some(c) = hp.gemma.as_ref().map(|g| g.softcap).filter(|&c| c > 0.0) {
             out.iter_mut().for_each(|l| *l = c * (*l / c).tanh());
         }
+        if mtp.is_none() && self.mtp.is_some() {
+            self.mtp_catch_up(segs, t);
+        }
         out
+    }
+
+    /// After a target pass over `segs` (t rows, final rows in s.x): the MTP layer's KV rows
+    /// pairing each sequence's pending h and these rows' h with the tokens after them.
+    // ponytail: h goes through the host and each sequence runs its own MTP pass; batch them on
+    // the device if multi-stream decode shows it.
+    fn mtp_catch_up(&mut self, segs: &[(usize, &[u32])], t: usize) {
+        let (e, b, s) = (self.w.hp.n_embd, self.max_batch, self.s);
+        let (h, x, wn, ei, eps) = (s.h, s.x, self.out_norm, e as i32, self.w.hp.eps);
+        launch!(self, self.k.rmsnorm, (t as u32, 1, 1), 256, [h, x, wn, ei, eps]);
+        let hall = self.dtoh(s.h, t * e);
+        let mut r = 0;
+        for &(sq, toks) in segs {
+            let n = toks.len();
+            let hs = &hall[r * e..(r + n) * e];
+            r += n;
+            let q = &mut self.seqs[sq];
+            let start = q.n_past - n;
+            let (tk, hh) = match q.pend_h.take() {
+                Some(p) => {
+                    q.mtp_past = start.saturating_sub(1);
+                    (toks, [&p[..], &hs[..(n - 1) * e]].concat())
+                }
+                None => {
+                    q.mtp_past = start;
+                    (&toks[1..], hs[..(n - 1) * e].to_vec())
+                }
+            };
+            q.pend_h = Some(hs[(n - 1) * e..].to_vec());
+            for (c, hc) in tk.chunks(b).zip(hh.chunks(b * e)) {
+                self.forward_span(&[(sq, c)], false, Some(hc));
+            }
+        }
+        if self.verifying {
+            self.spec_h = hall;
+        }
     }
 }
 
@@ -1971,10 +2055,11 @@ impl Engine for GpuModel {
         self.stream.synchronize().expect("sync");
         let sq = &mut self.seqs[self.cur];
         let mut v = if sq.ckpt.len() >= CKPTS { sq.ckpt.remove(0).1 } else { vec![] };
+        let ph = sq.pend_h.clone();
         v.resize(self.rs_bytes(), 0);
         unsafe { result::memcpy_dtoh_sync(&mut v, self.rs[self.cur]) }.expect("dtoh");
         let sq = &mut self.seqs[self.cur];
-        sq.ckpt.push((sq.n_past, v));
+        sq.ckpt.push((sq.n_past, v, ph));
     }
 
     /// Recurrent models: only to 0 (zeroes the state) or to a checkpoint (restores it); callers
@@ -1983,7 +2068,8 @@ impl Engine for GpuModel {
         let sq = &mut self.seqs[self.cur];
         sq.ckpt.retain(|c| c.0 <= n_past);
         if !self.rs.is_empty() && n_past < sq.n_past {
-            if let Some((_, st)) = sq.ckpt.last().filter(|c| c.0 == n_past && n_past > 0) {
+            if let Some((_, st, ph)) = sq.ckpt.last().filter(|c| c.0 == n_past && n_past > 0) {
+                sq.pend_h = ph.clone();
                 self.stream.synchronize().expect("sync");
                 unsafe { result::memcpy_htod_sync(self.rs[self.cur], st) }.expect("htod");
             } else {
@@ -1993,7 +2079,10 @@ impl Engine for GpuModel {
         }
         let sq = &mut self.seqs[self.cur];
         sq.n_past = sq.n_past.min(n_past);
-        sq.mtp_past = sq.mtp_past.min(sq.n_past);
+        sq.mtp_past = sq.mtp_past.min(sq.n_past.saturating_sub(1));
+        if sq.n_past == 0 {
+            sq.pend_h = None;
+        }
         let keep = sq.n_past.div_ceil(KV_PAGE);
         self.free_pages.extend(sq.pages.drain(keep..));
     }
@@ -2018,6 +2107,53 @@ impl Engine for GpuModel {
             }
         }
         last
+    }
+
+    fn draft(&mut self, tok: u32, k: usize) -> Vec<u32> {
+        let sq = self.cur;
+        let (Some(mut h), true) = (self.seqs[sq].pend_h.clone(), self.mtp.is_some()) else { return vec![] };
+        let k = k.min(SPEC_ROWS - 1).min(self.n_ctx.saturating_sub(self.seqs[sq].n_past + 1));
+        let keep = self.seqs[sq].mtp_past;
+        let mut d = Vec::with_capacity(k);
+        let mut t = tok;
+        for _ in 0..k {
+            self.h_rows.clear();
+            let lg = self.forward_span(&[(sq, &[t])], true, Some(&h));
+            t = (0..lg.len()).max_by(|&a, &b| lg[a].total_cmp(&lg[b])).unwrap() as u32;
+            d.push(t);
+            h = std::mem::take(&mut self.h_rows);
+        }
+        self.seqs[sq].mtp_past = keep; // drafts' rows are rewritten by the verify's catch-up
+        d
+    }
+
+    fn verify(&mut self, toks: &[u32]) -> Vec<f32> {
+        let sq = self.cur;
+        assert!(toks.len() <= SPEC_ROWS && self.seqs[sq].n_past + toks.len() <= self.n_ctx);
+        self.spec_p = self.seqs[sq].n_past;
+        self.verifying = true;
+        let l = self.forward_span(&[(sq, toks)], true, None);
+        self.verifying = false;
+        l
+    }
+
+    fn accept(&mut self, n: usize) {
+        let (sq, p, e) = (self.cur, self.spec_p, self.w.hp.n_embd);
+        assert!(n >= 1 && p + n <= self.seqs[sq].n_past, "accept: 1..=verified rows");
+        if let Some(q) = &self.w.hp.qwen35 {
+            let wd = dn_width(q);
+            for (li, l) in self.layers.iter().enumerate().filter(|(_, l)| matches!(l.attn, DAttn::Delta { .. })) {
+                let di = self.slot[li];
+                self.delta_scan(&l.attn, di, sq, self.stash + (di * SPEC_ROWS * wd * F) as u64, 0, n, self.s.attn, true);
+            }
+        }
+        let q = &mut self.seqs[sq];
+        q.n_past = p + n;
+        q.mtp_past = q.mtp_past.min(p + n - 1);
+        q.pend_h = Some(self.spec_h[(n - 1) * e..n * e].to_vec());
+        q.ckpt.retain(|c| c.0 <= p + n);
+        let keep = q.n_past.div_ceil(KV_PAGE);
+        self.free_pages.extend(q.pages.drain(keep..));
     }
 
     fn decode_batch(&mut self, rows: &[(usize, u32)]) -> Vec<f32> {

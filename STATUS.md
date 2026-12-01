@@ -1905,3 +1905,21 @@ Why: llama.cpp `--spec-type draft-mtp` takes Qwen3.8 decode 3.1 -> 7.3 tok/s (ac
 - Gates: P1 draft head: teacher-forced acceptance on greedy_qwen38 >= 0.45. P2 verify/accept/replay: greedy floor gate through a Spec engine + after verify(4)/accept(2) next logits within 0.002 of a plain run. P3 batcher unit test with a fake MTP engine: spec on == spec off. P4 bench (target Qwen3.8 decode 2.8 -> 6+).
 - Risks: CPU FFN with 4 rows may go compute-bound (dequant per token in cpu_moe `dot`); 3 drafts read the 1 GB output head (~10%); ~263 MB VRAM for MTP weights.
 - Also queued: int8 Q4_K GEMM (Qwen3.8 prefill 234 vs llama.cpp 320; gemm_q4_k/q6_k are 16.3 of 17.5 s GPU time). Needs per-sub-block x sums for the min term (d*sc*sum(q*x) - dmin*m*sum(x)).
+
+## Phase 17 (2): MTP speculative decoding, Qwen3.8 (2026-12-01)
+
+- P1 draft head (07d12dd): teacher-forced acceptance on greedy_qwen38 102/109 = 0.936 (gate >= 0.45).
+- P2 Engine `draft(tok,k)` / `verify(toks)` / `accept(n)`: verify runs DeltaNet with `persist=0` (new `ssm_conv`/`gated_delta` arg) and stashes the projection rows; accept replays conv/l2norm/gated_delta over the n accepted rows with `persist=1`. The MTP KV catches up after every main forward_span (`pend_h` per seq, saved in checkpoints). Gate `gpu_spec_decode_matches_oracle`: greedy output identical to the oracle, 113 tokens in 30 verify steps = 3.77 per step.
+- P3 batcher: speculates (3 drafts, sample-and-match via `emit`) when exactly one stream is decoding. Gate: fake-engine test, spec on == spec off.
+- Risk hit and fixed: CPU FFN dequantized each weight row once per token, so verify(4) cost 550 ms against 365 ms for a plain step. `cpu_moe::dots` (Q4_K/Q6_K AVX2) now decodes each 8-weight group once and FMAs it into up to 4 rows, bringing verify(4) to 412 ms.
+- P4 bench (Qwen3.8 Q4_K_M, `--parallel 1`, 5203-token prompt):
+
+| engine | prefill | decode |
+|---|---|---|
+| eomoe before MTP | 234.1 | 2.8 |
+| eomoe MTP, per-token CPU dots | 227.8 | 4.5 |
+| eomoe MTP + multi-row dots | 229.7 | 6.0 |
+| llama.cpp tuned | 316.4 | 3.1 |
+| llama.cpp tuned + draft-mtp | 305.7 | 7.3 |
+
+- Gap to llama.cpp is 6.0 vs 7.3. Plain step 370 vs ~320 ms, and acceptance on the bench prompt. Next: the int8 Q4_K GEMM (prefill), and the plain-step cost.

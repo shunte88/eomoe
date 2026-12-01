@@ -67,6 +67,8 @@ pub struct Request {
 }
 
 /// Prefill chunk while other streams are decoding, so they keep getting tokens.
+/// Draft tokens per speculative step (llama.cpp's draft-mtp default n_max).
+const SPEC_DRAFTS: usize = 3;
 const PREFILL_CHUNK: usize = 512;
 /// Recurrent engines checkpoint their state this many tokens before a prompt's end: the next
 /// turn's prompt diverges there (Qwen3.6's history drops the `<think>\n` or the empty
@@ -206,6 +208,7 @@ impl<E: Engine> Batcher<E> {
         }
     }
 
+    /// Steps a stream decoding alone: one token, plus up to SPEC_DRAFTS drafts the engine verifies.
     fn decode(&mut self) {
         let mut rows = vec![];
         for si in 0..self.slots.len() {
@@ -218,6 +221,28 @@ impl<E: Engine> Batcher<E> {
         }
         if rows.is_empty() {
             return;
+        }
+        if let [(si, t)] = rows[..] {
+            // One stream: speculative decoding where the engine drafts (MTP). Each verified row is
+            // sampled as a plain decode step would; drafts count while they match what was sampled.
+            self.engine.select(si);
+            let d = self.engine.draft(t, SPEC_DRAFTS);
+            if !d.is_empty() && self.reserve(si, self.slots[si].cached.len() + 1 + d.len()) {
+                let toks = [vec![t], d].concat();
+                let mut logits = self.engine.verify(&toks);
+                let nv = self.engine.n_vocab();
+                let mut n = 0;
+                loop {
+                    self.slots[si].cached.push(toks[n]);
+                    self.emit(si, &mut logits[n * nv..(n + 1) * nv]);
+                    n += 1;
+                    if n == toks.len() || self.slots[si].job.as_ref().and_then(|j| j.pending) != Some(toks[n]) {
+                        break;
+                    }
+                }
+                self.engine.accept(n);
+                return;
+            }
         }
         let mut logits = self.engine.decode_batch(&rows);
         let nv = self.engine.n_vocab();
@@ -501,10 +526,14 @@ mod tests {
         recurrent: bool,
         /// Recurrent: positions of each sequence's checkpoints.
         ckpt: Vec<Vec<usize>>,
+        /// Draft (x + 1, x + 2, x + 4) % 8 after x (the third always wrong); verify start, count.
+        drafts: bool,
+        spec_p: usize,
+        verifies: usize,
     }
 
     fn fake(n_seq: usize) -> Fake {
-        Fake { n_seq, cur: 0, n_past: vec![0; n_seq], computed: vec![vec![]; n_seq], batches: vec![], recurrent: false, ckpt: vec![vec![]; n_seq] }
+        Fake { n_seq, cur: 0, n_past: vec![0; n_seq], computed: vec![vec![]; n_seq], batches: vec![], recurrent: false, ckpt: vec![vec![]; n_seq], drafts: false, spec_p: 0, verifies: 0 }
     }
 
     impl Engine for Fake {
@@ -545,6 +574,24 @@ mod tests {
             assert!(pages <= 4, "KV pool overflow: {:?}", self.n_past);
             self.computed[self.cur].extend_from_slice(t);
             t.iter().flat_map(|&x| (0..8).map(move |i| if i == (x + 1) % 8 { 1.0 } else { 0.0 })).collect()
+        }
+        fn draft(&mut self, t: u32, k: usize) -> Vec<u32> {
+            if !self.drafts {
+                return vec![];
+            }
+            [1, 2, 4].iter().take(k).map(|d| (t + d) % 8).collect()
+        }
+        fn verify(&mut self, t: &[u32]) -> Vec<f32> {
+            self.spec_p = self.n_past[self.cur];
+            self.verifies += 1;
+            self.forward(t)
+        }
+        fn accept(&mut self, n: usize) {
+            let c = self.cur;
+            let drop = self.n_past[c] - (self.spec_p + n);
+            self.n_past[c] = self.spec_p + n;
+            let keep = self.computed[c].len() - drop;
+            self.computed[c].truncate(keep);
         }
         fn kv_save(&mut self) -> Vec<u8> {
             vec![1; self.n_past[self.cur]]
@@ -682,6 +729,18 @@ mod tests {
         assert_eq!(got[2].0, vec![1, 2], "the third request waits for a free slot");
         assert!(got.iter().all(|g| g.1 == Some(Finish::Length)));
         assert!(b.engine.batches.contains(&2), "two streams share decode steps: {:?}", b.engine.batches);
+    }
+
+    #[test]
+    fn speculative_decoding_emits_what_plain_decoding_does() {
+        let reqs = || vec![req(&[1], 9), req(&[3], 6)];
+        let plain = run_all(&mut Batcher::new(fake(1), vec![6]), reqs());
+        let mut b = Batcher::new(Fake { drafts: true, ..fake(1) }, vec![6]);
+        assert_eq!(run_all(&mut b, reqs()), plain);
+        // [1] -> 2, verify [2 3 4 6] keeps 2 3 4 (5 sampled), verify [5 6 7 1] keeps 5 (stop at 6);
+        // [3] -> 4, verify [4 5 6 0] keeps 4 5. (The fake's record spans both requests.)
+        assert_eq!(b.engine.verifies, 3, "{plain:?}");
+        assert_eq!(b.engine.computed[0], vec![1, 2, 3, 4, 5, 3, 4, 5], "KV holds exactly the kept rows");
     }
 
     #[test]
