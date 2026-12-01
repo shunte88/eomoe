@@ -1910,16 +1910,31 @@ extern "C" __global__ void gated_delta(const float* c, int ch, const float* dn, 
     for (int r = 0; r < GD_R; r++)
 #pragma unroll
         for (int i = 0; i < 4; i++) m[r][i] = rows[r * 128 + lane + 32 * i];
-    for (int t = 0; t < n; t++) {
+    // Token t + 1's inputs load while token t computes (the loop is latency-bound).
+    float nkv[4], nqv[4], nvv[GD_R], nal, nbe;
+    auto load = [&](int t) {
         const float* ct = c + (size_t)t * ch;
         const float *q = ct + kh * 128, *k = ct + (nk + kh) * 128, *v = ct + (2 * nk + h) * 128 + j0;
-        const float* dr = dn + (size_t)t * dn_stride;
-        const float x = dr[alpha_off + h] + dt[h];
-        const float decay = expf((x > 20.0f ? x : log1pf(expf(x))) * a[h]);
-        const float b = 1.0f / (1.0f + expf(-dr[beta_off + h]));
-        float kv[4], qv[4], s[GD_R] = {};
 #pragma unroll
-        for (int i = 0; i < 4; i++) { kv[i] = k[lane + 32 * i]; qv[i] = q[lane + 32 * i]; }
+        for (int i = 0; i < 4; i++) { nkv[i] = k[lane + 32 * i]; nqv[i] = q[lane + 32 * i]; }
+#pragma unroll
+        for (int r = 0; r < GD_R; r++) nvv[r] = v[r];
+        const float* dr = dn + (size_t)t * dn_stride;
+        nal = dr[alpha_off + h];
+        nbe = dr[beta_off + h];
+    };
+    const float dth = dt[h], ah = a[h];
+    if (n > 0) load(0);
+    for (int t = 0; t < n; t++) {
+        float kv[4], qv[4], v[GD_R], s[GD_R] = {};
+#pragma unroll
+        for (int i = 0; i < 4; i++) { kv[i] = nkv[i]; qv[i] = nqv[i]; }
+#pragma unroll
+        for (int r = 0; r < GD_R; r++) v[r] = nvv[r];
+        const float x = nal + dth;
+        const float decay = expf((x > 20.0f ? x : log1pf(expf(x))) * ah);
+        const float b = 1.0f / (1.0f + expf(-nbe));
+        if (t + 1 < n) load(t + 1);
 #pragma unroll
         for (int r = 0; r < GD_R; r++)
 #pragma unroll
