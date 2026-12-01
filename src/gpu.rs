@@ -150,9 +150,9 @@ struct Kernels {
     mm_q4_0_ids: CudaFunction,
     mm_q4_0_ids_t8: CudaFunction,
     gemm_q4_0_ids: CudaFunction,
-    mm_q2_0: CudaFunction,
     mm_q2_0_t8: CudaFunction,
-    mm_q2_0_ids: CudaFunction,
+    mm8_q2_0: CudaFunction,
+    mm8_q2_0_ids: CudaFunction,
     mm_q2_0_ids_t8: CudaFunction,
     hadamard_fwd: CudaFunction,
     hadamard_fwd1024: CudaFunction,
@@ -522,9 +522,9 @@ impl GpuModel {
             mm_q4_0_ids: f("mm_q4_0_ids")?,
             mm_q4_0_ids_t8: f("mm_q4_0_ids_t8")?,
             gemm_q4_0_ids: f("gemm_q4_0_ids")?,
-            mm_q2_0: f("mm_q2_0")?,
             mm_q2_0_t8: f("mm_q2_0_t8")?,
-            mm_q2_0_ids: f("mm_q2_0_ids")?,
+            mm8_q2_0: f("mm8_q2_0")?,
+            mm8_q2_0_ids: f("mm8_q2_0_ids")?,
             mm_q2_0_ids_t8: f("mm_q2_0_ids_t8")?,
             hadamard_fwd: f("hadamard_fwd")?,
             hadamard_fwd1024: f("hadamard_fwd1024")?,
@@ -1061,7 +1061,7 @@ impl GpuModel {
             (GgmlType::Q4_0, 1) => (&self.k.mm_q4_0, m.n_rows.div_ceil(4), 1),
             (GgmlType::Q4_0, ..GEMM_MIN) => (&self.k.mm_q4_0_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q4_0, _) => (&self.k.gemm_q4_0, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
-            (GgmlType::Q2_0, 1) => (&self.k.mm_q2_0, m.n_rows.div_ceil(16), 1), // Q2R (4) rows per warp
+            (GgmlType::Q2_0, 1) => (&self.k.mm8_q2_0, m.n_rows.div_ceil(16), 1), // Q2R (4) rows per warp, int8 x
             (GgmlType::Q2_0, ..GEMM_MIN) => (&self.k.mm_q2_0_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q2_0, _) if l1 => (&self.k.gemm8_q2_0_l1, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
             (GgmlType::Q2_0, _) => (&self.k.gemm8_q2_0, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
@@ -1074,7 +1074,7 @@ impl GpuModel {
         };
         let bs = if ntok >= GEMM_MIN { 256 } else { 128 }; // gemm_*: 256 threads
         let g8 = ntok >= GEMM_MIN && matches!(m.ty, GgmlType::Q2_0 | GgmlType::MXFP4);
-        let x = if g8 { self.quant_x8(x, m.k, ntok, if l1 { 1 } else { g8_kb(m.ty) }) } else { x };
+        let x = if g8 { self.quant_x8(x, m.k, ntok, if l1 { 1 } else { g8_kb(m.ty) }) } else if (m.ty, ntok) == (GgmlType::Q2_0, 1) { self.quant_x8(x, m.k, 1, 1) } else { x };
         let smem = if g8 { g8_smem(GEMM_T, g8_kb(m.ty), l1) } else { 0 };
         launch!(self, f, (gx as u32, gy as u32, 1), bs, smem, [p, rb, k, x, y, n, ti]);
     }
@@ -1109,7 +1109,7 @@ impl GpuModel {
             (GgmlType::Q4_0, ..4) => (&self.k.mm_q4_0_ids, n_rows.div_ceil(4), ntok),
             (GgmlType::Q4_0, ..GEMM_MIN) => (&self.k.mm_q4_0_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q4_0, _) => (&self.k.gemm_q4_0_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
-            (GgmlType::Q2_0, ..4) => (&self.k.mm_q2_0_ids, n_rows.div_ceil(16), ntok), // Q2R (4) rows per warp
+            (GgmlType::Q2_0, ..4) => (&self.k.mm8_q2_0_ids, n_rows.div_ceil(16), ntok), // Q2R (4) rows per warp, int8 x
             (GgmlType::Q2_0, ..GEMM_MIN) => (&self.k.mm_q2_0_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q2_0, _) => (&self.k.gemm8_q2_0_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
             (GgmlType::MXFP4, ..4) => (&self.k.mm_mxfp4_ids_r2, n_rows.div_ceil(8), ntok),
@@ -1119,7 +1119,7 @@ impl GpuModel {
             (t, _) => unreachable!("checked at load: {t:?}"),
         };
         let g8 = per_expert >= GEMM_MIN && matches!(ty, GgmlType::Q2_0 | GgmlType::MXFP4);
-        let x = if g8 { self.quant_x8(x, k, ntok, g8_kb(ty)) } else { x };
+        let x = if g8 { self.quant_x8(x, k, ntok, g8_kb(ty)) } else if ty == GgmlType::Q2_0 && per_expert < 4 { self.quant_x8(x, k, ntok, 1) } else { x };
         let smem = if g8 { g8_smem(GEMM_TI, g8_kb(ty), false) } else { 0 };
         let (rb, k, n, ti) = (row_bytes as u64, k as i32, n_rows as i32, ntok as i32);
         launch!(self, f, (gx as u32, gy as u32, 1), 128, smem, [wp, off, rb, k, x, y, n, ti]);

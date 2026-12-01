@@ -381,20 +381,28 @@ MM_QUANT(mxfp4, 8, _t8)
 
 // Q2_0 decode: each warp does Q2R rows so every x element it reads feeds Q2R weights (the 2-bit
 // weights are a 16th of x's bytes). Lane takes 32-element chunk c (half c & 1 of block c >> 1) of
-// a warp step of 32 chunks. The block stages each step's x in shared memory once, swizzled so
-// lane l's float4 q (at l * 8 + (q ^ (l & 7))) is conflict free; read from global, every lane's
-// 128 B stride cost a cache line per lane. Weights for the next step load during this one's math.
-// No int->float converts (quarter rate): code q becomes the float 1 + q/4 by its bits (Q2B puts
-// code e of a word at bit 21), so with s = sum (1 + q/4) x, sum (q - 1) x = 4 s - 5 sum x.
-// 1.3-1.45x the one-pass version (47 MB: 180 -> 141 us).
+// a warp step of 32 chunks; weights for the next step load during this one's math.
 #define Q2R 4
-#define Q2B(v, e) (2 * (e) <= 21 ? (v) << (21 - 2 * (e)) : (v) >> (2 * (e) - 21))
-// Whole block: no early return (__syncthreads); rows past n_rows compute row n_rows - 1 and skip the store.
-__device__ __forceinline__ void q2_0_rows(const uint8_t* w0, unsigned long long row_bytes, int k, const float* xt, float* y, int n_rows) {
-    __shared__ float4 xs4[256];
+// x is int8 (quant_x8 qb 1, as llama.cpp's MMVQ q8_1): a float version was issue-bound (~4
+// instructions per weight, 335 GB/s; this one: Bonsai decode 21.2 -> 23 tok/s). (w >> 2j) & 0x03030303 puts codes j, j+4, j+8, j+12 of
+// a word in its bytes; x's words are 4x4 byte-transposed to match, so one dp4a takes 4 weights.
+// Both levels of x (qh + ql / 254; qh alone missed the Bonsai decode floor, 0.0209 > 0.0197):
+// with X = 254 qh + ql, sum (q - 1) x = d/254 (sum q X - sum X), sum X by dp4a with ones.
+// No shared memory: lane l reads only its own chunks' x (32 B each). Grid (n_rows / 16, T), block 128.
+__device__ __forceinline__ void tr4x4(uint4 a, uint32_t* t) {
+    const uint32_t l01 = __byte_perm(a.x, a.y, 0x5140), h01 = __byte_perm(a.x, a.y, 0x7362);
+    const uint32_t l23 = __byte_perm(a.z, a.w, 0x5140), h23 = __byte_perm(a.z, a.w, 0x7362);
+    t[0] = __byte_perm(l01, l23, 0x5410);
+    t[1] = __byte_perm(l01, l23, 0x7632);
+    t[2] = __byte_perm(h01, h23, 0x5410);
+    t[3] = __byte_perm(h01, h23, 0x7632);
+}
+__device__ __forceinline__ void q2_0_rows8(const uint8_t* w0, unsigned long long row_bytes, int k, const uint32_t* x8,
+                                           const float* xsc, int xs, float* y, int n_rows) {
     const int r = (blockIdx.x * MM_ROWS + (threadIdx.x >> 5)) * Q2R;
-    const int nr = max(1, min(Q2R, n_rows - r)), l = threadIdx.x & 31, nch = k / 32;
-    const uint8_t* w = w0 + (size_t)min(r, n_rows - 1) * row_bytes;
+    if (r >= n_rows) return;
+    const int nr = min(Q2R, n_rows - r), l = threadIdx.x & 31, nch = k / 32;
+    const uint8_t* w = w0 + (size_t)r * row_bytes;
     float acc[Q2R] = {};
     uint2 cur[Q2R];
     unsigned short dc[Q2R];
@@ -409,31 +417,37 @@ __device__ __forceinline__ void q2_0_rows(const uint8_t* w0, unsigned long long 
         }
     };
     if (l < nch) ld(l, cur, dc);
-    for (int c0 = 0; c0 < nch; c0 += 32) {
-        const int c = c0 + l;
-        __syncthreads();
-        for (int j = threadIdx.x; j < 256 && c0 * 8 + j < k / 4; j += MM_ROWS * 32)
-            xs4[(j >> 3) * 8 + ((j & 7) ^ ((j >> 3) & 7))] = ((const float4*)xt)[c0 * 8 + j];
-        __syncthreads();
+    for (int c = l; c < nch; c += 32) {
         uint2 nx[Q2R];
         unsigned short dn[Q2R];
         if (c + 32 < nch) ld(c + 32, nx, dn);
-        if (c < nch) {
-            float xf[32];
+        const uint4* xp = (const uint4*)(x8 + (size_t)c * 16);
+        const uint4 a[4] = {xp[0], xp[1], xp[2], xp[3]};
+        uint32_t t[8], u[8];  // qh, ql transposed
+        tr4x4(a[0], t);
+        tr4x4(a[1], t + 4);
+        tr4x4(a[2], u);
+        tr4x4(a[3], u + 4);
+        int sh = 0, sl = 0;
 #pragma unroll
-            for (int q = 0; q < 8; q++) ((float4*)xf)[q] = xs4[l * 8 + (q ^ (l & 7))];
-            float xs = 0.0f;
+        for (int j = 0; j < 8; j++) {
+            sh = __dp4a((int)t[j], 0x01010101, sh);
+            sl = __dp4a((int)u[j], 0x01010101, sl);
+        }
+        const float dx = xsc[(size_t)c * xs];
+        const int sx = 254 * sh + sl;
 #pragma unroll
-            for (int i = 0; i < 32; i++) xs += xf[i];
+        for (int i = 0; i < Q2R; i++) {
+            int h = 0, lo = 0;
 #pragma unroll
-            for (int i = 0; i < Q2R; i++) {
-                float s = 0.0f;
-#pragma unroll
-                for (int e = 0; e < 16; e++)
-                    s += __uint_as_float(0x3F800000u | (Q2B(cur[i].x, e) & 0x00600000u)) * xf[e] +
-                         __uint_as_float(0x3F800000u | (Q2B(cur[i].y, e) & 0x00600000u)) * xf[16 + e];
-                acc[i] += __half2float(__ushort_as_half(dc[i])) * (4.0f * s - 5.0f * xs);
+            for (int j = 0; j < 4; j++) {
+                const int w0 = (int)((cur[i].x >> 2 * j) & 0x03030303u), w1 = (int)((cur[i].y >> 2 * j) & 0x03030303u);
+                h = __dp4a(w0, (int)t[j], h);
+                h = __dp4a(w1, (int)t[4 + j], h);
+                lo = __dp4a(w0, (int)u[j], lo);
+                lo = __dp4a(w1, (int)u[4 + j], lo);
             }
+            acc[i] += __half2float(__ushort_as_half(dc[i])) * dx * (float)(254 * h + lo - sx);
         }
 #pragma unroll
         for (int i = 0; i < Q2R; i++) {
@@ -443,18 +457,20 @@ __device__ __forceinline__ void q2_0_rows(const uint8_t* w0, unsigned long long 
     }
 #pragma unroll
     for (int i = 0; i < Q2R; i++) acc[i] = warp_sum(acc[i]);
-    if (l == 0 && r < n_rows)
-        for (int i = 0; i < min(Q2R, n_rows - r); i++) y[r + i] = acc[i];
+    if (l == 0)
+        for (int i = 0; i < nr; i++) y[r + i] = acc[i];
 }
-// grid (ceil(n_rows / (MM_ROWS * Q2R)), T), block 32 * MM_ROWS.
-extern "C" __global__ void mm_q2_0(const uint8_t* w, unsigned long long row_bytes, int k, const float* x, float* y, int n_rows, int T) {
+// x8: quant_x8(x, k, T, qb 1); token t = blockIdx.y. Scales (d / 254) after the T rows, token-minor.
+extern "C" __global__ void mm8_q2_0(const uint8_t* w, unsigned long long row_bytes, int k, const uint32_t* x8, float* y, int n_rows, int T) {
     const int t = blockIdx.y;
-    q2_0_rows(w, row_bytes, k, x + (size_t)t * k, y + (size_t)t * n_rows, n_rows);
+    const float* sc = (const float*)(x8 + (size_t)T * k / 2) + t;
+    q2_0_rows8(w, row_bytes, k, x8 + (size_t)t * k / 2, sc, T, y + (size_t)t * n_rows, n_rows);
 }
-extern "C" __global__ void mm_q2_0_ids(const unsigned long long* wp, unsigned long long off, unsigned long long row_bytes, int k,
-                                       const float* x, float* y, int n_rows, int T) {
+extern "C" __global__ void mm8_q2_0_ids(const unsigned long long* wp, unsigned long long off, unsigned long long row_bytes, int k,
+                                        const uint32_t* x8, float* y, int n_rows, int T) {
     const int t = blockIdx.y;
-    q2_0_rows((const uint8_t*)(wp[t] + off), row_bytes, k, x + (size_t)t * k, y + (size_t)t * n_rows, n_rows);
+    const float* sc = (const float*)(x8 + (size_t)T * k / 2) + t;
+    q2_0_rows8((const uint8_t*)(wp[t] + off), row_bytes, k, x8 + (size_t)t * k / 2, sc, T, y + (size_t)t * n_rows, n_rows);
 }
 
 // MXFP4 expert decode (one token per grid row): each warp does MXR rows of one expert so every x
