@@ -1001,7 +1001,9 @@ __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long lon
         }
 #pragma unroll
         for (int n = 0; n < (NT / 8 / WN); n++) {
-            if (tn + 8 * n + 8 <= ts || tn + 8 * n >= te) continue;
+            // _ids: skip other experts' tokens. Dense: tokens past T are zero x and never stored, and
+            // a branch-free loop lets the next mmas overlap this epilogue.
+            if (WN == 1 && (tn + 8 * n + 8 <= ts || tn + 8 * n >= te)) continue;
             uint32_t bx[KB][4];
             const int t = c * NT + tn + 8 * n + lr;
 #pragma unroll
