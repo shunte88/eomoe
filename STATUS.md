@@ -1852,3 +1852,17 @@ BENCH: (pending)
   - blockwise FWHT on activations (block size from the fork / Bonsai-demo whitepaper);
   - oracle from the Prism fork (GPU `-ngl 99`) or stock llama.cpp for Q2_0.
 - The MTP head ties into Phase 17 spec decoding.
+
+## Phase 19: Ternary-Bonsai-2.5-27B (Q2_0, Hadamard-folded qwen35) on the CUDA engine (2026-12-01)
+- **Model:** prism-ml Ternary-Bonsai-2.5-27B Q2_0 (7.67 GB, Apache 2.0). Qwen3.8's dense `qwen35` graph (64 layers, 3 of 4 Gated DeltaNet). Every Q2_0 matrix (401, including `output`) is ternary and Hadamard-folded; the F32 ones (norms, ssm_alpha/beta, conv) are not.
+- **Engine work:**
+  - Q2_0 (ggml type 42: 64 per block, f16 d, 2-bit codes, w = (q − 1)·d): CPU dequant and an AVX2 dot (hybrid FFNs); GPU matvec, expert matvec and tensor-core GEMM (`dot_q2_0`, `qdeq32_q2_0`).
+  - `src/hadamard.rs` reads `prism.hadamard.*` (v1, explicit signs). A folded weight is W·D·H, so its input gets signs then a normalized blockwise (1024) Sylvester-Walsh-Hadamard transform: kernel `hadamard_fwd`, run by `mm` into a scratch row, in place on h (after routing) and on the GLU output before down, and on the CPU before a hybrid down. `ssm_out`'s input is permuted from tiled to grouped DeltaNet heads (`gdn_v_grouped`). `token_embd` is an inverse table: a lookup gets H then the signs, on the CPU.
+  - VRAM: dense weights 2.4 GB, expert cache 2.9 GB (40 of 64 FFNs); the rest run on the CPU.
+- **Oracle:** `tests/golden/greedy_bonsai.json` (stock llama-server e6443bd, GPU, `-ot ffn_(gate|up|down)=CPU`; 5 cases, 78 steps). llama.cpp's `-fa off` floor on it: 0/78 flips, top-5 set differs on 3 steps, mean 0.0197 (`BONSAI_FLOOR_MEAN`). `BONSAI_TIE = 0.1` (no flips to place it by).
+
+Gates (tests/phase19_bonsai.rs, fenced at 26G):
+- `gpu_matches_oracle`: PASS. 0/78 top-1 fails, mean |dlogprob| 0.0152 (floor 0.0197), top-5 set differs on 1 step.
+- `gpu_decode_matches_oracle` (token by token, hybrid CPU FFNs): PASS. 0/78, mean 0.0152. Test-loop decode 7.3 tok/s (2.3 before the AVX2 Q2_0 dot).
+- Unit: `q2_0_packs_four_codes_per_byte_low_bits_first`, `fwht_is_the_normalized_sylvester_matrix_and_inv_undoes_fwd`, `dots_match_dequant_reference` (Q2_0 AVX2).
+- Not done: PQ2_0 / PTQ1_0 (Prism fork types), prism.hadamard v2 (tied output), the `-mtp` draft head (Phase 17 spec decoding). BENCH: pending (tools/bench.py needs user approval).

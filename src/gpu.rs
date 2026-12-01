@@ -115,6 +115,13 @@ struct Kernels {
     mm_q4_0_ids: CudaFunction,
     mm_q4_0_ids_t8: CudaFunction,
     gemm_q4_0_ids: CudaFunction,
+    mm_q2_0: CudaFunction,
+    mm_q2_0_t8: CudaFunction,
+    gemm_q2_0: CudaFunction,
+    mm_q2_0_ids: CudaFunction,
+    mm_q2_0_ids_t8: CudaFunction,
+    gemm_q2_0_ids: CudaFunction,
+    hadamard_fwd: CudaFunction,
     geglu: CudaFunction,
     add_scale: CudaFunction,
     mm_mxfp4: CudaFunction,
@@ -169,6 +176,17 @@ struct Mat {
     row_bytes: usize,
     k: usize,
     n_rows: usize,
+    /// Hadamard-folded (Bonsai): `mm` transforms the input first.
+    had: Option<HadG>,
+}
+
+/// A folded weight's input transform on the device (`hadamard::Had`): block, signs, ssm_out's
+/// (head dim, k heads, v heads per k head) or zeros.
+#[derive(Clone, Copy)]
+struct HadG {
+    bs: u32,
+    signs: Ptr,
+    perm: (i32, i32, i32),
 }
 
 enum DAttn {
@@ -182,6 +200,8 @@ enum DAttn {
 }
 
 struct DLayer {
+    /// Bonsai: the experts' [gate | up] and down input transforms.
+    ehad: Option<(HadG, HadG)>,
     attn_norm: Ptr,
     attn: DAttn,
     wo: Mat,
@@ -249,6 +269,9 @@ struct Scratch {
 
 pub struct GpuModel {
     w: Weights,
+    /// Bonsai: `mm`'s transformed input (had_len floats).
+    had_x: Ptr,
+    had_len: usize,
     stream: Arc<CudaStream>,
     k: Kernels,
     layers: Vec<DLayer>,
@@ -424,6 +447,13 @@ impl GpuModel {
             mm_q4_0_ids: f("mm_q4_0_ids")?,
             mm_q4_0_ids_t8: f("mm_q4_0_ids_t8")?,
             gemm_q4_0_ids: f("gemm_q4_0_ids")?,
+            mm_q2_0: f("mm_q2_0")?,
+            mm_q2_0_t8: f("mm_q2_0_t8")?,
+            gemm_q2_0: f("gemm_q2_0")?,
+            mm_q2_0_ids: f("mm_q2_0_ids")?,
+            mm_q2_0_ids_t8: f("mm_q2_0_ids_t8")?,
+            gemm_q2_0_ids: f("gemm_q2_0_ids")?,
+            hadamard_fwd: f("hadamard_fwd")?,
             geglu: f("geglu")?,
             add_scale: f("add_scale")?,
             mm_mxfp4: f("mm_mxfp4")?,
@@ -479,6 +509,30 @@ impl GpuModel {
             vram.set(vram.get() + bytes);
             Ok(p)
         };
+        // Hadamard signs on the device, one copy per width.
+        let signs = std::cell::RefCell::new(std::collections::HashMap::<usize, Ptr>::new());
+        let had_k = std::cell::Cell::new(0usize);
+        let had_of = |name: &str| -> Result<Option<HadG>, String> {
+            let Some(h) = w.had.as_ref().and_then(|h| h.folded.get(name)) else { return Ok(None) };
+            if h.bs > 1024 {
+                return Err(format!("{name}: Hadamard block {} over the kernel's 1024", h.bs));
+            }
+            let n = h.signs.len();
+            let p = match signs.borrow().get(&n) {
+                Some(&p) => p,
+                None => {
+                    let p = alloc(n * F)?;
+                    unsafe { result::memcpy_htod_sync(p, &h.signs[..]) }.map_err(err)?;
+                    p
+                }
+            };
+            signs.borrow_mut().insert(n, p);
+            if !name.contains(".ffn_") {
+                had_k.set(had_k.get().max(n));
+            }
+            let perm = h.perm.map_or((0, 0, 0), |(a, b, c)| (a as i32, b as i32, c as i32));
+            Ok(Some(HadG { bs: h.bs as u32, signs: p, perm }))
+        };
         // Upload tensors back to back as one matrix (rows of the same type and length).
         let up = |ts: &[&TensorInfo]| -> Result<Mat, String> {
             let t = ts[0];
@@ -488,7 +542,7 @@ impl GpuModel {
                 crate::quant::dequant_row(t.ty, w.g.data(t), &mut f);
                 let p = alloc(f.len() * F)?;
                 unsafe { result::memcpy_htod_sync(p, &f[..]) }.map_err(err)?;
-                return Ok(Mat { p, ty: GgmlType::F32, row_bytes: f.len() * F, k: f.len(), n_rows: 1 });
+                return Ok(Mat { p, ty: GgmlType::F32, row_bytes: f.len() * F, k: f.len(), n_rows: 1, had: None });
             }
             check_ty(t)?;
             if ts.iter().any(|u| u.ty != t.ty || u.dims[0] != t.dims[0]) {
@@ -501,7 +555,11 @@ impl GpuModel {
                 unsafe { result::memcpy_htod_sync(p + o as u64, w.g.data(u)) }.map_err(err)?;
                 o += u.size;
             }
-            Ok(Mat { p, ty: t.ty, row_bytes: t.row_bytes(), k: t.dims[0] as usize, n_rows: n / t.row_bytes() })
+            let had = ts.iter().map(|u| had_of(&u.name)).collect::<Result<Vec<_>, _>>()?;
+            if had.iter().any(|h| h.is_some() != had[0].is_some()) {
+                return Err(format!("{}: concatenated tensors differ in Hadamard folding", t.name));
+            }
+            Ok(Mat { p, ty: t.ty, row_bytes: t.row_bytes(), k: t.dims[0] as usize, n_rows: n / t.row_bytes(), had: had[0] })
         };
         let upf = |v: &[f32]| -> Result<Ptr, String> {
             let p = alloc(v.len() * F)?;
@@ -558,7 +616,16 @@ impl GpuModel {
                 None => (None, 0),
             };
             let opt = |t: Option<&TensorInfo>| t.map_or(Ok(0), |t| up(&[t]).map(|m| m.p));
+            let ehad = match &l.moe {
+                Some(m) => match (had_of(&m.gate.name)?, had_of(&m.up.name)?, had_of(&m.down.name)?) {
+                    (Some(g), Some(_), Some(d)) => Some((g, d)),
+                    (None, None, None) => None,
+                    _ => return Err(format!("{}: experts partly Hadamard folded", m.gate.name)),
+                },
+                None => None,
+            };
             layers.push(DLayer {
+                ehad,
                 hd,
                 nkv,
                 rope: (rb, fr, nrot as i32),
@@ -580,7 +647,7 @@ impl GpuModel {
             });
             if let Some(m) = &l.moe {
                 for t in [&m.gate, &m.up, &m.down] {
-                    if !matches!(t.ty, GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4) {
+                    if !matches!(t.ty, GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4) {
                         return Err(format!("{}: {:?} experts have no CUDA kernel yet", t.name, t.ty));
                     }
                 }
@@ -687,6 +754,8 @@ impl GpuModel {
                 None => 0,
             },
         };
+        let had_len = b * had_k.get();
+        let had_x = if had_len > 0 { alloc(had_len * F)? } else { 0 };
         let rl_host = unsafe { ctx.alloc_pinned_with_flags::<f32>(2 * (b + 1) * hp.n_expert, 0) }.map_err(err)?;
         let cpu_out = unsafe { ctx.alloc_pinned_with_flags::<f32>(CACHE_MAX_BATCH * e, 0) }.map_err(err)?;
         let meta_host = unsafe { ctx.alloc_pinned_with_flags::<u8>(meta_bytes(span, b, kk, hp.n_expert, half), 0) }.map_err(err)?;
@@ -750,6 +819,8 @@ impl GpuModel {
             hybrid: true,
             cpu_out: cpu_out.into(),
             s,
+            had_x,
+            had_len,
             n_ctx,
             max_batch: b,
             span,
@@ -792,9 +863,25 @@ impl GpuModel {
         n
     }
 
+    /// y = the folded-weight input transform of ntok rows of k floats at x (y == x: in place,
+    /// only without ssm_out's permutation).
+    fn hadamard(&self, h: HadG, k: usize, x: Ptr, y: Ptr, ntok: usize) {
+        let (ki, sg, (hd, nk, rep)) = (k as i32, h.signs, h.perm);
+        debug_assert!(x != y || hd == 0);
+        launch!(self, self.k.hadamard_fwd, ((k / h.bs as usize) as u32, ntok as u32, 1), h.bs, [x, y, ki, sg, hd, nk, rep]);
+    }
+
     fn mm(&self, m: &Mat, x: Ptr, y: Ptr, ntok: usize) {
         // Quantized kernels: one warp per row, MM_ROWS (= 4) rows per block; tiles of 8 tokens
         // (prefill) or one token (decode) per grid row.
+        let x = match m.had {
+            Some(h) => {
+                assert!(ntok * m.k <= self.had_len, "Hadamard scratch too small");
+                self.hadamard(h, m.k, x, self.had_x, ntok);
+                self.had_x
+            }
+            None => x,
+        };
         let (p, rb, k, n, ti) = (m.p, m.row_bytes as u64, m.k as i32, m.n_rows as i32, ntok as i32);
         if m.ty == GgmlType::F32 && ntok >= GEMM_MIN && m.k.is_multiple_of(16) {
             return launch!(self, self.k.gemm_f32, (m.n_rows.div_ceil(64) as u32, ntok.div_ceil(64) as u32, 1), 256, [p, rb, k, x, y, n, ti]);
@@ -813,6 +900,9 @@ impl GpuModel {
             (GgmlType::Q4_0, 1) => (&self.k.mm_q4_0, m.n_rows.div_ceil(4), 1),
             (GgmlType::Q4_0, ..GEMM_MIN) => (&self.k.mm_q4_0_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q4_0, _) => (&self.k.gemm_q4_0, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
+            (GgmlType::Q2_0, 1) => (&self.k.mm_q2_0, m.n_rows.div_ceil(4), 1),
+            (GgmlType::Q2_0, ..GEMM_MIN) => (&self.k.mm_q2_0_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
+            (GgmlType::Q2_0, _) => (&self.k.gemm_q2_0, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
             (GgmlType::MXFP4, 1) => (&self.k.mm_mxfp4, m.n_rows.div_ceil(4), 1),
             (GgmlType::Q8_0, ..GEMM_MIN) => (&self.k.mm_q8_0_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q8_0, _) => (&self.k.gemm_q8_0, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
@@ -841,6 +931,9 @@ impl GpuModel {
             (GgmlType::Q4_0, ..4) => (&self.k.mm_q4_0_ids, n_rows.div_ceil(4), ntok),
             (GgmlType::Q4_0, ..GEMM_MIN) => (&self.k.mm_q4_0_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q4_0, _) => (&self.k.gemm_q4_0_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
+            (GgmlType::Q2_0, ..4) => (&self.k.mm_q2_0_ids, n_rows.div_ceil(4), ntok),
+            (GgmlType::Q2_0, ..GEMM_MIN) => (&self.k.mm_q2_0_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
+            (GgmlType::Q2_0, _) => (&self.k.gemm_q2_0_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
             (GgmlType::MXFP4, ..4) => (&self.k.mm_mxfp4_ids_r2, n_rows.div_ceil(8), ntok),
             (GgmlType::Q8_0, _) => (&self.k.mm_q8_0_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::MXFP4, ..GEMM_MIN) => (&self.k.mm_mxfp4_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
@@ -966,6 +1059,7 @@ impl GpuModel {
         let wl = &self.w.layers[li];
         let m = wl.moe.as_ref().expect("MoE layer");
         let ty = [m.gate.ty, m.up.ty, m.down.ty];
+        let down_had = self.w.had.as_ref().and_then(|h| h.folded.get(&m.down.name));
         let jobs: Vec<crate::cpu_moe::ExpertJob> = experts
             .iter()
             .map(|&ex| {
@@ -979,7 +1073,7 @@ impl GpuModel {
                     }
                 }
                 let bias = (parts.len() == 6).then(|| [parts[3], parts[4], parts[5]]);
-                crate::cpu_moe::ExpertJob { w: [parts[0], parts[1], parts[2]], ty, bias, rows: by_expert[ex].clone() }
+                crate::cpu_moe::ExpertJob { w: [parts[0], parts[1], parts[2]], ty, bias, rows: by_expert[ex].clone(), down_had }
             })
             .collect();
         let mut buf = self.cpu_out.borrow_mut();
@@ -1130,6 +1224,9 @@ impl GpuModel {
         let mut xe = vec![0f32; t * e];
         for (row, &tok) in xe.chunks_exact_mut(e).zip(&tokens) {
             dequant_row(self.w.tok_embd.ty, self.w.g.row(&self.w.tok_embd, tok as usize), row);
+            if let Some(h) = self.w.had.as_ref().and_then(|h| h.inv_embd.as_ref()) {
+                h.inv(row);
+            }
         }
         if hp.gemma.is_some() {
             let sc = (e as f32).sqrt();
@@ -1328,6 +1425,10 @@ impl GpuModel {
             if let Some(p) = pending {
                 route(p);
             }
+            if let (Some(_), Some((g, _))) = (&l.router, l.ehad) {
+                // Routed on the plain h; the experts read it transformed.
+                self.hadamard(g, e, s.h, s.h, t);
+            }
             if l.router.is_some() && self.hybrid && t <= CACHE_MAX_BATCH {
                 hrows = self.dtoh(s.h, t * e); // the CPU experts' input
             }
@@ -1490,6 +1591,9 @@ impl GpuModel {
                         crate::qwen3moe::Glu::Gelu => &self.k.geglu,
                     };
                     launch!(self, *glu, ((r * ff).div_ceil(256) as u32, 1, 1), 256, [act, gu, ffi, ri]);
+                    if let Some((_, d)) = l.ehad {
+                        self.hadamard(d, ff, act, act, r);
+                    }
                     self.mm_ids(wm.down.ty, wp, down_off, wm.down.row_bytes(), ff, act, dbuf, e, r, per_ex);
                     if oai {
                         launch!(self, self.k.bias_ids, (r as u32, 1, 1), 256, [dbuf, wp, bdo, ei2]);
@@ -1595,7 +1699,7 @@ fn pin_experts(ctx: &Arc<CudaContext>, w: &Weights, total: usize) -> Option<Host
 
 fn check_ty(t: &TensorInfo) -> Result<(), String> {
     match t.ty {
-        GgmlType::F32 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4 => Ok(()),
+        GgmlType::F32 | GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4 => Ok(()),
         ty => Err(format!("{}: {ty:?} has no CUDA matmul kernel yet", t.name)),
     }
 }

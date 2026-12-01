@@ -230,6 +230,41 @@ __device__ __forceinline__ void dot_q4_0(const uint8_t* row, const float* xt, in
     for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
 }
 
+// Q2_0 (Bonsai ternary): 18 bytes: d f16, qs[16]: element j = ((qs[j / 4] >> 2 (j % 4)) & 3) - 1.
+// Lane l takes half h = l%2 of block l/2, l/2 + 16, ...: qs bytes 8h..8h+7, elements 32h..32h+31.
+template <int TT>
+__device__ __forceinline__ void dot_q2_0(const uint8_t* row, const float* xt, int k, int l, int n, float* out) {
+    float acc[TT];
+#pragma unroll
+    for (int j = 0; j < TT; j++) acc[j] = 0.0f;
+    const int h = l & 1;
+#pragma unroll 2
+    for (int b = l >> 1; b < k / 64; b += 16) {
+        const uint8_t* blk = row + b * 18;
+        const float d = ld_f16(blk);
+        const unsigned short* p = (const unsigned short*)(blk + 2 + 8 * h);
+        float w[32];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const unsigned u = p[i];
+#pragma unroll
+            for (int c = 0; c < 8; c++) w[8 * i + c] = d * (float)((int)((u >> (2 * c)) & 3) - 1);
+        }
+#pragma unroll
+        for (int j = 0; j < TT; j++) {
+            if (j >= n) break;
+            const float4* xp = (const float4*)(xt + (size_t)j * k + b * 64 + 32 * h);
+#pragma unroll
+            for (int c = 0; c < 8; c++) {
+                const float4 x = xp[c];
+                acc[j] += w[4 * c] * x.x + w[4 * c + 1] * x.y + w[4 * c + 2] * x.z + w[4 * c + 3] * x.w;
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
+}
+
 // 16 bytes from any p as 4 words: 4 or 5 aligned 32-bit loads, never past p + 16.
 __device__ __forceinline__ void ld16_a1(const uint8_t* p, unsigned* v) {
     const unsigned* a = (const unsigned*)((size_t)p & ~(size_t)3);
@@ -337,6 +372,8 @@ MM_QUANT(q8_0, 1, )
 MM_QUANT(q8_0, 8, _t8)
 MM_QUANT(q4_0, 1, )
 MM_QUANT(q4_0, 8, _t8)
+MM_QUANT(q2_0, 1, )
+MM_QUANT(q2_0, 8, _t8)
 MM_QUANT(mxfp4, 1, )
 MM_QUANT(mxfp4, 8, _t8)
 
@@ -519,6 +556,20 @@ __device__ __forceinline__ void qdeq32_q4_0(const uint8_t* row, int j, uint32_t*
     }
 }
 
+// Q2_0: chunk j is half j%2 of block j/2 (qs bytes 8(j%2)..+7), 2-byte aligned; q - 1 in [-1, 2].
+__device__ __forceinline__ void qdeq32_q2_0(const uint8_t* row, int j, uint32_t* q, float* sc, float* mn) {
+    const uint8_t* b = row + (j >> 1) * 18;
+    sc[0] = sc[1] = ld_f16(b);
+    mn[0] = mn[1] = 0.0f;
+    const unsigned short* p = (const unsigned short*)(b + 2 + 8 * (j & 1));
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const unsigned u = p[i];  // bytes 2i, 2i + 1: elements 8i..8i+7
+#pragma unroll
+        for (int c = 0; c < 4; c++) q[4 * i + c] = h2u((int)((u >> (4 * c)) & 3) - 1, (int)((u >> (4 * c + 2)) & 3) - 1);
+    }
+}
+
 // Q6_K: chunk j of a super-block is quadrant qd = j%4 of half n = (j/4)%2; q - 32 in [-32, 31].
 __device__ __forceinline__ void qdeq32_q6_k(const uint8_t* row, int j, uint32_t* q, float* sc, float* mn) {
     const uint8_t* b = row + (j >> 3) * 210;
@@ -697,6 +748,33 @@ GEMM_QUANT(q4_k, true)
 GEMM_QUANT(q6_k, false)
 GEMM_QUANT(q8_0, true)
 GEMM_QUANT(q4_0, true)
+GEMM_QUANT(q2_0, true)
+
+// Prism Hadamard fold (src/hadamard.rs): y[t][f] = (H . (D . x'))[f] per block of bs features, H
+// normalized Sylvester, D = signs, x' = x (or, with hd > 0, ssm_out's tiled DeltaNet heads
+// [hd, nk, rep] read in grouped order [hd, rep, nk]). grid (k / bs, T), block bs (<= 1024).
+// In place (y == x) only without the permutation.
+extern "C" __global__ void hadamard_fwd(const float* x, float* y, int k, const float* signs, int hd, int nk, int rep) {
+    __shared__ float s[1024];
+    const int bs = blockDim.x, i = threadIdx.x, f = blockIdx.x * bs + i;
+    const size_t t = (size_t)blockIdx.y * k;
+    int src = f;
+    if (hd > 0) {
+        const int d = f % hd, r = (f / hd) % rep, n = f / (hd * rep);
+        src = d + hd * (n + nk * r);
+    }
+    s[i] = x[t + src] * signs[f];
+    for (int h = 1; h < bs; h *= 2) {
+        __syncthreads();
+        float a = 0.0f, c = 0.0f;
+        const bool lo = !(i & h);
+        if (lo) { a = s[i]; c = s[i + h]; }
+        __syncthreads();
+        if (lo) { s[i] = a + c; s[i + h] = a - c; }
+    }
+    __syncthreads();
+    y[t + f] = s[i] * rsqrtf((float)bs);
+}
 
 // ---- int8 prefill GEMM (MXFP4, Q8_0: weights exact in int8), MMQ-style but with two-level x:
 // per token per 32, x = (254 qh + ql) * d / 254 with d = amax / 127 (qh = rint(x / d), ql the

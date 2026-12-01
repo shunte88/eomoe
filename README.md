@@ -4,7 +4,7 @@
 
 # eomoe - everyman's own MoE: a 30B coding model on an 8 GB GPU, faster than llama.cpp
 
-A single-binary Rust server that runs mixture-of-experts models (Q4_K_M / MXFP4 GGUF) on one 8 GB GPU: Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, gpt-oss-20b and GLM-4.7-Flash. It speaks the same HTTP APIs as llama-server, so Claude Code, Codex and OpenAI clients work unchanged.
+A single-binary Rust server that runs mixture-of-experts and hybrid models (Q4_K_M / Q4_0 / MXFP4 / ternary Q2_0 GGUF) on one 8 GB GPU: Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, Qwen3-Coder-Next, gpt-oss-20b, GLM-4.7-Flash, gemma-4-26B-A4B, Qwen3.8-27B and Ternary-Bonsai-2.5-27B. It speaks the same HTTP APIs as llama-server, so Claude Code, Codex and OpenAI clients work unchanged.
 
 NVIDIA GPUs only (CUDA, sm_80 and newer); there is no AMD, Vulkan or ROCm backend. Hardware, coding ability and long-session questions: [docs/faq.md](docs/faq.md).
 

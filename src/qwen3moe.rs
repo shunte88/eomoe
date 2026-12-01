@@ -242,6 +242,8 @@ pub struct Weights {
     pub tok_embd: TensorInfo,
     pub out_norm: TensorInfo,
     pub output: TensorInfo,
+    /// Bonsai 2.5 (prism.hadamard): Hadamard-folded weights, their activation transforms.
+    pub had: Option<crate::hadamard::Hadamard>,
 }
 
 impl Weights {
@@ -408,7 +410,10 @@ impl Weights {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let gdn = hp.qwen35.as_ref().map(|q| (q.nv, q.nk));
+        let had = crate::hadamard::Hadamard::load(&g, |n| g.tensor(n).map(|t| t.dims[0] as usize), gdn)?;
         Ok(Self {
+            had,
             tok_embd: t("token_embd.weight".into())?,
             out_norm: t("output_norm.weight".into())?,
             output,

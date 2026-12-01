@@ -66,6 +66,11 @@ pub const CODER_NEXT_FLOOR_MEAN: f64 = 0.2137;
 pub const QWEN38_TIE: f32 = 0.12;
 pub const QWEN38_FLOOR_MEAN: f64 = 0.0927;
 
+/// Ternary-Bonsai-2.5-27B Q2_0 (tests/golden/greedy_bonsai.json, 78 steps): llama.cpp's `-fa off`
+/// floor (GPU, FFNs on the CPU) 0/78 flips, top-5 set differs on 3 steps, mean |dlogprob| 0.0197.
+pub const BONSAI_TIE: f32 = 0.1;
+pub const BONSAI_FLOOR_MEAN: f64 = 0.0197;
+
 /// gemma-4-26B-A4B-it Q4_0 (tests/golden/greedy_gemma4.json, 109 steps, every prompt starting
 /// with <bos>): llama.cpp's `-fa off` backend floor (GPU, `-ot exps=CPU`) 2/109 flips, top-5 set
 /// differs on 25 steps, mean |dlogprob| 0.2366.

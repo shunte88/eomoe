@@ -16,6 +16,8 @@ pub struct ExpertJob<'a> {
     pub bias: Option<[&'a [u8]; 3]>,
     /// (row of `h`, routing weight)
     pub rows: Vec<(usize, f32)>,
+    /// Bonsai: down's Hadamard-folded input transform.
+    pub down_had: Option<&'a crate::hadamard::Had>,
 }
 
 /// Rows of matvec work per rayon task.
@@ -83,6 +85,9 @@ fn moe_in_pool(jobs: &[ExpertJob], h: &[f32], e: usize, ff: usize, act: crate::q
                     r[t * ff + i] = a[i * n + t];
                 }
             }
+            if let Some(h) = j.down_had {
+                h.fwd(&mut r);
+            }
             r
         })
         .collect();
@@ -125,6 +130,7 @@ pub fn dot(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
         match ty {
             GgmlType::Q4_K => return unsafe { avx2::dot_q4_k(row, x) },
             GgmlType::Q6_K => return unsafe { avx2::dot_q6_k(row, x) },
+            GgmlType::Q2_0 => return unsafe { avx2::dot_q2_0(row, x) },
             _ => {}
         }
     }
@@ -149,6 +155,24 @@ mod avx2 {
         let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
         let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
         _mm_cvtss_f32(s)
+    }
+
+    /// Q2_0: per block d * sum((q - 1) * x), 8 elements (2 bytes) per step.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_q2_0(row: &[u8], x: &[f32]) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        let (sh, m3, one) = (_mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14), _mm256_set1_epi32(3), _mm256_set1_ps(1.0));
+        for (bi, b) in row.as_chunks::<18>().0.iter().enumerate() {
+            let xb = x.as_ptr().add(bi * 64);
+            let mut s = _mm256_setzero_ps();
+            for i in 0..8 {
+                let u = u16::from_le_bytes([b[2 + 2 * i], b[3 + 2 * i]]) as i32;
+                let q = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(u), sh), m3);
+                s = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(q), one), _mm256_loadu_ps(xb.add(8 * i)), s);
+            }
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(f16(b, 0)), s, acc);
+        }
+        hsum(acc)
     }
 
     /// 8 bytes at p, zero-extended to 8 x i32.
@@ -255,6 +279,14 @@ mod tests {
             let got = dot(ty, &row, &x) as f64;
             assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{ty:?}: {got} vs {want}");
         }
+        // Q2_0: 32 blocks of f16 d + 16 code bytes.
+        let row: Vec<u8> = (0..32).flat_map(|b| half::f16::from_f32(0.01 * (b + 1) as f32).to_le_bytes().into_iter().chain((0..16).map(move |i| (b * 16 + i) as u8 * 37))).collect();
+        let x: Vec<f32> = (0..2048).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+        let mut w = vec![0f32; 2048];
+        dequant_row(GgmlType::Q2_0, &row, &mut w);
+        let want: f64 = w.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
+        let got = dot(GgmlType::Q2_0, &row, &x) as f64;
+        assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "Q2_0: {got} vs {want}");
     }
 
     #[test]
@@ -264,7 +296,7 @@ mod tests {
         let uw = blocks(GgmlType::Q4_K, ff, 2);
         let dw = blocks(GgmlType::Q6_K, e * 2, 3);
         let h: Vec<f32> = (0..3 * e).map(|i| ((i * 13 % 29) as f32 - 14.0) / 14.0).collect();
-        let job = ExpertJob { w: [&gw, &uw, &dw], ty: [GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::Q6_K], bias: None, rows: vec![(0, 0.5), (2, 0.25)] };
+        let job = ExpertJob { w: [&gw, &uw, &dw], ty: [GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::Q6_K], bias: None, rows: vec![(0, 0.5), (2, 0.25)], down_had: None };
         let mut out = vec![1f32; 3 * e];
         moe(&[job], &h, e, ff, crate::qwen3moe::Glu::Silu, &mut out);
         // Reference: dequantize everything, plain f64 loops.
@@ -306,7 +338,7 @@ mod tests {
                 let jobs: Vec<ExpertJob> = (0..per)
                     .map(|j| {
                         let w = &ws[(it * per + j) % n_ex];
-                        ExpertJob { w: [&w[0], &w[1], &w[2]], ty: [GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::Q6_K], bias: None, rows: (0..rows).map(|r| ((j + r) % 4, 0.1)).collect() }
+                        ExpertJob { w: [&w[0], &w[1], &w[2]], ty: [GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::Q6_K], bias: None, rows: (0..rows).map(|r| ((j + r) % 4, 0.1)).collect(), down_had: None }
                     })
                     .collect();
                 moe(&jobs, &h, e, ff, crate::qwen3moe::Glu::Silu, &mut out);

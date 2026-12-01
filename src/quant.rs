@@ -57,6 +57,15 @@ pub fn dequant_row(ty: GgmlType, x: &[u8], y: &mut [f32]) {
                 }
             }
         }
+        // Q2_0: d f16, qs[16]: element j = ((qs[j / 4] >> 2 (j % 4)) & 3) - 1.
+        GgmlType::Q2_0 => {
+            for (yb, b) in y.as_chunks_mut::<64>().0.iter_mut().zip(x.as_chunks::<18>().0) {
+                let d = h(b, 0);
+                for (j, o) in yb.iter_mut().enumerate() {
+                    *o = d * (((b[2 + j / 4] >> (2 * (j % 4))) & 3) as i32 - 1) as f32;
+                }
+            }
+        }
         // MXFP4: e8m0 scale byte, then 16 bytes of e2m1 nibbles (low: elements 0..16, high: 16..32).
         GgmlType::MXFP4 => {
             const KV: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]; // doubled e2m1
@@ -169,5 +178,16 @@ mod tests {
         assert_eq!(y[15], 3.5); // (15 - 8) * 0.5
         assert_eq!(y[16], 3.5); // high nibble of qs[0] = 15
         assert_eq!(y[31], -4.0);
+    }
+
+    #[test]
+    fn q2_0_packs_four_codes_per_byte_low_bits_first() {
+        // d = 2 (f16 0x4000); byte 0 = codes 0,1,2,3 -> -1, 0, +1, +2 (times d); the rest code 1 (0).
+        let mut b = vec![0x00, 0x40, 0b11_10_01_00];
+        b.extend([0x55u8; 15]);
+        let mut y = [9f32; 64];
+        dequant_row(GgmlType::Q2_0, &b, &mut y);
+        assert_eq!(y[..4], [-2.0, 0.0, 2.0, 4.0]);
+        assert!(y[4..].iter().all(|&v| v == 0.0));
     }
 }
