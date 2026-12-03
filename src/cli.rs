@@ -107,9 +107,9 @@ pub struct ClientArgs {
     /// API key, if the server was started with --api-key
     #[clap(long, env = "EOMOE_API_KEY")]
     pub api_key: Option<String>,
-    /// Context size the clients are told about
-    #[clap(long, env = "CTX_SIZE", default_value_t = crate::config::DEFAULT_CTX)]
-    pub ctx_size: usize,
+    /// Context size the clients are told about [default: the server's, from /v1/models]
+    #[clap(long, env = "CTX_SIZE")]
+    pub ctx_size: Option<usize>,
     /// Arguments passed through to the client
     #[clap(trailing_var_arg = true, allow_hyphen_values = true)]
     pub args: Vec<String>,
@@ -119,6 +119,21 @@ impl ClientArgs {
     fn base(&self) -> String {
         self.url.as_deref().map_or_else(|| format!("http://127.0.0.1:{}", self.port), |u| u.trim_end_matches('/').to_owned())
     }
+
+    /// --ctx-size, else the running server's n_ctx, else the serve default.
+    fn ctx(&self) -> usize {
+        self.ctx_size.or_else(|| server_ctx(&self.base(), self.api_key.as_deref())).unwrap_or(crate::config::DEFAULT_CTX)
+    }
+}
+
+/// n_ctx from the server's /v1/models meta (None if it is down or doesn't say).
+fn server_ctx(base: &str, key: Option<&str>) -> Option<usize> {
+    let mut r = ureq::get(&format!("{base}/v1/models")).timeout(std::time::Duration::from_secs(3));
+    if let Some(k) = key {
+        r = r.set("Authorization", &format!("Bearer {k}"));
+    }
+    let v: serde_json::Value = serde_json::from_str(&r.call().ok()?.into_string().ok()?).ok()?;
+    v["data"][0]["meta"]["n_ctx"].as_u64().map(|n| n as usize)
 }
 
 /// Where eomoe keeps the model, the clients and their config: $EOMOE_HOME, default
@@ -236,12 +251,14 @@ pub fn codex(a: &ClientArgs) -> Result<(), String> {
         "model_providers.local_llama.wire_api=\"responses\"".to_owned(),
         "model_providers.local_llama.supports_websockets=false".to_owned(),
         "web_search=\"disabled\"".to_owned(),
-        format!("model_context_window={}", a.ctx_size),
+        format!("model_context_window={}", a.ctx()),
     ] {
         c.arg("-c").arg(kv);
     }
     exec(c.args(&a.args))
 }
+
+const CLAUDE_MIN_CTX: usize = 65536;
 
 /// Replace this process with Claude Code, pointed at the local Messages endpoint.
 pub fn claude(a: &ClientArgs) -> Result<(), String> {
@@ -258,7 +275,13 @@ pub fn claude(a: &ClientArgs) -> Result<(), String> {
     c.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1").env("ENABLE_TOOL_SEARCH", "false");
     // "local-code" is unknown to Claude Code, which would assume a 1M window and never compact
     // before the server's context overflows.
-    c.env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", a.ctx_size.to_string());
+    let ctx = a.ctx();
+    if ctx < CLAUDE_MIN_CTX {
+        // Its system prompt + tools are ~20K tokens: below 64K it compacts every few turns, and
+        // each compaction re-prefills the whole prompt (hot box: 6m03s at 32K vs 1m13s at 64K).
+        eprintln!("eomoe: context is {ctx} tokens; Claude Code needs {CLAUDE_MIN_CTX}+ to avoid constant compaction. Restart the server with --ctx-size {CLAUDE_MIN_CTX}.");
+    }
+    c.env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ctx.to_string());
     exec(c.args(["--model", "local-code"]).args(&a.args))
 }
 
@@ -281,6 +304,21 @@ pub const ABOUT: &str = include_str!("about.txt");
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn server_ctx_reads_v1_models_meta() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let _request = c.read(&mut [0; 4096]).unwrap();
+            let body = r#"{"data":[{"id":"local-code","meta":{"n_vocab":1,"n_ctx":65536}}]}"#;
+            write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        });
+        assert_eq!(super::server_ctx(&base, None), Some(65536));
+        assert_eq!(super::server_ctx("http://127.0.0.1:1", None), None, "server down");
+    }
+
     #[test]
     fn about_lists_every_dependency() {
         // Stale after a dependency change? Regenerate: sh tools/gen_about.sh
