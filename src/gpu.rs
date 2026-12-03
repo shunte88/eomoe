@@ -158,6 +158,7 @@ struct Kernels {
     hadamard_fwd: CudaFunction,
     hadamard_fwd1024: CudaFunction,
     swiglu_hadamard1024: CudaFunction,
+    swiglu_hadamard1024_q8: CudaFunction,
     geglu: CudaFunction,
     add_scale: CudaFunction,
     mm_mxfp4: CudaFunction,
@@ -535,6 +536,7 @@ impl GpuModel {
             hadamard_fwd: f("hadamard_fwd")?,
             hadamard_fwd1024: f("hadamard_fwd1024")?,
             swiglu_hadamard1024: f("swiglu_hadamard1024")?,
+            swiglu_hadamard1024_q8: f("swiglu_hadamard1024_q8")?,
             geglu: f("geglu")?,
             add_scale: f("add_scale")?,
             mm_mxfp4: f("mm_mxfp4")?,
@@ -1869,20 +1871,31 @@ impl GpuModel {
                         crate::qwen3moe::Glu::Silu => &self.k.swiglu,
                         crate::qwen3moe::Glu::Gelu => &self.k.geglu,
                     };
+                    let fuse = |d: HadG| d.bs == 1024 && d.perm.0 == 0 && matches!(hp.glu(), crate::qwen3moe::Glu::Silu);
                     match l.ehad {
-                        // Bonsai: swiglu and the down projection's Hadamard in one pass (same sums).
-                        Some((_, d)) if d.bs == 1024 && d.perm.0 == 0 && matches!(hp.glu(), crate::qwen3moe::Glu::Silu) => {
+                        // Bonsai's dense FFN at prefill: swiglu, the down projection's Hadamard and
+                        // its int8 input in one pass, then its one-level GEMM (same sums).
+                        Some((_, d)) if fuse(d) && wm.down.ty == GgmlType::Q2_0 && per_ex >= GEMM_MIN && r * ff <= self.x8_len && one.is_some() => {
+                            let (sg, x8, ri) = (d.signs, self.x8, r as i32);
+                            launch!(self, self.k.swiglu_hadamard1024_q8, ((ff / 1024) as u32, r as u32, 1), 128, [gu, x8, ffi, sg, ri]);
+                            let (p, rb, ki, ei) = (one.unwrap() + down_off, wm.down.row_bytes() as u64, ff as i32, e as i32);
+                            let smem = g8_smem(GEMM_T, 2, true);
+                            launch!(self, self.k.gemm8_q2_0_l1, (e.div_ceil(128) as u32, r.div_ceil(GEMM_T) as u32, 1), 256, smem, [p, rb, ki, x8, dbuf, ei, ri, ei]);
+                        }
+                        // Swiglu and the down projection's Hadamard in one pass (same sums).
+                        Some((_, d)) if fuse(d) => {
                             let sg = d.signs;
                             launch!(self, self.k.swiglu_hadamard1024, ((ff / 1024) as u32, r as u32, 1), 128, [gu, act, ffi, sg]);
+                            self.mm_ids(wm.down.ty, wp, one, down_off, wm.down.row_bytes(), ff, act, dbuf, e, r, per_ex);
                         }
                         ehad => {
                             launch!(self, *glu, ((r * ff).div_ceil(256) as u32, 1, 1), 256, [act, gu, ffi, ri]);
                             if let Some((_, d)) = ehad {
                                 self.hadamard(d, ff, act, act, r);
                             }
+                            self.mm_ids(wm.down.ty, wp, one, down_off, wm.down.row_bytes(), ff, act, dbuf, e, r, per_ex);
                         }
                     }
-                    self.mm_ids(wm.down.ty, wp, one, down_off, wm.down.row_bytes(), ff, act, dbuf, e, r, per_ex);
                     if oai {
                         launch!(self, self.k.bias_ids, (r as u32, 1, 1), 256, [dbuf, wp, bdo, ei2]);
                     }

@@ -861,12 +861,12 @@ extern "C" __global__ void hadamard_fwd(const float* x, float* y, int k, const f
 // no block barrier inside a stage. Thread i holds 8i..8i+7 for h 1..4 (registers) and h 8..128
 // (lane shuffles), then, after one shared transpose, c, c+256, c+512, c+768 (c = i, i + 128) for
 // h 256, 512. grid (k / 1024, T), block 128.
-// LD(f, v) fills v[0..8) with elements f..f+7 of the block's row (before the signs).
-template <class LD>
-__device__ __forceinline__ void hadamard1024_impl(LD ld, float* y, int k, const float* signs) {
+// LD(f, v) fills v[0..8) with elements f..f+7 of the block's row (before the signs); ST(f, v)
+// takes output element f (all lanes together: a warp's 32 lanes hold 32 consecutive f).
+template <class LD, class ST>
+__device__ __forceinline__ void hadamard1024_impl(LD ld, ST st, const float* signs) {
     __shared__ float s[1024];
     const int i = threadIdx.x, lane = i & 31, b0 = blockIdx.x * 1024;
-    const size_t t = (size_t)blockIdx.y * k;
     float v[8];
     ld(b0 + 8 * i, v);
 #pragma unroll
@@ -900,11 +900,12 @@ __device__ __forceinline__ void hadamard1024_impl(LD ld, float* y, int k, const 
             for (int m = 0; m < 4; m++)
                 if (!(m & h)) { const float a = w[m], cc = w[m + h]; w[m] = a + cc; w[m + h] = a - cc; }
 #pragma unroll
-        for (int m = 0; m < 4; m++) y[t + b0 + c + 256 * m] = w[m] * rsqrtf(1024.0f);
+        for (int m = 0; m < 4; m++) st(b0 + c + 256 * m, w[m] * rsqrtf(1024.0f));
     }
 }
 extern "C" __global__ void __launch_bounds__(128) hadamard_fwd1024(const float* x, float* y, int k, const float* signs, int hd, int nk, int rep) {
     const float* xt = x + (size_t)blockIdx.y * k;
+    float* yt = y + (size_t)blockIdx.y * k;
     hadamard1024_impl([&](int f0, float* v) {
         if (hd == 0) {
             const float4 a = *(const float4*)(xt + f0), b = *(const float4*)(xt + f0 + 4);
@@ -916,20 +917,38 @@ extern "C" __global__ void __launch_bounds__(128) hadamard_fwd1024(const float* 
             const int f = f0 + e, d = f % hd, r = (f / hd) % rep, n = f / (hd * rep);
             v[e] = xt[d + hd * (n + nk * r)];
         }
-    }, y, k, signs);
+    }, [&](int f, float o) { yt[f] = o; }, signs);
 }
 // swiglu (same expression) feeding hadamard_fwd1024 (hd 0) in one pass: y[t] = H D silu(g) u for
 // rows t of [gate | up] (2 * ff wide). grid (ff / 1024, T), block 128.
+__device__ __forceinline__ void swiglu8(const float* row, int ff, int f0, float* v) {
+    const float4 g4[2] = {*(const float4*)(row + f0), *(const float4*)(row + f0 + 4)};
+    const float4 u4[2] = {*(const float4*)(row + ff + f0), *(const float4*)(row + ff + f0 + 4)};
+    const float* g = (const float*)g4;
+    const float* u = (const float*)u4;
+#pragma unroll
+    for (int e = 0; e < 8; e++) v[e] = g[e] / (1.0f + expf(-g[e])) * u[e];
+}
 extern "C" __global__ void __launch_bounds__(128) swiglu_hadamard1024(const float* gu, float* y, int ff, const float* signs) {
     const float* row = gu + (size_t)blockIdx.y * 2 * ff;
-    hadamard1024_impl([&](int f0, float* v) {
-        const float4 g4[2] = {*(const float4*)(row + f0), *(const float4*)(row + f0 + 4)};
-        const float4 u4[2] = {*(const float4*)(row + ff + f0), *(const float4*)(row + ff + f0 + 4)};
-        const float* g = (const float*)g4;
-        const float* u = (const float*)u4;
+    float* yt = y + (size_t)blockIdx.y * ff;
+    hadamard1024_impl([&](int f0, float* v) { swiglu8(row, ff, f0, v); }, [&](int f, float o) { yt[f] = o; }, signs);
+}
+// swiglu_hadamard1024 straight into the one-level int8 GEMM input (gemm8_*_l1 without MIN, T rows):
+// quant_x8 qb 1's qh bytes and scales, same expressions (amax is a max: any order). Not its ql
+// words nor x sums, which that GEMM never reads.
+extern "C" __global__ void __launch_bounds__(128) swiglu_hadamard1024_q8(const float* gu, uint32_t* x8, int ff, const float* signs, int T) {
+    const int t = blockIdx.y, lane = threadIdx.x & 31;
+    const float* row = gu + (size_t)t * 2 * ff;
+    hadamard1024_impl([&](int f0, float* v) { swiglu8(row, ff, f0, v); }, [&](int f, float x) {
+        float am = fabsf(x);
 #pragma unroll
-        for (int e = 0; e < 8; e++) v[e] = g[e] / (1.0f + expf(-g[e])) * u[e];
-    }, y, ff, signs);
+        for (int o = 1; o < 32; o *= 2) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        const float d = am / 127.0f, id = am > 0.0f ? 127.0f / am : 0.0f;
+        const int j = f >> 5;
+        ((uint8_t*)(x8 + ((size_t)t * ff / 32 + j) * 16))[lane] = (uint8_t)((int)rintf(x * id) & 0xFF);
+        if (lane == 0) ((float*)(x8 + (size_t)T * ff / 2))[(size_t)j * T + t] = d * (1.0f / 254.0f);
+    }, signs);
 }
 
 // ---- int8 prefill GEMM (MXFP4, Q2_0: weights exact in int8), MMQ-style but with two-level x:

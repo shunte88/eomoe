@@ -2010,6 +2010,14 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
 - Probe 816 -> 848 tok/s. Bench: Bonsai **799.4** (792.4-802.7) prefill / 23.6 decode. llama.cpp re-benched the same day (`-np 1 -ot blk\.(5[6-9]|6[0-3])\.ffn=CPU`; the old unescaped `blk.(56-63)` form now OOMs at context creation): **792.7** (787.0-809.6) / 23.3. One more FFN layer on CPU: 781.9 / 22.0.
 - Gates (gates31): clippy clean; lib 52; phase19_bonsai 2/2 (0.0170 / 0.0152 unchanged); gpt-oss 3, Qwen3.8 5, Qwen3.6 6, gemma4 6, GLM 3, 11b 2, Coder-Next 2: all pass.
 
+## Bonsai prefill: down projection's int8 input from the fused swiglu + Hadamard (2026-12-03)
+
+- `swiglu_hadamard1024_q8` (dense FFN at prefill, Q2_0 down): writes gemm8_q2_0_l1's input directly (quant_x8 qb 1's qh bytes and per-32 scales, same expressions; amax is a max, so the warp-shuffle order is free), and the FFN launches the GEMM on it. Skips ql and the x sums, which the one-level non-MIN GEMM never reads. **Bit-identical**.
+- Probe 848 -> 859 tok/s. Bench: Bonsai **811.0** (807.3-813.5) prefill / 23.6 decode, vs llama.cpp 792.7 / 23.3 the same night (+2.3% / +1.3%; ranges no longer overlap).
+- Tried: exact int -> float by the 1.5 x 2^23 magic in the GEMM epilogue (I2F at 16 / clock / SM on older parts): slower here (848 -> ~816), sm_120's I2FP is fast. Reverted.
+- Remaining: int8 GEMMs 4.83 s of ~6.1 s prefill kernels. gemm8_q2_0_l1's step is ~800 SASS instructions for 32 IMMA (epilogue ~320, x / weight load + decode ~225); ncu would settle it but needs GPU counter access (ERR_NVGPUCTRPERM: NVreg_RestrictProfilingToAdminUsers=0, root).
+- Gates (gates32): clippy clean; lib 52; phase19_bonsai 2/2 (0.0170 / 0.0152 unchanged); gpt-oss 3, Qwen3.8 5, Qwen3.6 6, gemma4 6, GLM 3, 11b 2, Coder-Next 2: all pass.
+
 ## Known gaps at v0.3.0 (2026-12-01)
 
 - ~~MTP gate P2 is half done~~ Closed 2026-12-02: `phase18_qwen38::gpu_accept_matches_plain_decode`. verify([a, b, x, y]) / accept(2) vs decoding a, b, c one at a time: the verify row for b and the next decode step after accept are both within top-5 |dlogprob| 0.002 (measured max 0.00014). **Red check:** with accept replaying n - 1 rows of the DeltaNet stash, the next decode is off by 4.2-9.8, and the gate fails. It runs in the gate chain (phase18 `gpu_` filter).
