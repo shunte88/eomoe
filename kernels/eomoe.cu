@@ -794,6 +794,13 @@ __device__ __forceinline__ void rows_i8(const uint8_t* w0, unsigned long long ro
     }
 MM8_I8(iq2_xxs)
 MM8_I8(nvfp4)
+// Row t's weights at wp[t] + off (Bolt hot experts in decode: one (token, expert) row each).
+extern "C" __global__ void mm8_iq2_xxs_ids(const unsigned long long* wp, unsigned long long off, unsigned long long row_bytes, int k,
+                                           const uint32_t* x8, float* y, int n_rows, int T) {
+    const int t = blockIdx.y;
+    rows_i8<i8c_iq2_xxs>((const uint8_t*)(wp[t] + off), row_bytes, k, x8 + (size_t)t * k / 2, (const float*)(x8 + (size_t)T * k / 2) + t, T,
+                         y + (size_t)t * n_rows, n_rows);
+}
 
 // MXFP4 expert decode (one token per grid row): each warp does MXR rows of one expert so every x
 // float4 it loads feeds MXR blocks (x traffic was ~7.5x the 17-byte weight blocks). Lanes take

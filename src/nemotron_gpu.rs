@@ -64,6 +64,7 @@ struct Kernels {
     store_f16: CudaFunction,
     attention: CudaFunction,
     attention_tc: CudaFunction,
+    attn_merge: CudaFunction,
     scale_inplace: CudaFunction,
     relu2: CudaFunction,
     mamba_conv: CudaFunction,
@@ -73,6 +74,7 @@ struct Kernels {
     gemm_nvfp4: CudaFunction,
     gemm8_iq2_xxs_ids: CudaFunction,
     mm8_iq2_xxs: CudaFunction,
+    mm8_iq2_xxs_ids: CudaFunction,
     mm8_nvfp4: CudaFunction,
     quant_x8: CudaFunction,
     gather_rows: CudaFunction,
@@ -95,6 +97,8 @@ struct Scratch {
     /// Streamed experts: gathered latent rows, up rows, down rows, routing metadata.
     xg: Ptr,
     yu: Ptr,
+    /// Bytes of yu (also the decode attention partials).
+    yu_len: usize,
     yd: Ptr,
     meta: Ptr,
     /// quant_x8 rows for the int8-x matvecs and the IQ2_XXS int8 GEMMs: 2.25 bytes per float.
@@ -119,6 +123,52 @@ struct Stage {
     free: [CudaEvent; 2],
     /// li of each MoE layer, in order.
     moe: Vec<usize>,
+    hot: std::cell::RefCell<Hot>,
+}
+
+/// Hot routed experts in VRAM, the most-used of each MoE layer by routed-token counts since the
+/// last reset; decode runs hits on the GPU while the CPU does the rest. Two tiers of slots per layer:
+/// - slots 0..k1 in VRAM of their own: the top k1, copied device to device out of the staging half
+///   while a streamed prefill has the layer there;
+/// - slots k1..k in the staging halves (idle in decode): the next k - k1, uploaded from the mapped
+///   GGUF at the first step after a streamed prefill (stale), dropped when a stream starts.
+///
+/// ponytail: counts only grow until a reset, no decay and no admission during decode; add both if
+/// long generations drift away from the prompt's experts.
+struct Hot {
+    k1: usize,
+    k: usize,
+    /// Per MoE ordinal, per tier: base of its up slots, then of its down slots.
+    base: Vec<[(Ptr, Ptr); 2]>,
+    /// Per MoE ordinal: bytes of one expert's up / down.
+    size: Vec<(usize, usize)>,
+    /// Per MoE ordinal: slot of each expert / expert in each slot (-1: none).
+    slot: Vec<Vec<i32>>,
+    key: Vec<Vec<i32>>,
+    count: Vec<Vec<u32>>,
+    /// The staged tier wants an upload.
+    stale: bool,
+}
+
+impl Hot {
+    fn addr(&self, n: usize, i: usize) -> (Ptr, Ptr) {
+        let (t, j) = if i < self.k1 { (0, i) } else { (1, i - self.k1) };
+        let ((bu, bd), (su, sd)) = (self.base[n][t], self.size[n]);
+        (bu + (j * su) as u64, bd + (j * sd) as u64)
+    }
+
+    /// Forget the staged tier (a stream is about to overwrite the staging halves).
+    fn drop_staged(&mut self) {
+        for (slot, key) in self.slot.iter_mut().zip(&mut self.key) {
+            for kk in &mut key[self.k1..] {
+                if *kk >= 0 {
+                    slot[*kk as usize] = -1;
+                }
+                *kk = -1;
+            }
+        }
+        self.stale = true;
+    }
 }
 
 pub struct GpuModel {
@@ -200,6 +250,7 @@ impl GpuModel {
             store_f16: f("store_f16")?,
             attention: f("attention")?,
             attention_tc: f("attention_tc")?,
+            attn_merge: f("attn_merge")?,
             scale_inplace: f("scale_inplace")?,
             relu2: f("relu2")?,
             mamba_conv: f("mamba_conv")?,
@@ -209,6 +260,7 @@ impl GpuModel {
             gemm_nvfp4: f("gemm_nvfp4")?,
             gemm8_iq2_xxs_ids: f("gemm8_iq2_xxs_ids")?,
             mm8_iq2_xxs: f("mm8_iq2_xxs")?,
+            mm8_iq2_xxs_ids: f("mm8_iq2_xxs_ids")?,
             mm8_nvfp4: f("mm8_nvfp4")?,
             quant_x8: f("quant_x8")?,
             gather_rows: f("gather_rows")?,
@@ -319,6 +371,7 @@ impl GpuModel {
             logits: alloc(LB * output.n_rows * F)?,
             xg: alloc(np * le * F)?,
             yu: alloc(np * ff_max * F)?,
+            yu_len: np * ff_max * F,
             yd: alloc(np * le * F)?,
             meta: alloc(meta_bytes(np, UB, n_used))?,
             x8: alloc((UB * di.max(widest)).max(np * le.max(ff_max)) * 18 / 8)?,
@@ -327,7 +380,49 @@ impl GpuModel {
         let pin = || unsafe { ctx.alloc_pinned_with_flags::<u8>(stage_bytes, 0) }.map_err(err);
         let _host = [pin()?, pin()?, pin()?];
         let host = [_host[0].as_ptr().map_err(err)? as usize, _host[1].as_ptr().map_err(err)? as usize, _host[2].as_ptr().map_err(err)? as usize];
-        let st = Stage { copy: ctx.new_stream().map_err(err)?, half: [alloc(stage_bytes)?, alloc(stage_bytes)?], host, _host, job: Default::default(), hdone: [ev()?, ev()?, ev()?], ready: [ev()?, ev()?], free: [ev()?, ev()?], moe };
+        let (copy, half) = (ctx.new_stream().map_err(err)?, [alloc(stage_bytes)?, alloc(stage_bytes)?]);
+        // Hot experts: tier 0 in what VRAM is left past the desktop reserve, tier 1 packed into
+        // the staging halves (a layer's slots within one half); the same k slots per layer.
+        let moes: Vec<_> = moe.iter().map(|&li| match &cpu.layers[li].block { Block::Moe(m) => m, _ => unreachable!() }).collect();
+        let size: Vec<(usize, usize)> = moes.iter().map(|m| (m.up.size / m.up.dims[2] as usize, m.down.size / m.down.dims[2] as usize)).collect();
+        let per_k: usize = size.iter().map(|(u, d)| u + d).sum::<usize>().max(1);
+        let n_min = moes.iter().map(|m| m.up.dims[2] as usize).min().unwrap_or(0);
+        let free = result::mem_get_info().map_err(err)?.0.saturating_sub(crate::gpu::VRAM_RESERVE + (64 << 20));
+        let k1 = (free / per_k).min(n_min);
+        let pack = |k2: usize| -> Option<Vec<(Ptr, Ptr)>> {
+            let (mut h, mut off, mut v) = (0, 0, vec![]);
+            for &(u, d) in &size {
+                if off + k2 * (u + d) > stage_bytes {
+                    (h, off) = (h + 1, 0);
+                }
+                if h > 1 || k2 * (u + d) > stage_bytes {
+                    return None;
+                }
+                let b = half[h] + off as u64;
+                v.push((b, b + (k2 * u) as u64));
+                off += k2 * (u + d);
+            }
+            Some(v)
+        };
+        let k2 = (0..=(n_min - k1).min(2 * stage_bytes / per_k)).rev().find(|&k2| pack(k2).is_some()).unwrap_or(0);
+        let tier1 = pack(k2).unwrap_or_default();
+        let mut base = vec![];
+        for (n, &(u, d)) in size.iter().enumerate() {
+            let b = if k1 > 0 { alloc(k1 * (u + d))? } else { 0 };
+            base.push([(b, b + (k1 * u) as u64), tier1.get(n).copied().unwrap_or((0, 0))]);
+        }
+        let hot = Hot {
+            k1,
+            k: k1 + k2,
+            base,
+            size,
+            slot: moes.iter().map(|m| vec![-1; m.up.dims[2] as usize]).collect(),
+            key: moes.iter().map(|_| vec![-1; k1 + k2]).collect(),
+            count: moes.iter().map(|m| vec![0; m.up.dims[2] as usize]).collect(),
+            stale: false,
+        };
+        log::info!("nemotron_h: {} hot experts per MoE layer ({k1} in {} MiB of their own, {k2} in the idle staging halves)", k1 + k2, (k1 * per_k) >> 20);
+        let st = Stage { copy, half, host, _host, job: Default::default(), hdone: [ev()?, ev()?, ev()?], ready: [ev()?, ev()?], free: [ev()?, ev()?], moe, hot: hot.into() };
         drop(alloc);
         Ok(Self { cpu, stream, k, layers, out_norm, output, pt, s, st, n_ctx, n_past: 0, _bufs: bufs, vram_bytes: vram })
     }
@@ -449,23 +544,23 @@ impl GpuModel {
         }
     }
 
-    /// Routed experts of MoE layer li (ordinal n) on the GPU from its staging half: latent rows in
-    /// s.c, their weighted sum back into s.c. Rows are grouped by expert (gemm8_iq2_xxs_ids takes
-    /// each expert's run within a tile as its own pass).
+    /// Expert GEMMs over the (token, expert) rows of `assign`, expert e's up / down weights at
+    /// `at(e)`: latent rows gathered from s.c, outputs in s.yd. Rows are grouped by expert
+    /// (gemm8_iq2_xxs_ids takes each expert's run within a tile as its own pass). Waits on `ready`
+    /// before reading weights. Returns moe_combine's (off, rows, ws).
     #[allow(clippy::too_many_arguments)]
-    fn experts_streamed(&self, li: usize, n: usize, rl: &[f32], ff: usize, urb: usize, drb: usize, le: usize, tn: usize) {
-        let (s, st, h) = (&self.s, &self.st, n % 2);
-        let assign = self.cpu.assign(li, rl);
-        let (base_up, base_dn) = (st.half[h], st.half[h] + (assign.len() * ff * urb) as u64);
+    fn expert_rows(&self, assign: &[Vec<(usize, f32)>], at: impl Fn(usize) -> (Ptr, Ptr), ff: usize, urb: usize, drb: usize, le: usize, tn: usize, ready: Option<&CudaEvent>) -> [Ptr; 3] {
+        let s = &self.s;
         let (mut idx, mut wu, mut wd) = (vec![], vec![], vec![]);
         let mut per_tok: Vec<Vec<(i32, f32)>> = vec![vec![]; tn];
         for (ex, toks) in assign.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
-            for (j, &(ti, w)) in toks.iter().enumerate() {
+            for &(ti, w) in toks {
                 per_tok[ti].push((idx.len() as i32, w));
-                idx.push(toks[j].0 as i32);
+                idx.push(ti as i32);
             }
-            wu.resize(idx.len(), base_up + (ex * ff * urb) as u64);
-            wd.resize(idx.len(), base_dn + (ex * le * drb) as u64);
+            let (u, d) = at(ex);
+            wu.resize(idx.len(), u);
+            wd.resize(idx.len(), d);
         }
         let np = idx.len();
         let mut off = vec![0i32];
@@ -478,35 +573,141 @@ impl GpuModel {
             *n += p.len() as i32;
             Some(*n)
         }));
-        // meta: wu | wd (u64) | idx | off | rows (i32) | ws (f32)
+        // meta: wu | wd (u64) | idx | off | rows (i32) | ws (f32). Stream-ordered: a pageable
+        // async copy is staged before the call returns, and s.meta's last readers run before it.
         let mut blob: Vec<u8> = vec![];
         blob.extend(wu.iter().chain(&wd).flat_map(|v| v.to_le_bytes()));
         blob.extend(idx.iter().chain(&off).chain(&rows).flat_map(|v| v.to_le_bytes()));
         blob.extend(ws.iter().flat_map(|v| v.to_le_bytes()));
-        self.stream.synchronize().expect("sync");
-        unsafe { result::memcpy_htod_sync(s.meta, &blob[..]) }.expect("htod");
+        unsafe { result::memcpy_htod_async(s.meta, &blob[..], self.stream.cu_stream()) }.expect("htod");
         let m = s.meta;
         let (pwu, pwd, pidx) = (m, m + (np * 8) as u64, m + (np * 16) as u64);
         let (poff, prows) = (pidx + (np * 4) as u64, pidx + ((np + tn + 1) * 4) as u64);
         let pws = prows + (rows.len() * 4) as u64;
         let (xg, yu, yd, lat, lei, ffi, npi) = (s.xg, s.yu, s.yd, s.c, le as i32, ff as i32, np as i32);
         launch!(self, self.k.gather_rows, (np as u32, 1, 1), 256, [xg, lat, pidx, lei]);
-        self.stream.wait(&st.ready[h]).expect("wait");
+        if let Some(ev) = ready {
+            self.stream.wait(ev).expect("wait");
+        }
         let (z, ub, db) = (0u64, urb as u64, drb as u64);
         let (gf, ge, gt) = (ff.div_ceil(128) as u32, le.div_ceil(128) as u32, np.div_ceil(64) as u32);
+        // Few rows (decode hits): a matvec per row; the GEMM's tiles would sit mostly idle.
+        let few = np < GEMM_MIN;
         let x8 = self.quant_x8(xg, le, np);
-        launch!(self, self.k.gemm8_iq2_xxs_ids, (gf, gt, 1), 128, G8_SMEM_TI, [pwu, z, ub, lei, x8, yu, ffi, npi]);
+        if few {
+            launch!(self, self.k.mm8_iq2_xxs_ids, (ff.div_ceil(16) as u32, np as u32, 1), 128, [pwu, z, ub, lei, x8, yu, ffi, npi]);
+        } else {
+            launch!(self, self.k.gemm8_iq2_xxs_ids, (gf, gt, 1), 128, G8_SMEM_TI, [pwu, z, ub, lei, x8, yu, ffi, npi]);
+        }
         let n2 = (np * ff) as i32;
         launch!(self, self.k.relu2, ((np * ff).div_ceil(256) as u32, 1, 1), 256, [yu, n2]);
         let x8 = self.quant_x8(yu, ff, np);
-        launch!(self, self.k.gemm8_iq2_xxs_ids, (ge, gt, 1), 128, G8_SMEM_TI, [pwd, z, db, ffi, x8, yd, lei, npi]);
+        if few {
+            launch!(self, self.k.mm8_iq2_xxs_ids, (le.div_ceil(16) as u32, np as u32, 1), 128, [pwd, z, db, ffi, x8, yd, lei, npi]);
+        } else {
+            launch!(self, self.k.gemm8_iq2_xxs_ids, (ge, gt, 1), 128, G8_SMEM_TI, [pwd, z, db, ffi, x8, yd, lei, npi]);
+        }
+        [poff, prows, pws]
+    }
+
+    /// Routed experts of MoE layer li (ordinal n) on the GPU from its staging half: latent rows in
+    /// s.c, their weighted sum back into s.c. Also refreshes the layer's hot experts from the half.
+    #[allow(clippy::too_many_arguments)]
+    fn experts_streamed(&self, li: usize, n: usize, rl: &[f32], ff: usize, urb: usize, drb: usize, le: usize, tn: usize) {
+        let (s, st, h) = (&self.s, &self.st, n % 2);
+        let assign = self.cpu.assign(li, rl);
+        let (base_up, base_dn) = (st.half[h], st.half[h] + (assign.len() * ff * urb) as u64);
+        let at = |e: usize| (base_up + (e * ff * urb) as u64, base_dn + (e * le * drb) as u64);
+        let [poff, prows, pws] = self.expert_rows(&assign, at, ff, urb, drb, le, tn, Some(&st.ready[h]));
+        self.refresh_hot(n, &assign, at);
         st.free[h].record(&self.stream).expect("record");
+        let (lat, yd, lei) = (s.c, s.yd, le as i32);
         unsafe { result::memset_d8_async(lat, 0, tn * le * F, self.stream.cu_stream()) }.expect("memset");
         launch!(self, self.k.moe_combine, (tn as u32, 1, 1), 256, [lat, yd, poff, prows, pws, lei]);
         // Two ahead: half h is free once this layer's GEMMs are done, so n + 2's copy overlaps
         // the next Mamba layer and MoE layer n + 1.
         if n + 2 < st.moe.len() {
             self.prefetch(n + 2);
+        }
+    }
+
+    /// Count this chunk's routed tokens and copy the layer's top-k experts that aren't resident
+    /// into slots not holding a top-k expert (main stream, before the half is released).
+    fn refresh_hot(&self, n: usize, assign: &[Vec<(usize, f32)>], at: impl Fn(usize) -> (Ptr, Ptr)) {
+        let mut hot = self.st.hot.borrow_mut();
+        let k1 = hot.k1;
+        if k1 == 0 {
+            return;
+        }
+        let ((ub, db), cs) = (hot.size[n], self.stream.cu_stream());
+        hot.count[n].iter_mut().zip(assign).for_each(|(c, t)| *c += t.len() as u32);
+        let mut order: Vec<usize> = (0..hot.count[n].len()).collect();
+        order.sort_by_key(|&e| std::cmp::Reverse(hot.count[n][e]));
+        let top = &order[..k1];
+        // The staged tier was dropped when this stream began: residents are all in tier 0.
+        let mut keep = vec![false; k1];
+        top.iter().filter(|&&e| hot.slot[n][e] >= 0).for_each(|&e| keep[hot.slot[n][e] as usize] = true);
+        let mut free = (0..k1).filter(|&i| !keep[i]);
+        let missing: Vec<usize> = top.iter().copied().filter(|&e| hot.slot[n][e] < 0).collect();
+        for e in missing {
+            let i = free.next().expect("a free slot per non-resident top-k1 expert");
+            let old = hot.key[n][i];
+            if old >= 0 {
+                hot.slot[n][old as usize] = -1;
+            }
+            (hot.key[n][i], hot.slot[n][e]) = (e as i32, i as i32);
+            let ((du, dd), (u, d)) = (hot.addr(n, i), at(e));
+            unsafe { result::memcpy_dtod_async(du, u, ub, cs) }.expect("dtod");
+            unsafe { result::memcpy_dtod_async(dd, d, db, cs) }.expect("dtod");
+        }
+    }
+
+    /// Upload the staged tier: per layer the most-used experts not in tier 0, from the mapped GGUF.
+    fn load_staged(&self) {
+        let mut hot = self.st.hot.borrow_mut();
+        hot.stale = false;
+        if hot.k == hot.k1 {
+            return;
+        }
+        // Nothing may still read or fill the halves.
+        self.stream.synchronize().expect("sync");
+        self.st.copy.synchronize().expect("sync");
+        if let Some((_, rx)) = self.st.job.borrow_mut().take() {
+            rx.recv().ok();
+        }
+        for (n, &li) in self.st.moe.iter().enumerate() {
+            let Block::Moe(m) = &self.cpu.layers[li].block else { unreachable!() };
+            let ((ub, db), (wu, wd)) = (hot.size[n], (self.cpu.g.data(&m.up), self.cpu.g.data(&m.down)));
+            let mut order: Vec<usize> = (0..hot.count[n].len()).filter(|&e| hot.slot[n][e] < 0).collect();
+            order.sort_by_key(|&e| std::cmp::Reverse(hot.count[n][e]));
+            for (i, &e) in (hot.k1..hot.k).zip(&order) {
+                (hot.key[n][i], hot.slot[n][e]) = (e as i32, i as i32);
+                let (du, dd) = hot.addr(n, i);
+                unsafe { result::memcpy_htod_sync(du, &wu[e * ub..][..ub]) }.expect("htod");
+                unsafe { result::memcpy_htod_sync(dd, &wd[e * db..][..db]) }.expect("htod");
+            }
+        }
+    }
+
+    /// Routed experts of MoE layer li (ordinal n), few tokens: the hot ones on the GPU while the
+    /// CPU does the rest; the weighted sum into s.c.
+    #[allow(clippy::too_many_arguments)]
+    fn experts_split(&self, li: usize, n: usize, lat: &[f32], rl: &[f32], ff: usize, urb: usize, drb: usize, le: usize, tn: usize) {
+        let mut assign = self.cpu.assign(li, rl);
+        let hot = self.st.hot.borrow();
+        let mut hits = vec![vec![]; assign.len()];
+        for (e, t) in assign.iter_mut().enumerate().filter(|(e, _)| hot.slot[n][*e] >= 0) {
+            hits[e] = std::mem::take(t);
+        }
+        let comb = hits.iter().any(|t| !t.is_empty()).then(|| {
+            let at = |e: usize| hot.addr(n, hot.slot[n][e] as usize);
+            self.expert_rows(&hits, at, ff, urb, drb, le, tn, None)
+        });
+        let acc = self.cpu.experts_of(li, lat, &assign);
+        self.htod(self.s.c, &acc);
+        if let Some([poff, prows, pws]) = comb {
+            let (lat, yd, lei) = (self.s.c, self.s.yd, le as i32);
+            launch!(self, self.k.moe_combine, (tn as u32, 1, 1), 256, [lat, yd, poff, prows, pws, lei]);
         }
     }
 
@@ -524,7 +725,11 @@ impl GpuModel {
         let nc = di + 2 * ng * ds;
         let (eps, ei, tg) = (c.eps, e as i32, tn as u32);
         let stream = tn >= STREAM_MIN;
+        if !stream && self.st.hot.borrow().stale {
+            self.load_staged();
+        }
         if stream {
+            self.st.hot.borrow_mut().drop_staged();
             self.prefetch(0);
             if self.st.moe.len() > 1 {
                 self.prefetch(1);
@@ -562,10 +767,18 @@ impl GpuModel {
                     launch!(self, self.k.store_f16, g16, 256, [vd, vp, n16]);
                     let (kcc, vcc, pt, att) = (*kc, *vc, self.pt, s.y);
                     let (nhi, nkvi, hdi, pos0, scale, z, win) = (nhq as i32, *nkv as i32, hd as i32, self.n_past as i32, 1.0 / (hd as f32).sqrt(), 0u64, 0i32);
-                    if hd == 128 && tn >= 16 && nhq / *nkv <= 64 {
-                        // Tensor-core flash attention, one pass (no split, so no partials).
-                        let (gy, ti) = (tn.div_ceil(64 / (nhq / *nkv)) as u32, tn as i32);
-                        launch!(self, self.k.attention_tc, (*nkv as u32, gy, 1), 128, [qp, kcc, vcc, pt, att, nhi, nkvi, pos0, ti, scale, z, z, win]);
+                    if hd == 128 && nhq / *nkv <= 64 {
+                        // Tensor-core flash attention. Few tokens: the positions split over
+                        // blocks (64 each, partials in s.yu, idle here), merged after.
+                        let (gy, ti) = (tn.div_ceil(64 / (nhq / *nkv)), tn as i32);
+                        let cap = (self.s.yu_len / (tn * nhq * (hd + 2) * F)).max(1);
+                        let sk = if tn >= 16 { 1 } else { (self.n_past + tn).div_ceil(64).min(240 / (*nkv * gy)).min(cap).max(1) };
+                        let (part, ski) = (s.yu, sk as i32);
+                        launch!(self, self.k.attention_tc, (*nkv as u32, gy as u32, sk as u32), 128, [qp, kcc, vcc, pt, att, nhi, nkvi, pos0, ti, scale, part, z, win]);
+                        if sk > 1 {
+                            let rows = (tn * nhq) as i32;
+                            launch!(self, self.k.attn_merge, ((tn * nhq) as u32, 1, 1), hd as u32, [part, att, rows, ski]);
+                        }
                     } else {
                         launch!(self, self.k.attention, (nhq as u32, tg, 1), 256, [qp, kcc, vcc, pt, att, nhi, nkvi, hdi, pos0, scale, z, win]);
                     }
@@ -585,8 +798,7 @@ impl GpuModel {
                     if stream {
                         self.experts_streamed(li, *n, &rl, *ff, *urb, *drb, lat_down.n_rows, tn);
                     } else {
-                        let acc = c.experts(li, &lat, &rl);
-                        self.htod(s.c, &acc);
+                        self.experts_split(li, *n, &lat, &rl, *ff, *urb, *drb, lat_down.n_rows, tn);
                     }
                     self.mm(lat_up, s.c, s.y, tn);
                     self.add(s.o, s.y, tn * e);
@@ -638,6 +850,7 @@ impl Engine for GpuModel {
                 unsafe { result::memset_d8_sync(s, 0, c.d_inner * c.d_state * F) }.expect("memset");
             }
         }
+        self.st.hot.borrow_mut().count.iter_mut().for_each(|c| c.fill(0));
         self.n_past = 0;
     }
 

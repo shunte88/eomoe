@@ -305,9 +305,13 @@ impl CpuModel {
     }
 
     pub(crate) fn experts(&self, li: usize, lat: &[f32], logits: &[f32]) -> Vec<f32> {
+        self.experts_of(li, lat, &self.assign(li, logits))
+    }
+
+    /// The weighted expert sums of `assign` (expert -> (token, weight)) per latent row of lat.
+    pub(crate) fn experts_of(&self, li: usize, lat: &[f32], assign: &[Vec<(usize, f32)>]) -> Vec<f32> {
         let Block::Moe(m) = &self.layers[li].block else { unreachable!() };
         let (le, ff) = (m.latent_down.dims[1] as usize, m.up.dims[1] as usize);
-        let assign = self.assign(li, logits);
         let t_n = lat.len() / le;
         let jobs: Vec<(usize, &Vec<(usize, f32)>)> = assign.iter().enumerate().filter(|(_, t)| !t.is_empty()).collect();
         let (wu, wd, urb, drb) = (self.g.data(&m.up), self.g.data(&m.down), m.up.row_bytes(), m.down.row_bytes());

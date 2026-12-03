@@ -84,7 +84,7 @@ pub const MAX_SEQ: usize = 16;
 /// before the expert cache claims the rest of VRAM.
 const SERVE_SEQS: usize = 4;
 /// VRAM left free after sizing the expert cache to "as much as fits".
-const VRAM_RESERVE: usize = 512 << 20;
+pub(crate) const VRAM_RESERVE: usize = 512 << 20;
 /// VRAM always left free, even under an explicit --cache-mib.
 const VRAM_FLOOR: usize = 128 << 20;
 
