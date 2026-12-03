@@ -17,6 +17,9 @@ type Ptr = CUdeviceptr;
 const F: usize = 4;
 /// Tokens per forward chunk: scratch, including chunk x n_vocab logits, is sized for this many.
 const UB: usize = 1024;
+/// A streamed prefill takes up to SB tokens per pass over the layers, in UB pieces per layer, so
+/// each MoE layer's experts cross PCIe once per SB tokens; only the residual stream is SB long.
+const SB: usize = 8192;
 /// Logit rows per chunk when every row's logits are wanted (forward); forward_last computes one.
 const LB: usize = 256;
 /// Batches of at least this many tokens take the tiled GEMMs (Q8_0, F32).
@@ -361,7 +364,7 @@ impl GpuModel {
         let n_used = cpu.layers.iter().filter_map(|l| if let Block::Moe(m) = &l.block { Some(m.n_expert_used) } else { None }).max().unwrap_or(0);
         let (np, le) = (max_rows(UB, n_used), cpu.layers.iter().find_map(|l| if let Block::Moe(m) = &l.block { Some(m.latent_down.dims[1] as usize) } else { None }).unwrap_or(0));
         let s = Scratch {
-            x: alloc(UB * e * F)?,
+            x: alloc(SB * e * F)?,
             h: alloc(UB * e * F)?,
             big: alloc(UB * widest * F)?,
             c: alloc(UB * nc.max(e) * F)?,
@@ -613,17 +616,20 @@ impl GpuModel {
     /// Routed experts of MoE layer li (ordinal n) on the GPU from its staging half: latent rows in
     /// s.c, their weighted sum back into s.c. Also refreshes the layer's hot experts from the half.
     #[allow(clippy::too_many_arguments)]
-    fn experts_streamed(&self, li: usize, n: usize, rl: &[f32], ff: usize, urb: usize, drb: usize, le: usize, tn: usize) {
+    fn experts_streamed(&self, li: usize, n: usize, rl: &[f32], ff: usize, urb: usize, drb: usize, le: usize, tn: usize, last: bool) {
         let (s, st, h) = (&self.s, &self.st, n % 2);
         let assign = self.cpu.assign(li, rl);
         let (base_up, base_dn) = (st.half[h], st.half[h] + (assign.len() * ff * urb) as u64);
         let at = |e: usize| (base_up + (e * ff * urb) as u64, base_dn + (e * le * drb) as u64);
         let [poff, prows, pws] = self.expert_rows(&assign, at, ff, urb, drb, le, tn, Some(&st.ready[h]));
         self.refresh_hot(n, &assign, at);
-        st.free[h].record(&self.stream).expect("record");
         let (lat, yd, lei) = (s.c, s.yd, le as i32);
         unsafe { result::memset_d8_async(lat, 0, tn * le * F, self.stream.cu_stream()) }.expect("memset");
         launch!(self, self.k.moe_combine, (tn as u32, 1, 1), 256, [lat, yd, poff, prows, pws, lei]);
+        if !last {
+            return;
+        }
+        st.free[h].record(&self.stream).expect("record");
         // Two ahead: half h is free once this layer's GEMMs are done, so n + 2's copy overlaps
         // the next Mamba layer and MoE layer n + 1.
         if n + 2 < st.moe.len() {
@@ -716,6 +722,7 @@ impl GpuModel {
     fn chunk(&mut self, tokens: &[u32], all: bool) {
         let (c, s) = (&self.cpu, &self.s);
         let (e, tn) = (c.n_embd, tokens.len());
+        let total = tn;
         let mut x = vec![0f32; tn * e];
         for (r, &t) in x.chunks_exact_mut(e).zip(tokens) {
             crate::quant::dequant_row(c.tok_embd.ty, c.g.row(&c.tok_embd, t as usize), r);
@@ -736,73 +743,77 @@ impl GpuModel {
             }
         }
         for (li, (norm, b)) in self.layers.iter().enumerate() {
-            let (x, h, wn) = (s.x, s.h, *norm);
-            launch!(self, self.k.rmsnorm, (tg, 1, 1), 256, [h, x, wn, ei, eps]);
-            match b {
-                DBlock::Mamba { ssm_in, in_scale, conv, conv_b, dt_b, a, d, norm, out, out_scale, conv_st, ssm_st } => {
-                    let np = ssm_in.n_rows;
-                    self.mm(ssm_in, h, s.big, tn);
-                    self.scale(s.big, *in_scale, tn * np);
-                    let (cv, inp, ins, st, w, bb, chi, ni, kci) = (s.c, s.big + (di * F) as u64, np as i32, *conv_st, *conv, *conv_b, nc as i32, tn as i32, dc as i32);
-                    launch!(self, self.k.mamba_conv, (nc.div_ceil(256) as u32, 1, 1), 256, [cv, inp, ins, st, w, bb, chi, ni, kci]);
-                    let (y, dt, dtb, aa, dd, ss) = (s.y, s.big + ((di + nc) * F) as u64, *dt_b, *a, *d, *ssm_st);
-                    let (nhi, hdi, ngi) = (nh as i32, (di / nh) as i32, ng as i32);
-                    launch!(self, self.k.mamba_scan, (di.div_ceil(8) as u32, 1, 1), 256, [y, cv, chi, dt, ins, dtb, aa, dd, ss, nhi, hdi, ngi, ni]);
-                    let (z, nw, dii, gs) = (s.big, *norm, di as i32, (di / ng) as i32);
-                    launch!(self, self.k.mamba_gate_norm, ((tn * ng) as u32, 1, 1), 256, [y, z, ins, nw, dii, gs, eps]);
-                    self.mm(out, s.y, s.o, tn);
-                    self.scale(s.o, *out_scale, tn * e);
-                    self.add(s.x, s.o, tn * e);
-                }
-                DBlock::Attn { q, k, v, o, nkv, kc, vc } => {
-                    let (hd, nhq) = (c.head_dim, c.n_head);
-                    let kvd = nkv * hd;
-                    let (qp, kp, vp) = (s.big, s.big + (tn * nhq * hd * F) as u64, s.big + (tn * (nhq * hd + kvd) * F) as u64);
-                    self.mm(q, h, qp, tn);
-                    self.mm(k, h, kp, tn);
-                    self.mm(v, h, vp, tn);
-                    let (kd, vd, n16) = (*kc + (self.n_past * kvd * 2) as u64, *vc + (self.n_past * kvd * 2) as u64, (tn * kvd) as i32);
-                    let g16 = ((tn * kvd).div_ceil(256) as u32, 1, 1);
-                    launch!(self, self.k.store_f16, g16, 256, [kd, kp, n16]);
-                    launch!(self, self.k.store_f16, g16, 256, [vd, vp, n16]);
-                    let (kcc, vcc, pt, att) = (*kc, *vc, self.pt, s.y);
-                    let (nhi, nkvi, hdi, pos0, scale, z, win) = (nhq as i32, *nkv as i32, hd as i32, self.n_past as i32, 1.0 / (hd as f32).sqrt(), 0u64, 0i32);
-                    if hd == 128 && nhq / *nkv <= 64 {
-                        // Tensor-core flash attention. Few tokens: the positions split over
-                        // blocks (64 each, partials in s.yu, idle here), merged after.
-                        let (gy, ti) = (tn.div_ceil(64 / (nhq / *nkv)), tn as i32);
-                        let cap = (self.s.yu_len / (tn * nhq * (hd + 2) * F)).max(1);
-                        let sk = if tn >= 16 { 1 } else { (self.n_past + tn).div_ceil(64).min(240 / (*nkv * gy)).min(cap).max(1) };
-                        let (part, ski) = (s.yu, sk as i32);
-                        launch!(self, self.k.attention_tc, (*nkv as u32, gy as u32, sk as u32), 128, [qp, kcc, vcc, pt, att, nhi, nkvi, pos0, ti, scale, part, z, win]);
-                        if sk > 1 {
-                            let rows = (tn * nhq) as i32;
-                            launch!(self, self.k.attn_merge, ((tn * nhq) as u32, 1, 1), hd as u32, [part, att, rows, ski]);
+            for off in (0..total).step_by(UB) {
+                let tn = (total - off).min(UB);
+                let (tg, xs, pos) = (tn as u32, s.x + (off * e * F) as u64, self.n_past + off);
+                let (x, h, wn) = (xs, s.h, *norm);
+                launch!(self, self.k.rmsnorm, (tg, 1, 1), 256, [h, x, wn, ei, eps]);
+                match b {
+                    DBlock::Mamba { ssm_in, in_scale, conv, conv_b, dt_b, a, d, norm, out, out_scale, conv_st, ssm_st } => {
+                        let np = ssm_in.n_rows;
+                        self.mm(ssm_in, h, s.big, tn);
+                        self.scale(s.big, *in_scale, tn * np);
+                        let (cv, inp, ins, st, w, bb, chi, ni, kci) = (s.c, s.big + (di * F) as u64, np as i32, *conv_st, *conv, *conv_b, nc as i32, tn as i32, dc as i32);
+                        launch!(self, self.k.mamba_conv, (nc.div_ceil(256) as u32, 1, 1), 256, [cv, inp, ins, st, w, bb, chi, ni, kci]);
+                        let (y, dt, dtb, aa, dd, ss) = (s.y, s.big + ((di + nc) * F) as u64, *dt_b, *a, *d, *ssm_st);
+                        let (nhi, hdi, ngi) = (nh as i32, (di / nh) as i32, ng as i32);
+                        launch!(self, self.k.mamba_scan, (di.div_ceil(8) as u32, 1, 1), 256, [y, cv, chi, dt, ins, dtb, aa, dd, ss, nhi, hdi, ngi, ni]);
+                        let (z, nw, dii, gs) = (s.big, *norm, di as i32, (di / ng) as i32);
+                        launch!(self, self.k.mamba_gate_norm, ((tn * ng) as u32, 1, 1), 256, [y, z, ins, nw, dii, gs, eps]);
+                        self.mm(out, s.y, s.o, tn);
+                        self.scale(s.o, *out_scale, tn * e);
+                        self.add(xs, s.o, tn * e);
+                    }
+                    DBlock::Attn { q, k, v, o, nkv, kc, vc } => {
+                        let (hd, nhq) = (c.head_dim, c.n_head);
+                        let kvd = nkv * hd;
+                        let (qp, kp, vp) = (s.big, s.big + (tn * nhq * hd * F) as u64, s.big + (tn * (nhq * hd + kvd) * F) as u64);
+                        self.mm(q, h, qp, tn);
+                        self.mm(k, h, kp, tn);
+                        self.mm(v, h, vp, tn);
+                        let (kd, vd, n16) = (*kc + (pos * kvd * 2) as u64, *vc + (pos * kvd * 2) as u64, (tn * kvd) as i32);
+                        let g16 = ((tn * kvd).div_ceil(256) as u32, 1, 1);
+                        launch!(self, self.k.store_f16, g16, 256, [kd, kp, n16]);
+                        launch!(self, self.k.store_f16, g16, 256, [vd, vp, n16]);
+                        let (kcc, vcc, pt, att) = (*kc, *vc, self.pt, s.y);
+                        let (nhi, nkvi, hdi, pos0, scale, z, win) = (nhq as i32, *nkv as i32, hd as i32, pos as i32, 1.0 / (hd as f32).sqrt(), 0u64, 0i32);
+                        if hd == 128 && nhq / *nkv <= 64 {
+                            // Tensor-core flash attention. Few tokens: the positions split over
+                            // blocks (64 each, partials in s.yu, idle here), merged after.
+                            let (gy, ti) = (tn.div_ceil(64 / (nhq / *nkv)), tn as i32);
+                            let cap = (self.s.yu_len / (tn * nhq * (hd + 2) * F)).max(1);
+                            let sk = if tn >= 16 { 1 } else { (pos + tn).div_ceil(64).min(240 / (*nkv * gy)).min(cap).max(1) };
+                            let (part, ski) = (s.yu, sk as i32);
+                            launch!(self, self.k.attention_tc, (*nkv as u32, gy as u32, sk as u32), 128, [qp, kcc, vcc, pt, att, nhi, nkvi, pos0, ti, scale, part, z, win]);
+                            if sk > 1 {
+                                let rows = (tn * nhq) as i32;
+                                launch!(self, self.k.attn_merge, ((tn * nhq) as u32, 1, 1), hd as u32, [part, att, rows, ski]);
+                            }
+                        } else {
+                            launch!(self, self.k.attention, (nhq as u32, tg, 1), 256, [qp, kcc, vcc, pt, att, nhi, nkvi, hdi, pos0, scale, z, win]);
                         }
-                    } else {
-                        launch!(self, self.k.attention, (nhq as u32, tg, 1), 256, [qp, kcc, vcc, pt, att, nhi, nkvi, hdi, pos0, scale, z, win]);
+                        self.mm(o, s.y, s.o, tn);
+                        self.add(xs, s.o, tn * e);
                     }
-                    self.mm(o, s.y, s.o, tn);
-                    self.add(s.x, s.o, tn * e);
-                }
-                DBlock::Moe { router, lat_down, lat_up, up_sh, down_sh, n, ff, urb, drb } => {
-                    self.mm(lat_down, h, s.c, tn);
-                    self.mm(router, h, s.rl, tn);
-                    let rl = self.dtoh(s.rl, tn * router.n_rows);
-                    let lat = if stream { vec![] } else { self.dtoh(s.c, tn * lat_down.n_rows) };
-                    // The shared expert runs on the GPU while the CPU takes the routed ones.
-                    self.mm(up_sh, h, s.big, tn);
-                    let (bg, n2) = (s.big, (tn * up_sh.n_rows) as i32);
-                    launch!(self, self.k.relu2, ((tn * up_sh.n_rows).div_ceil(256) as u32, 1, 1), 256, [bg, n2]);
-                    self.mm(down_sh, s.big, s.o, tn);
-                    if stream {
-                        self.experts_streamed(li, *n, &rl, *ff, *urb, *drb, lat_down.n_rows, tn);
-                    } else {
-                        self.experts_split(li, *n, &lat, &rl, *ff, *urb, *drb, lat_down.n_rows, tn);
+                    DBlock::Moe { router, lat_down, lat_up, up_sh, down_sh, n, ff, urb, drb } => {
+                        self.mm(lat_down, h, s.c, tn);
+                        self.mm(router, h, s.rl, tn);
+                        let rl = self.dtoh(s.rl, tn * router.n_rows);
+                        let lat = if stream { vec![] } else { self.dtoh(s.c, tn * lat_down.n_rows) };
+                        // The shared expert runs on the GPU while the CPU takes the routed ones.
+                        self.mm(up_sh, h, s.big, tn);
+                        let (bg, n2) = (s.big, (tn * up_sh.n_rows) as i32);
+                        launch!(self, self.k.relu2, ((tn * up_sh.n_rows).div_ceil(256) as u32, 1, 1), 256, [bg, n2]);
+                        self.mm(down_sh, s.big, s.o, tn);
+                        if stream {
+                            self.experts_streamed(li, *n, &rl, *ff, *urb, *drb, lat_down.n_rows, tn, off + tn == total);
+                        } else {
+                            self.experts_split(li, *n, &lat, &rl, *ff, *urb, *drb, lat_down.n_rows, tn);
+                        }
+                        self.mm(lat_up, s.c, s.y, tn);
+                        self.add(s.o, s.y, tn * e);
+                        self.add(xs, s.o, tn * e);
                     }
-                    self.mm(lat_up, s.c, s.y, tn);
-                    self.add(s.o, s.y, tn * e);
-                    self.add(s.x, s.o, tn * e);
                 }
             }
         }
@@ -867,7 +878,7 @@ impl Engine for GpuModel {
 
     fn forward_last(&mut self, tokens: &[u32]) -> Vec<f32> {
         let nv = self.output.n_rows;
-        for ch in tokens.chunks(UB) {
+        for ch in tokens.chunks(SB) {
             self.chunk(ch, false);
         }
         self.dtoh(self.s.logits, nv)

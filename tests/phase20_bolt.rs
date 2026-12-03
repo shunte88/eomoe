@@ -89,6 +89,42 @@ fn gpu_decode_matches_oracle() {
     common::greedy_floor_gate(&mut common::Decode(m), "greedy_bolt.json", common::BOLT_TIE, common::BOLT_FLOOR_MEAN);
 }
 
+/// A long prompt in one superchunk (each MoE layer staged once, the layer run over UB pieces)
+/// against the same tokens fed in calls under UB: the same last-row logits and greedy follow-up.
+#[test]
+#[ignore = "needs the Nemotron 3.5 Bolt model file and a CUDA GPU"]
+fn gpu_superchunk_matches_pieces() {
+    use eomoe::qwen3moe::Engine;
+    let all = Tokenizer::from_gguf(&Gguf::open(path()).unwrap())
+        .unwrap()
+        .encode(&std::fs::read_to_string("tests/golden/long_prompt.txt").unwrap(), false);
+    let toks = &all[..2600];
+    let mut m = eomoe::nemotron_gpu::GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
+    let run = |m: &mut eomoe::nemotron_gpu::GpuModel, pieces: &[&[u32]]| {
+        m.truncate(0);
+        let mut l = vec![];
+        for p in pieces {
+            l = m.forward_last(p);
+        }
+        let first = common::log_softmax(&l);
+        let mut out = vec![];
+        for _ in 0..8 {
+            let next = l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            out.push(next);
+            l = m.forward_last(&[next]);
+        }
+        (first, out)
+    };
+    let (la, ta) = run(&mut m, &[toks]);
+    let (lb, tb) = run(&mut m, &toks.chunks(1000).collect::<Vec<_>>());
+    let mut idx: Vec<usize> = (0..la.len()).collect();
+    idx.select_nth_unstable_by(4, |x, y| la[*y].total_cmp(&la[*x]));
+    let d = idx[..5].iter().map(|&i| (la[i] - lb[i]).abs()).fold(0f32, f32::max);
+    println!("superchunk vs pieces: max top-5 |dlogprob| {d:.5}, tokens {ta:?} / {tb:?}");
+    assert!(d <= 0.05, "max top-5 |dlogprob| {d}");
+    assert_eq!(ta, tb);
+}
+
 #[test]
 #[ignore = "speed probe: needs the Nemotron 3.5 Bolt model file and a CUDA GPU"]
 fn speed_probe() {
