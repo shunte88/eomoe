@@ -71,6 +71,11 @@ pub const QWEN38_FLOOR_MEAN: f64 = 0.0927;
 pub const BONSAI_TIE: f32 = 0.1;
 pub const BONSAI_FLOOR_MEAN: f64 = 0.0197;
 
+/// Nemotron 3.5 Bolt (tests/golden/greedy_bolt.json, 109 steps): llama.cpp's `-fa off` floor
+/// (GPU, experts on the CPU) 2/109 flips, top-5 set differs on 20 steps, mean |dlogprob| 0.1494.
+pub const BOLT_TIE: f32 = 0.1;
+pub const BOLT_FLOOR_MEAN: f64 = 0.1494;
+
 /// gemma-4-26B-A4B-it Q4_0 (tests/golden/greedy_gemma4.json, 109 steps, every prompt starting
 /// with <bos>): llama.cpp's `-fa off` backend floor (GPU, `-ot exps=CPU`) 2/109 flips, top-5 set
 /// differs on 25 steps, mean |dlogprob| 0.2366.

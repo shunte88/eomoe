@@ -65,3 +65,10 @@ fn dequant_matches_gguf_py() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs the Nemotron 3.5 Bolt model file"]
+fn cpu_matches_oracle() {
+    let mut m = eomoe::nemotron::CpuModel::new(Gguf::open(path()).unwrap()).unwrap();
+    common::greedy_floor_gate(&mut m, "greedy_bolt.json", common::BOLT_TIE, common::BOLT_FLOOR_MEAN);
+}

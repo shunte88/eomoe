@@ -15,6 +15,7 @@ pub mod gpu;
 pub mod glm;
 pub mod gptoss;
 pub mod hadamard;
+pub mod nemotron;
 pub mod harmony;
 pub mod quant;
 pub mod qwen35;
