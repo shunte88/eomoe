@@ -1038,6 +1038,11 @@ __device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long r
             const int t = i >> 3, l = 4 * (i & 7);
             float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (t >= ts && t < te) v = *(const float4*)&x[(size_t)(t0 + t) * xst + 32 * j + l];
+            if constexpr (!LO) {  // no mins (NVFP4, Q8_0): no lo half, no sums
+                *(__half2*)&xh[t][l] = __floats2half2_rn(v.x, v.y);
+                *(__half2*)&xh[t][l + 2] = __floats2half2_rn(v.z, v.w);
+                continue;
+            }
             split_h2(v.x, v.y, *(uint32_t*)&xh[t][l], *(uint32_t*)&xl[t][l]);
             split_h2(v.z, v.w, *(uint32_t*)&xh[t][l + 2], *(uint32_t*)&xl[t][l + 2]);
             float sum = (v.x + v.y) + (v.z + v.w);
@@ -1088,7 +1093,13 @@ __device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long r
                 for (int hk = 0; hk < 2; hk++) {
                     if constexpr (LO) mma16816(p, a[hk][m], lo[hk][0], lo[hk][1]);
                     mma16816(p, a[hk][m], h[hk][0], h[hk][1]);
-                    if (!PER32 || hk == 1) {
+                    if (!LO && (!PER32 || hk == 1)) {
+                        acc[m][n][0] += sc[hk][m][0] * p[0];
+                        acc[m][n][1] += sc[hk][m][0] * p[1];
+                        acc[m][n][2] += sc[hk][m][1] * p[2];
+                        acc[m][n][3] += sc[hk][m][1] * p[3];
+                        p[0] = p[1] = p[2] = p[3] = 0.0f;
+                    } else if (!PER32 || hk == 1) {
                         const float s0 = PER32 ? xsum[0][0] + xsum[1][0] : xsum[hk][0];
                         const float s1 = PER32 ? xsum[0][1] + xsum[1][1] : xsum[hk][1];
                         acc[m][n][0] += sc[hk][m][0] * p[0] - mn[hk][m][0] * s0;
