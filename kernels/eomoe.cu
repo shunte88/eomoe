@@ -369,8 +369,6 @@ MM_QUANT(q4_k, 1, )
 MM_QUANT(q6_k, 1, )
 MM_QUANT(q4_k, 8, _t8)
 MM_QUANT(q6_k, 8, _t8)
-MM_QUANT(q4_k, 4, _t4)
-MM_QUANT(q6_k, 4, _t4)
 MM_QUANT(q8_0, 1, )
 MM_QUANT(q8_0, 8, _t8)
 MM_QUANT(q4_0, 1, )
@@ -378,6 +376,118 @@ MM_QUANT(q4_0, 8, _t8)
 MM_QUANT(q2_0, 8, _t8)
 MM_QUANT(mxfp4, 1, )
 MM_QUANT(mxfp4, 8, _t8)
+
+// _t4 (MTP verify): one warp takes MV_R rows, so each x load (4 tokens) feeds MV_R weight rows:
+// one row per warp re-read ~28 bytes of x per weight byte and ran at ~160 GB/s. Per (row,
+// token) the arithmetic is dot_q4_k's / dot_q6_k's, so results stay bit-identical.
+#define MV_R 4
+template <int TT>
+__device__ __forceinline__ void dot_q4_k_r(const uint8_t* w, unsigned long long rb, const float* xt, int k, int lane, int n, int nr, float* out) {
+    const int c = lane >> 3, s = lane & 7;
+    float acc[MV_R][TT];
+#pragma unroll
+    for (int r = 0; r < MV_R; r++)
+#pragma unroll
+        for (int j = 0; j < TT; j++) acc[r][j] = 0.0f;
+    for (int sb = 0; sb < k / 256; sb++) {
+        float4 xl[TT], xh[TT];
+#pragma unroll
+        for (int j = 0; j < TT; j++) {
+            if (j < n) {
+                const float* xj = xt + (size_t)j * k + sb * 256 + 64 * c + 4 * s;
+                xl[j] = *(const float4*)xj, xh[j] = *(const float4*)(xj + 32);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < MV_R; r++) {
+            // Clamped, not skipped: no branch, so every row's loads issue together.
+            const uint8_t* b = w + min(r, nr - 1) * rb + sb * 144;
+            const uint8_t* sc = b + 4;
+            const int is = 2 * c;
+            int s1, m1, s2, m2;
+            if (is < 4) {
+                s1 = sc[is] & 63; m1 = sc[is + 4] & 63;
+                s2 = sc[is + 1] & 63; m2 = sc[is + 5] & 63;
+            } else {
+                s1 = (sc[is + 4] & 0xF) | ((sc[is - 4] >> 6) << 4); m1 = (sc[is + 4] >> 4) | ((sc[is] >> 6) << 4);
+                s2 = (sc[is + 5] & 0xF) | ((sc[is - 3] >> 6) << 4); m2 = (sc[is + 5] >> 4) | ((sc[is + 1] >> 6) << 4);
+            }
+            const float d = ld_f16(b), dmin = ld_f16(b + 2);
+            const float d1 = d * s1, mm1 = dmin * m1, d2 = d * s2, mm2 = dmin * m2;
+            const unsigned q = *(const unsigned*)(b + 16 + 32 * c + 4 * s);
+            const float w0 = d1 * (q & 0xF) - mm1, w1 = d1 * ((q >> 8) & 0xF) - mm1;
+            const float w2 = d1 * ((q >> 16) & 0xF) - mm1, w3 = d1 * ((q >> 24) & 0xF) - mm1;
+            const float w4 = d2 * ((q >> 4) & 0xF) - mm2, w5 = d2 * ((q >> 12) & 0xF) - mm2;
+            const float w6 = d2 * ((q >> 20) & 0xF) - mm2, w7 = d2 * (q >> 28) - mm2;
+#pragma unroll
+            for (int j = 0; j < TT; j++)
+                if (j < n)
+                    acc[r][j] += w0 * xl[j].x + w1 * xl[j].y + w2 * xl[j].z + w3 * xl[j].w + w4 * xh[j].x + w5 * xh[j].y + w6 * xh[j].z + w7 * xh[j].w;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < MV_R; r++)
+#pragma unroll
+        for (int j = 0; j < TT; j++) out[r * TT + j] = warp_sum(acc[r][j]);
+}
+template <int TT>
+__device__ __forceinline__ void dot_q6_k_r(const uint8_t* w, unsigned long long rb, const float* xt, int k, int l, int n, int nr, float* out) {
+    float acc[MV_R][TT];
+#pragma unroll
+    for (int r = 0; r < MV_R; r++)
+#pragma unroll
+        for (int j = 0; j < TT; j++) acc[r][j] = 0.0f;
+    for (int sb = 0; sb < k / 256; sb++) {
+        for (int h2 = 0; h2 < 2; h2++) {
+            float xv[TT][4];
+#pragma unroll
+            for (int j = 0; j < TT; j++) {
+                if (j < n) {
+                    const float* p = xt + (size_t)j * k + sb * 256 + 128 * h2 + l;
+                    xv[j][0] = p[0], xv[j][1] = p[32], xv[j][2] = p[64], xv[j][3] = p[96];
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < MV_R; r++) {
+                const uint8_t* b = w + min(r, nr - 1) * rb + sb * 210;
+                const float d = ld_f16(b + 208);
+                const uint8_t* ql = b + 64 * h2;
+                const int h = b[128 + 32 * h2 + l];
+                const int8_t* sc = (const int8_t*)(b + 192 + 8 * h2) + (l >> 4);
+                const int a = ql[l], c = ql[l + 32];
+                const float w0 = d * sc[0] * (float)(((a & 0xF) | ((h & 3) << 4)) - 32);
+                const float w1 = d * sc[2] * (float)(((c & 0xF) | (((h >> 2) & 3) << 4)) - 32);
+                const float w2 = d * sc[4] * (float)(((a >> 4) | (((h >> 4) & 3) << 4)) - 32);
+                const float w3 = d * sc[6] * (float)(((c >> 4) | (((h >> 6) & 3) << 4)) - 32);
+#pragma unroll
+                for (int j = 0; j < TT; j++)
+                    if (j < n) acc[r][j] += w0 * xv[j][0] + w1 * xv[j][1] + w2 * xv[j][2] + w3 * xv[j][3];
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < MV_R; r++)
+#pragma unroll
+        for (int j = 0; j < TT; j++) out[r * TT + j] = warp_sum(acc[r][j]);
+}
+template <int TT, void (*DOT)(const uint8_t*, unsigned long long, const float*, int, int, int, int, float*)>
+__device__ __forceinline__ void mm_tile_r(const uint8_t* w, unsigned long long row_bytes, int k,
+                                          const float* x, float* y, int n_rows, int T) {
+    const int r0 = (blockIdx.x * MM_ROWS + (threadIdx.x >> 5)) * MV_R, t0 = blockIdx.y * TT;
+    if (r0 >= n_rows) return;
+    const int n = min(TT, T - t0), nr = min(MV_R, n_rows - r0);
+    float acc[MV_R * TT];
+    DOT(w + (size_t)r0 * row_bytes, row_bytes, x + (size_t)t0 * k, k, threadIdx.x & 31, n, nr, acc);
+    if ((threadIdx.x & 31) == 0)
+        for (int r = 0; r < nr; r++)
+            for (int j = 0; j < n; j++) y[(size_t)(t0 + j) * n_rows + r0 + r] = acc[r * TT + j];
+}
+extern "C" __global__ void mm_q4_k_t4(const uint8_t* w, unsigned long long rb, int k, const float* x, float* y, int n_rows, int T) {
+    mm_tile_r<4, dot_q4_k_r<4>>(w, rb, k, x, y, n_rows, T);
+}
+extern "C" __global__ void mm_q6_k_t4(const uint8_t* w, unsigned long long rb, int k, const float* x, float* y, int n_rows, int T) {
+    mm_tile_r<4, dot_q6_k_r<4>>(w, rb, k, x, y, n_rows, T);
+}
 
 // Q2_0 decode: each warp does Q2R rows so every x element it reads feeds Q2R weights (the 2-bit
 // weights are a 16th of x's bytes). Lane takes 32-element chunk c (half c & 1 of block c >> 1) of

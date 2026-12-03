@@ -1073,8 +1073,8 @@ impl GpuModel {
         let (f, gx, gy) = match (m.ty, ntok) {
             (GgmlType::Q4_K, 1) => (&self.k.mm_q4_k, m.n_rows.div_ceil(4), 1),
             (GgmlType::Q6_K, 1) => (&self.k.mm_q6_k, m.n_rows.div_ceil(4), 1),
-            (GgmlType::Q4_K, ..=4) => (&self.k.mm_q4_k_t4, m.n_rows.div_ceil(4), 1),
-            (GgmlType::Q6_K, ..=4) => (&self.k.mm_q6_k_t4, m.n_rows.div_ceil(4), 1),
+            (GgmlType::Q4_K, ..=4) => (&self.k.mm_q4_k_t4, m.n_rows.div_ceil(16), 1), // MV_R (4) rows per warp
+            (GgmlType::Q6_K, ..=4) => (&self.k.mm_q6_k_t4, m.n_rows.div_ceil(16), 1),
             (GgmlType::Q4_K, ..GEMM_MIN) => (&self.k.mm_q4_k_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q6_K, ..GEMM_MIN) => (&self.k.mm_q6_k_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q4_K, _) => (&self.k.gemm_q4_k, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),

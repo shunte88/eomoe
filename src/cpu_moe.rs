@@ -395,17 +395,17 @@ mod tests {
         assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "Q2_0: {got} vs {want}");
     }
 
-    /// Qwen3.8's dense FFN (Q4_K gate/up, Q6_K down, 5120 x 17408) on the CPU, 1 and 4 rows
-    /// (decode, MTP verify): GB/s against a plain read of the same bytes.
+    /// Qwen3.8's dense FFN (Q4_K gate/up, Q6_K down, 5120 x 17408) on the CPU, 1-8 rows
+    /// (decode, MTP verify; past 4 rows the f32 dots are issue-bound, not RAM-bound): GB/s against a plain read of the same bytes.
     #[test]
     #[ignore = "timing"]
     fn bench_q4_k_dense_ffn() {
         let (e, ff) = (5120, 17408);
         let ws: Vec<[Vec<u8>; 3]> = (0..8u64).map(|k| [blocks(GgmlType::Q4_K, e * ff / 256, 3 * k + 1), blocks(GgmlType::Q4_K, e * ff / 256, 3 * k + 2), blocks(GgmlType::Q6_K, e * ff / 256, 3 * k + 3)]).collect();
-        let h: Vec<f32> = (0..4 * e).map(|i| ((i * 13 % 29) as f32 - 14.0) / 140.0).collect();
-        let mut out = vec![0f32; 4 * e];
+        let h: Vec<f32> = (0..8 * e).map(|i| ((i * 13 % 29) as f32 - 14.0) / 140.0).collect();
+        let mut out = vec![0f32; 8 * e];
         let bytes: usize = ws[0].iter().map(|b| b.len()).sum();
-        for rows in [1usize, 4] {
+        for rows in [1usize, 4, 6, 8] {
             let t0 = std::time::Instant::now();
             for it in 0..24 {
                 let w = &ws[it % 8];
@@ -484,8 +484,8 @@ mod tests {
         let ws: Vec<[Vec<u8>; 3]> = (0..n_ex as u64)
             .map(|k| [blocks(GgmlType::Q4_K, ff * e / 256, 3 * k + 1), blocks(GgmlType::Q4_K, ff * e / 256, 3 * k + 2), blocks(GgmlType::Q6_K, e * ff / 256, 3 * k + 3)])
             .collect();
-        let h: Vec<f32> = (0..4 * e).map(|i| ((i * 13 % 29) as f32 - 14.0) / 140.0).collect();
-        let mut out = vec![0f32; 4 * e];
+        let h: Vec<f32> = (0..8 * e).map(|i| ((i * 13 % 29) as f32 - 14.0) / 140.0).collect();
+        let mut out = vec![0f32; 8 * e];
         for rows in [1usize, 2] {
             let t0 = std::time::Instant::now();
             let iters = 60;
