@@ -17,7 +17,7 @@ Experts live in RAM. The ones in use are cached in VRAM, and misses are streamed
 | gpt-oss-20b | **1881 / 51.4** | 1804 / 44.7 | does not load |
 | GLM-4.7-Flash | **977 / 35.6** | 863 / 29.2 | does not load |
 | Qwen3-Coder-Next (80B-A3B, 64 GB RAM) | **909 / 42.8** | 389 / 26.1 | does not load |
-| Ternary-Bonsai-2.5-27B (dense, Q2_0) | 717 / **23.8** | **793** / 23.1 | not tested |
+| Ternary-Bonsai-2.5-27B (dense, Q2_0) | **811 / 23.6** | 793 / 23.3 | not tested |
 | Qwen3.8-27B (dense, MTP drafts on both) | **371** / 6.2 | 306 / **7.3** | not tested |
 
 Default context is 32K tokens (f16 KV). A Claude Code fix-a-bug session on Qwen3.6 (19K-token prompt) takes 29 s.
