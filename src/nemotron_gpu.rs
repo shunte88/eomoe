@@ -63,6 +63,7 @@ struct Kernels {
     add_inplace: CudaFunction,
     store_f16: CudaFunction,
     attention: CudaFunction,
+    attention_tc: CudaFunction,
     scale_inplace: CudaFunction,
     relu2: CudaFunction,
     mamba_conv: CudaFunction,
@@ -104,10 +105,13 @@ struct Scratch {
 struct Stage {
     copy: Arc<CudaStream>,
     half: [Ptr; 2],
-    /// Pinned host bounce halves (the mapped GGUF can't be registered: CUDA_ERROR_NOT_SUPPORTED),
-    /// so the DMA runs at full PCIe speed; `host` is the base of each, owned by `_host`.
-    host: [usize; 2],
-    _host: [PinnedHostSlice<u8>; 2],
+    /// Pinned host bounce buffers, MoE ordinal n in n % 3 (the mapped GGUF can't be registered:
+    /// CUDA_ERROR_NOT_SUPPORTED), so the DMA runs at full PCIe speed; `host` is the base of each,
+    /// owned by `_host`. Three, so filling n + 1 never waits on the copy of n - 1 still reading.
+    host: [usize; 3],
+    _host: [PinnedHostSlice<u8>; 3],
+    /// Host buffer read (copy stream).
+    hdone: [CudaEvent; 3],
     /// The background CPU copy into a host half: (MoE ordinal, done).
     job: std::cell::RefCell<Option<(usize, std::sync::mpsc::Receiver<()>)>>,
     /// Half filled (copy stream) / last read (main stream).
@@ -147,6 +151,30 @@ fn err(e: impl std::fmt::Debug) -> String {
     format!("CUDA: {e:?}")
 }
 
+/// memcpy with non-temporal stores: the pinned bounce is written once and read only by the DMA,
+/// so skipping the read-for-ownership saves a third of the copy's DRAM traffic (which the DMA
+/// shares).
+fn nt_copy(d: &mut [u8], s: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_sfence, _mm_stream_si128};
+        let head = d.as_ptr().align_offset(16).min(d.len());
+        d[..head].copy_from_slice(&s[..head]);
+        let body = (d.len() - head) / 16 * 16;
+        // SAFETY: SSE2 is baseline on x86_64; d[head..] is 16-aligned and both spans hold body bytes.
+        unsafe {
+            let (dp, sp) = (d.as_mut_ptr().add(head) as *mut __m128i, s.as_ptr().add(head) as *const __m128i);
+            for i in 0..body / 16 {
+                _mm_stream_si128(dp.add(i), _mm_loadu_si128(sp.add(i)));
+            }
+            _mm_sfence();
+        }
+        d[head + body..].copy_from_slice(&s[head + body..]);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    d.copy_from_slice(s);
+}
+
 impl GpuModel {
     pub fn new(g: Gguf, n_ctx: usize) -> Result<Self, String> {
         let cpu = CpuModel::new(g)?;
@@ -171,6 +199,7 @@ impl GpuModel {
             add_inplace: f("add_inplace")?,
             store_f16: f("store_f16")?,
             attention: f("attention")?,
+            attention_tc: f("attention_tc")?,
             scale_inplace: f("scale_inplace")?,
             relu2: f("relu2")?,
             mamba_conv: f("mamba_conv")?,
@@ -296,9 +325,9 @@ impl GpuModel {
         };
         let ev = || ctx.new_event(None).map_err(err);
         let pin = || unsafe { ctx.alloc_pinned_with_flags::<u8>(stage_bytes, 0) }.map_err(err);
-        let _host = [pin()?, pin()?];
-        let host = [_host[0].as_ptr().map_err(err)? as usize, _host[1].as_ptr().map_err(err)? as usize];
-        let st = Stage { copy: ctx.new_stream().map_err(err)?, half: [alloc(stage_bytes)?, alloc(stage_bytes)?], host, _host, job: Default::default(), ready: [ev()?, ev()?], free: [ev()?, ev()?], moe };
+        let _host = [pin()?, pin()?, pin()?];
+        let host = [_host[0].as_ptr().map_err(err)? as usize, _host[1].as_ptr().map_err(err)? as usize, _host[2].as_ptr().map_err(err)? as usize];
+        let st = Stage { copy: ctx.new_stream().map_err(err)?, half: [alloc(stage_bytes)?, alloc(stage_bytes)?], host, _host, job: Default::default(), hdone: [ev()?, ev()?, ev()?], ready: [ev()?, ev()?], free: [ev()?, ev()?], moe };
         drop(alloc);
         Ok(Self { cpu, stream, k, layers, out_norm, output, pt, s, st, n_ctx, n_past: 0, _bufs: bufs, vram_bytes: vram })
     }
@@ -371,9 +400,9 @@ impl GpuModel {
     /// n % 2, on the CPU pool in the background, once that half's last DMA is done. CUDA calls
     /// stay on this thread.
     fn fill(&self, n: usize) {
-        let (st, h) = (&self.st, n % 2);
+        let (st, h) = (&self.st, n % 3);
         let Block::Moe(m) = &self.cpu.layers[st.moe[n]].block else { unreachable!() };
-        st.ready[h].synchronize().expect("sync");
+        st.hdone[h].synchronize().expect("sync");
         let (up, down) = (self.cpu.g.data(&m.up), self.cpu.g.data(&m.down));
         let (pu, lu, pd, ld, dst) = (up.as_ptr() as usize, up.len(), down.as_ptr() as usize, down.len(), st.host[h]);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -385,7 +414,7 @@ impl GpuModel {
             let (up, down) = unsafe { (std::slice::from_raw_parts(pu as *const u8, lu), std::slice::from_raw_parts(pd as *const u8, ld)) };
             let host = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, lu + ld) };
             let (hu, hd) = host.split_at_mut(lu);
-            hu.par_chunks_mut(C).zip(up.par_chunks(C)).chain(hd.par_chunks_mut(C).zip(down.par_chunks(C))).for_each(|(d, s)| d.copy_from_slice(s));
+            hu.par_chunks_mut(C).zip(up.par_chunks(C)).chain(hd.par_chunks_mut(C).zip(down.par_chunks(C))).for_each(|(d, s)| nt_copy(d, s));
             tx.send(()).ok();
         });
         *st.job.borrow_mut() = Some((n, rx));
@@ -410,10 +439,11 @@ impl GpuModel {
         let Block::Moe(m) = &self.cpu.layers[st.moe[n]].block else { unreachable!() };
         let len = self.cpu.g.data(&m.up).len() + self.cpu.g.data(&m.down).len();
         st.copy.wait(&st.free[h]).expect("wait");
-        // SAFETY: host[h] is pinned, holds the filled layer, and is not written until ready[h].
-        let host = unsafe { std::slice::from_raw_parts(st.host[h] as *const u8, len) };
+        // SAFETY: host[n % 3] is pinned, holds the filled layer, and is not written until hdone.
+        let host = unsafe { std::slice::from_raw_parts(st.host[n % 3] as *const u8, len) };
         unsafe { result::memcpy_htod_async(st.half[h], host, st.copy.cu_stream()) }.expect("htod async");
         st.ready[h].record(&st.copy).expect("record");
+        st.hdone[n % 3].record(&st.copy).expect("record");
         if n + 1 < st.moe.len() {
             self.fill(n + 1);
         }
@@ -473,8 +503,10 @@ impl GpuModel {
         st.free[h].record(&self.stream).expect("record");
         unsafe { result::memset_d8_async(lat, 0, tn * le * F, self.stream.cu_stream()) }.expect("memset");
         launch!(self, self.k.moe_combine, (tn as u32, 1, 1), 256, [lat, yd, poff, prows, pws, lei]);
-        if n + 1 < st.moe.len() {
-            self.prefetch(n + 1);
+        // Two ahead: half h is free once this layer's GEMMs are done, so n + 2's copy overlaps
+        // the next Mamba layer and MoE layer n + 1.
+        if n + 2 < st.moe.len() {
+            self.prefetch(n + 2);
         }
     }
 
@@ -494,6 +526,9 @@ impl GpuModel {
         let stream = tn >= STREAM_MIN;
         if stream {
             self.prefetch(0);
+            if self.st.moe.len() > 1 {
+                self.prefetch(1);
+            }
         }
         for (li, (norm, b)) in self.layers.iter().enumerate() {
             let (x, h, wn) = (s.x, s.h, *norm);
@@ -527,7 +562,13 @@ impl GpuModel {
                     launch!(self, self.k.store_f16, g16, 256, [vd, vp, n16]);
                     let (kcc, vcc, pt, att) = (*kc, *vc, self.pt, s.y);
                     let (nhi, nkvi, hdi, pos0, scale, z, win) = (nhq as i32, *nkv as i32, hd as i32, self.n_past as i32, 1.0 / (hd as f32).sqrt(), 0u64, 0i32);
-                    launch!(self, self.k.attention, (nhq as u32, tg, 1), 256, [qp, kcc, vcc, pt, att, nhi, nkvi, hdi, pos0, scale, z, win]);
+                    if hd == 128 && tn >= 16 && nhq / *nkv <= 64 {
+                        // Tensor-core flash attention, one pass (no split, so no partials).
+                        let (gy, ti) = (tn.div_ceil(64 / (nhq / *nkv)) as u32, tn as i32);
+                        launch!(self, self.k.attention_tc, (*nkv as u32, gy, 1), 128, [qp, kcc, vcc, pt, att, nhi, nkvi, pos0, ti, scale, z, z, win]);
+                    } else {
+                        launch!(self, self.k.attention, (nhq as u32, tg, 1), 256, [qp, kcc, vcc, pt, att, nhi, nkvi, hdi, pos0, scale, z, win]);
+                    }
                     self.mm(o, s.y, s.o, tn);
                     self.add(s.x, s.o, tn * e);
                 }
