@@ -125,6 +125,30 @@ fn gpu_superchunk_matches_pieces() {
     assert_eq!(ta, tb);
 }
 
+/// A new turn that diverges after the checkpoint (the template drops the last reply's thinking)
+/// resumes from it: same logits as prefilling the new prompt from scratch.
+#[test]
+#[ignore = "needs the Nemotron 3.5 Bolt model file and a CUDA GPU"]
+fn gpu_rewind_resumes_from_checkpoint() {
+    use eomoe::qwen3moe::Engine;
+    let all = Tokenizer::from_gguf(&Gguf::open(path()).unwrap())
+        .unwrap()
+        .encode(&std::fs::read_to_string("tests/golden/long_prompt.txt").unwrap(), false);
+    let (turn1, reply, turn2) = (&all[..1500], &all[2000..2100], &all[1500..1700]);
+    let mut m = eomoe::nemotron_gpu::GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
+    m.forward_last(&turn1[..1496]);
+    m.checkpoint();
+    m.forward_last(&turn1[1496..]);
+    m.forward_last(reply);
+    assert_eq!(m.rewind(1500), 1496, "rewinds to the checkpoint");
+    let resumed = common::log_softmax(&m.forward_last(&[&turn1[1496..], turn2].concat()));
+    m.truncate(0);
+    let fresh = common::log_softmax(&m.forward_last(&[turn1, turn2].concat()));
+    let d = resumed.iter().zip(&fresh).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    println!("resumed vs fresh: max |dlogprob| {d:.5}");
+    assert!(d <= 0.05, "max |dlogprob| {d}");
+}
+
 #[test]
 #[ignore = "speed probe: needs the Nemotron 3.5 Bolt model file and a CUDA GPU"]
 fn speed_probe() {

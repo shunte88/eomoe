@@ -34,6 +34,8 @@ const G8_SMEM_T: usize = 8 * ((128 + 2 * 128) * 12 + 5 * 128 + 128 + 128);
 const G8_SMEM_TI: usize = 8 * ((128 + 2 * 64) * 12 + 5 * 128 + 128 + 64);
 /// KV positions per page (kernels/eomoe.cu KV_PAGE): the page table maps page i to i.
 const KV_PAGE: usize = 256;
+/// Recurrent state snapshots kept by `checkpoint` (as gpu.rs).
+const CKPTS: usize = 4;
 
 #[derive(Clone, Copy)]
 struct Mat {
@@ -186,6 +188,8 @@ pub struct GpuModel {
     st: Stage,
     n_ctx: usize,
     n_past: usize,
+    /// (position, every Mamba layer's conv + ssm state) saved by `checkpoint`, oldest first.
+    ckpt: Vec<(usize, Vec<u8>)>,
     _bufs: Vec<CudaSlice<u8>>,
     pub vram_bytes: usize,
 }
@@ -427,7 +431,7 @@ impl GpuModel {
         log::info!("nemotron_h: {} hot experts per MoE layer ({k1} in {} MiB of their own, {k2} in the idle staging halves)", k1 + k2, (k1 * per_k) >> 20);
         let st = Stage { copy, half, host, _host, job: Default::default(), hdone: [ev()?, ev()?, ev()?], ready: [ev()?, ev()?], free: [ev()?, ev()?], moe, hot: hot.into() };
         drop(alloc);
-        Ok(Self { cpu, stream, k, layers, out_norm, output, pt, s, st, n_ctx, n_past: 0, _bufs: bufs, vram_bytes: vram })
+        Ok(Self { cpu, stream, k, layers, out_norm, output, pt, s, st, n_ctx, n_past: 0, ckpt: vec![], _bufs: bufs, vram_bytes: vram })
     }
 
     fn mm(&self, m: &Mat, x: Ptr, y: Ptr, ntok: usize) {
@@ -828,6 +832,15 @@ impl GpuModel {
     }
 }
 
+impl GpuModel {
+    /// A Mamba layer's recurrent state: (device pointer, bytes) of its conv window and ssm state.
+    fn state_parts(&self, conv_st: Ptr, ssm_st: Ptr) -> [(Ptr, usize); 2] {
+        let c = &self.cpu;
+        let nc = c.d_inner + 2 * c.n_group * c.d_state;
+        [(conv_st, (c.d_conv - 1) * nc * F), (ssm_st, c.d_inner * c.d_state * F)]
+    }
+}
+
 impl Engine for GpuModel {
     fn n_vocab(&self) -> usize {
         self.output.n_rows
@@ -841,24 +854,58 @@ impl Engine for GpuModel {
         true
     }
 
+    /// Back to n if it keeps everything, else to the latest checkpoint at or before n, else 0.
     fn rewind(&mut self, n: usize) -> usize {
-        let n = if n < self.n_past { 0 } else { n };
-        self.truncate(n);
-        n
+        if n >= self.n_past {
+            return n;
+        }
+        self.ckpt.retain(|c| c.0 <= n);
+        let Some((p, st)) = self.ckpt.last() else {
+            self.truncate(0);
+            return 0;
+        };
+        let (p, mut off) = (*p, 0);
+        for (_, b) in &self.layers {
+            if let DBlock::Mamba { conv_st, ssm_st, .. } = b {
+                for (ptr, len) in self.state_parts(*conv_st, *ssm_st) {
+                    unsafe { result::memcpy_htod_sync(ptr, &st[off..][..len]) }.expect("htod");
+                    off += len;
+                }
+            }
+        }
+        self.n_past = p;
+        p
     }
 
-    /// Recurrent state can't rewind: only "keep everything" or a full reset.
+    /// Save the Mamba state at the current position, for `rewind`.
+    fn checkpoint(&mut self) {
+        self.stream.synchronize().expect("sync");
+        let mut v = if self.ckpt.len() >= CKPTS { self.ckpt.remove(0).1 } else { vec![] };
+        v.clear();
+        for (_, b) in &self.layers {
+            if let DBlock::Mamba { conv_st, ssm_st, .. } = b {
+                for (ptr, len) in self.state_parts(*conv_st, *ssm_st) {
+                    let o = v.len();
+                    v.resize(o + len, 0);
+                    unsafe { result::memcpy_dtoh_sync(&mut v[o..], ptr) }.expect("dtoh");
+                }
+            }
+        }
+        self.ckpt.push((self.n_past, v));
+    }
+
+    /// Recurrent state can't rewind (`rewind` restores checkpoints): only "keep everything" or a full reset.
     fn truncate(&mut self, n_past: usize) {
         if n_past >= self.n_past {
             return;
         }
         assert_eq!(n_past, 0, "nemotron_h: recurrent state can only be reset");
+        self.ckpt.clear();
         for (_, b) in &self.layers {
             if let DBlock::Mamba { conv_st, ssm_st, .. } = b {
-                let (c, s) = (&self.cpu, *ssm_st);
-                let nc = c.d_inner + 2 * c.n_group * c.d_state;
-                unsafe { result::memset_d8_sync(*conv_st, 0, (c.d_conv - 1) * nc * F) }.expect("memset");
-                unsafe { result::memset_d8_sync(s, 0, c.d_inner * c.d_state * F) }.expect("memset");
+                for (ptr, len) in self.state_parts(*conv_st, *ssm_st) {
+                    unsafe { result::memset_d8_sync(ptr, 0, len) }.expect("memset");
+                }
             }
         }
         self.st.hot.borrow_mut().count.iter_mut().for_each(|c| c.fill(0));
