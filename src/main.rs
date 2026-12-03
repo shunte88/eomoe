@@ -40,14 +40,23 @@ fn run() -> Result<(), String> {
             let (path, ctx, cache, par, moe) = (s.model.clone(), s.ctx_size, s.cache_mib.unwrap_or(usize::MAX >> 20), s.parallel, s.moe_experts);
             let limits = server::Limits { max_body: s.max_request_mb << 20, queue: s.queue_limit, timeout: s.req_timeout.map(std::time::Duration::from_secs), think_budget: s.reasoning_budget };
             // The engine is built on, and stays on, the server's model thread.
-            let app = server::App::new(tok, tpl, s.alias.clone(), server::ollama::describe(&g, &s.model), s.cache_ram, limits, move || {
-                let mut m = GpuModel::with_seqs(Gguf::open(&path)?, ctx, cache, par)?;
-                m.set_n_seq(par);
-                if let Some(n) = moe {
-                    m.set_n_expert_used(n)?;
+            let (alias, ollama) = (s.alias.clone(), server::ollama::describe(&g, &s.model));
+            let app = if g.str("general.architecture") == Some("nemotron_h_moe") {
+                // ponytail: one sequence, no expert-count override; add when the engine batches.
+                if par != 1 || moe.is_some() {
+                    log::warn!("nemotron_h_moe: serving one sequence with the model's expert count (--parallel / --moe-experts ignored)");
                 }
-                Ok(m)
-            })?;
+                server::App::new(tok, tpl, alias, ollama, s.cache_ram, limits, move || eomoe::nemotron_gpu::GpuModel::new(Gguf::open(&path)?, ctx))?
+            } else {
+                server::App::new(tok, tpl, alias, ollama, s.cache_ram, limits, move || {
+                    let mut m = GpuModel::with_seqs(Gguf::open(&path)?, ctx, cache, par)?;
+                    m.set_n_seq(par);
+                    if let Some(n) = moe {
+                        m.set_n_expert_used(n)?;
+                    }
+                    Ok(m)
+                })?
+            };
             let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
             rt.block_on(server::serve(app, &s.host, s.port, s.api_keys, s.tls))
         }
