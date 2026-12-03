@@ -16,40 +16,40 @@ use crate::quant::{dequant_row, dot, matmul};
 use crate::qwen3moe::{route_sigmoid, Engine};
 use rayon::prelude::*;
 
-struct Mamba {
-    ssm_in: TensorInfo,
-    in_scale: f32,
-    conv: TensorInfo,
-    conv_b: TensorInfo,
-    dt_b: TensorInfo,
-    a: TensorInfo,
-    d: TensorInfo,
-    norm: TensorInfo,
-    out: TensorInfo,
-    out_scale: f32,
+pub(crate) struct Mamba {
+    pub(crate) ssm_in: TensorInfo,
+    pub(crate) in_scale: f32,
+    pub(crate) conv: TensorInfo,
+    pub(crate) conv_b: TensorInfo,
+    pub(crate) dt_b: TensorInfo,
+    pub(crate) a: TensorInfo,
+    pub(crate) d: TensorInfo,
+    pub(crate) norm: TensorInfo,
+    pub(crate) out: TensorInfo,
+    pub(crate) out_scale: f32,
 }
 
-struct Moe {
-    router: TensorInfo,
-    bias: TensorInfo,
-    latent_down: TensorInfo,
-    latent_up: TensorInfo,
-    up: TensorInfo,
-    down: TensorInfo,
-    up_sh: TensorInfo,
-    down_sh: TensorInfo,
-    n_expert_used: usize,
+pub(crate) struct Moe {
+    pub(crate) router: TensorInfo,
+    pub(crate) bias: TensorInfo,
+    pub(crate) latent_down: TensorInfo,
+    pub(crate) latent_up: TensorInfo,
+    pub(crate) up: TensorInfo,
+    pub(crate) down: TensorInfo,
+    pub(crate) up_sh: TensorInfo,
+    pub(crate) down_sh: TensorInfo,
+    pub(crate) n_expert_used: usize,
 }
 
-enum Block {
+pub(crate) enum Block {
     Mamba(Mamba),
     Attn { wq: TensorInfo, wk: TensorInfo, wv: TensorInfo, wo: TensorInfo, n_kv: usize },
     Moe(Moe),
 }
 
-struct Layer {
-    norm: TensorInfo,
-    block: Block,
+pub(crate) struct Layer {
+    pub(crate) norm: TensorInfo,
+    pub(crate) block: Block,
 }
 
 /// Per-layer recurrent state: the last d_conv - 1 conv inputs (row per step, xBC wide) and the
@@ -63,22 +63,22 @@ struct State {
 }
 
 pub struct CpuModel {
-    g: Gguf,
-    layers: Vec<Layer>,
-    tok_embd: TensorInfo,
-    out_norm: TensorInfo,
-    output: TensorInfo,
-    n_embd: usize,
-    n_head: usize,
-    head_dim: usize,
-    d_conv: usize,
-    d_inner: usize,
-    d_state: usize,
-    n_ssm_head: usize,
-    n_group: usize,
-    w_norm: bool,
-    w_scale: f32,
-    eps: f32,
+    pub(crate) g: Gguf,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) tok_embd: TensorInfo,
+    pub(crate) out_norm: TensorInfo,
+    pub(crate) output: TensorInfo,
+    pub(crate) n_embd: usize,
+    pub(crate) n_head: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) d_conv: usize,
+    pub(crate) d_inner: usize,
+    pub(crate) d_state: usize,
+    pub(crate) n_ssm_head: usize,
+    pub(crate) n_group: usize,
+    pub(crate) w_norm: bool,
+    pub(crate) w_scale: f32,
+    pub(crate) eps: f32,
     state: Vec<State>,
     n_past: usize,
 }
@@ -282,19 +282,27 @@ impl CpuModel {
 
     fn moe(&self, li: usize, h: &[f32]) -> Vec<f32> {
         let Block::Moe(m) = &self.layers[li].block else { unreachable!() };
-        let g = &self.g;
         let e = self.n_embd;
         let mut out = self.relu2(&m.up_sh, &m.down_sh, 0..m.up_sh.dims[1] as usize, 0..e, h);
         let lat = self.mm_all(&m.latent_down, h);
+        let logits = self.mm_all(&m.router, h);
+        let up = self.mm_all(&m.latent_up, &self.experts(li, &lat, &logits));
+        out.iter_mut().zip(&up).for_each(|(a, b)| *a += b);
+        out
+    }
+
+    /// Layer li's routed experts on T latent rows `lat` (T x latent) given the router logits
+    /// (T x n_expert): their weighted sum, T x latent (before latent_up).
+    pub(crate) fn experts(&self, li: usize, lat: &[f32], logits: &[f32]) -> Vec<f32> {
+        let Block::Moe(m) = &self.layers[li].block else { unreachable!() };
         let le = m.latent_down.dims[1] as usize;
         let (ff, n_expert) = (m.up.dims[1] as usize, m.up.dims[2] as usize);
-        let logits = self.mm_all(&m.router, h);
         let scale = if self.w_norm { self.w_scale } else { unimplemented!("nemotron_h_moe without expert_weights_norm") };
         let mut assign: Vec<Vec<(usize, f32)>> = vec![vec![]; n_expert];
-        for (ti, sel) in route_sigmoid(&logits, g.f32s(&m.bias), m.n_expert_used, scale).into_iter().enumerate() {
+        for (ti, sel) in route_sigmoid(logits, self.g.f32s(&m.bias), m.n_expert_used, scale).into_iter().enumerate() {
             sel.into_iter().for_each(|(i, w)| assign[i].push((ti, w)));
         }
-        let t_n = h.len() / e;
+        let t_n = lat.len() / le;
         let mut acc = vec![0f32; t_n * le];
         for (ex, toks) in assign.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
             let xin: Vec<f32> = toks.iter().flat_map(|&(ti, _)| lat[ti * le..][..le].iter().copied()).collect();
@@ -303,9 +311,7 @@ impl CpuModel {
                 acc[ti * le..][..le].iter_mut().zip(&d[j * le..][..le]).for_each(|(a, b)| *a += w * b);
             }
         }
-        let up = self.mm_all(&m.latent_up, &acc);
-        out.iter_mut().zip(&up).for_each(|(a, b)| *a += b);
-        out
+        acc
     }
 }
 

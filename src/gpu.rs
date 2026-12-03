@@ -114,18 +114,6 @@ pub struct CacheStats {
     pub bytes: u64,
 }
 
-macro_rules! launch {
-    ($s:expr, $f:expr, $grid:expr, $block:expr, [$($a:ident),*]) => {
-        launch!($s, $f, $grid, $block, 0, [$($a),*])
-    };
-    ($s:expr, $f:expr, $grid:expr, $block:expr, $smem:expr, [$($a:ident),*]) => {{
-        let cfg = LaunchConfig { grid_dim: $grid, block_dim: ($block, 1, 1), shared_mem_bytes: $smem as u32 };
-        let mut b = $s.stream.launch_builder(&$f);
-        $(b.arg(&$a);)*
-        unsafe { b.launch(cfg) }.expect("kernel launch");
-    }};
-}
-
 struct Kernels {
     mm_f32: CudaFunction,
     mm_q4_k: CudaFunction,

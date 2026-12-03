@@ -317,6 +317,125 @@ __device__ __forceinline__ void dot_mxfp4(const uint8_t* row, const float* xt, i
     for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
 }
 
+// NVFP4 (ggml type 40): 36 bytes per 64: four UE4M3 scales (sub-blocks of 16), then 32 nibble
+// bytes, sub-block s's 8 bytes: low nibble -> element 16s + j, high -> 16s + j + 8. Values are
+// doubled e2m1 times half the UE4M3 scale, as quant.rs. Lane l takes whole blocks l, l + 32, ...
+__device__ __forceinline__ float ue4m3_half(unsigned x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const unsigned e = (x >> 3) & 15;
+    const float m = (float)(x & 7);
+    return 0.5f * (e == 0 ? m * exp2f(-9.0f) : (1.0f + m / 8.0f) * exp2f((float)e - 7.0f));
+}
+template <int TT>
+__device__ __forceinline__ void dot_nvfp4(const uint8_t* row, const float* xt, int k, int l, int n, float* out) {
+    float acc[TT];
+#pragma unroll
+    for (int j = 0; j < TT; j++) acc[j] = 0.0f;
+    for (int b = l; b < k / 64; b += 32) {
+        const unsigned* blk = (const unsigned*)(row + b * 36);
+        const unsigned sc = blk[0];
+#pragma unroll
+        for (int s = 0; s < 4; s++) {
+            const float d = ue4m3_half((sc >> (8 * s)) & 255);
+            const unsigned q0 = blk[1 + 2 * s], q1 = blk[2 + 2 * s];
+            float w[16];
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const unsigned u = (j < 4 ? q0 : q1) >> (8 * (j & 3));
+                w[j] = d * e2m1x2(u & 15);
+                w[j + 8] = d * e2m1x2((u >> 4) & 15);
+            }
+#pragma unroll
+            for (int j = 0; j < TT; j++) {
+                if (j >= n) break;
+                const float4* xp = (const float4*)(xt + (size_t)j * k + b * 64 + 16 * s);
+#pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    const float4 x = xp[c];
+                    acc[j] += w[4 * c] * x.x + w[4 * c + 1] * x.y + w[4 * c + 2] * x.z + w[4 * c + 3] * x.w;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
+}
+
+// IQ2_XXS (ggml type 16): 66 bytes per 256: f16 d, then per 32 elements two u32: aux0's bytes
+// index iq2xxs_grid (8 magnitudes each), aux1 holds four 7-bit sign fields (the 8th sign makes
+// the count even) and a 4-bit scale: d * (0.5 + (aux1 >> 28)) / 4. Blocks are only 2-aligned
+// (odd superblock counts per row), so u16 loads. Lane l takes groups of 32: l, l + 32, ...
+static __device__ const unsigned long long IQ2XXS_GRID[256] = {
+    0x0808080808080808ull, 0x080808080808082bull, 0x0808080808081919ull, 0x0808080808082b08ull, 0x0808080808082b2bull, 0x0808080808190819ull, 0x0808080808191908ull, 0x08080808082b0808ull,
+    0x08080808082b082bull, 0x08080808082b2b08ull, 0x08080808082b2b2bull, 0x0808080819080819ull, 0x0808080819081908ull, 0x0808080819190808ull, 0x0808080819192b08ull, 0x08080808192b0819ull,
+    0x08080808192b1908ull, 0x080808082b080808ull, 0x080808082b08082bull, 0x080808082b082b2bull, 0x080808082b2b082bull, 0x0808081908080819ull, 0x0808081908081908ull, 0x0808081908190808ull,
+    0x0808081908191919ull, 0x0808081919080808ull, 0x080808192b081908ull, 0x080808192b192b08ull, 0x0808082b08080808ull, 0x0808082b0808082bull, 0x0808082b082b082bull, 0x0808082b2b08082bull,
+    0x0808190808080819ull, 0x0808190808081908ull, 0x0808190808190808ull, 0x08081908082b0819ull, 0x08081908082b1908ull, 0x0808190819080808ull, 0x080819081908082bull, 0x0808190819082b08ull,
+    0x08081908192b0808ull, 0x080819082b080819ull, 0x080819082b081908ull, 0x080819082b190808ull, 0x080819082b2b1908ull, 0x0808191908080808ull, 0x080819190808082bull, 0x0808191908082b08ull,
+    0x08081919082b0808ull, 0x080819191908192bull, 0x08081919192b2b19ull, 0x080819192b080808ull, 0x080819192b190819ull, 0x0808192b08082b19ull, 0x0808192b08190808ull, 0x0808192b19080808ull,
+    0x0808192b2b081908ull, 0x0808192b2b2b1908ull, 0x08082b0808080808ull, 0x08082b0808081919ull, 0x08082b0808082b08ull, 0x08082b0808191908ull, 0x08082b08082b2b08ull, 0x08082b0819080819ull,
+    0x08082b0819081908ull, 0x08082b0819190808ull, 0x08082b081919082bull, 0x08082b082b082b08ull, 0x08082b1908081908ull, 0x08082b1919080808ull, 0x08082b2b0808082bull, 0x08082b2b08191908ull,
+    0x0819080808080819ull, 0x0819080808081908ull, 0x0819080808190808ull, 0x08190808082b0819ull, 0x0819080819080808ull, 0x08190808192b0808ull, 0x081908082b081908ull, 0x081908082b190808ull,
+    0x081908082b191919ull, 0x0819081908080808ull, 0x0819081908082b08ull, 0x08190819082b0808ull, 0x0819081919190808ull, 0x0819081919192b2bull, 0x081908192b080808ull, 0x0819082b082b1908ull,
+    0x0819082b19081919ull, 0x0819190808080808ull, 0x0819190808082b08ull, 0x08191908082b0808ull, 0x08191908082b1919ull, 0x0819190819082b19ull, 0x081919082b080808ull, 0x0819191908192b08ull,
+    0x08191919192b082bull, 0x0819192b08080808ull, 0x0819192b0819192bull, 0x08192b0808080819ull, 0x08192b0808081908ull, 0x08192b0808190808ull, 0x08192b0819080808ull, 0x08192b082b080819ull,
+    0x08192b1908080808ull, 0x08192b1908081919ull, 0x08192b192b2b0808ull, 0x08192b2b19190819ull, 0x082b080808080808ull, 0x082b08080808082bull, 0x082b080808082b2bull, 0x082b080819081908ull,
+    0x082b0808192b0819ull, 0x082b08082b080808ull, 0x082b08082b08082bull, 0x082b0819082b2b19ull, 0x082b081919082b08ull, 0x082b082b08080808ull, 0x082b082b0808082bull, 0x082b190808080819ull,
+    0x082b190808081908ull, 0x082b190808190808ull, 0x082b190819080808ull, 0x082b19081919192bull, 0x082b191908080808ull, 0x082b191919080819ull, 0x082b1919192b1908ull, 0x082b192b2b190808ull,
+    0x082b2b0808082b08ull, 0x082b2b08082b0808ull, 0x082b2b082b191908ull, 0x082b2b2b19081908ull, 0x1908080808080819ull, 0x1908080808081908ull, 0x1908080808190808ull, 0x1908080808192b08ull,
+    0x19080808082b0819ull, 0x19080808082b1908ull, 0x1908080819080808ull, 0x1908080819082b08ull, 0x190808081919192bull, 0x19080808192b0808ull, 0x190808082b080819ull, 0x190808082b081908ull,
+    0x190808082b190808ull, 0x1908081908080808ull, 0x19080819082b0808ull, 0x19080819192b0819ull, 0x190808192b080808ull, 0x190808192b081919ull, 0x1908082b08080819ull, 0x1908082b08190808ull,
+    0x1908082b19082b08ull, 0x1908082b1919192bull, 0x1908082b192b2b08ull, 0x1908190808080808ull, 0x1908190808082b08ull, 0x19081908082b0808ull, 0x190819082b080808ull, 0x190819082b192b19ull,
+    0x190819190819082bull, 0x19081919082b1908ull, 0x1908192b08080808ull, 0x19082b0808080819ull, 0x19082b0808081908ull, 0x19082b0808190808ull, 0x19082b0819080808ull, 0x19082b0819081919ull,
+    0x19082b1908080808ull, 0x19082b1919192b08ull, 0x19082b19192b0819ull, 0x19082b192b08082bull, 0x19082b2b19081919ull, 0x19082b2b2b190808ull, 0x1919080808080808ull, 0x1919080808082b08ull,
+    0x1919080808190819ull, 0x1919080808192b19ull, 0x19190808082b0808ull, 0x191908082b080808ull, 0x191908082b082b08ull, 0x1919081908081908ull, 0x191908191908082bull, 0x191908192b2b1908ull,
+    0x1919082b2b190819ull, 0x191919082b190808ull, 0x191919082b19082bull, 0x1919191908082b2bull, 0x1919192b08080819ull, 0x1919192b19191908ull, 0x19192b0808080808ull, 0x19192b0808190819ull,
+    0x19192b0808192b19ull, 0x19192b08192b1908ull, 0x19192b1919080808ull, 0x19192b2b08082b08ull, 0x192b080808081908ull, 0x192b080808190808ull, 0x192b080819080808ull, 0x192b0808192b2b08ull,
+    0x192b081908080808ull, 0x192b081919191919ull, 0x192b082b08192b08ull, 0x192b082b192b0808ull, 0x192b190808080808ull, 0x192b190808081919ull, 0x192b191908190808ull, 0x192b19190819082bull,
+    0x192b19192b081908ull, 0x192b2b081908082bull, 0x2b08080808080808ull, 0x2b0808080808082bull, 0x2b08080808082b2bull, 0x2b08080819080819ull, 0x2b0808082b08082bull, 0x2b08081908081908ull,
+    0x2b08081908192b08ull, 0x2b08081919080808ull, 0x2b08082b08190819ull, 0x2b08190808080819ull, 0x2b08190808081908ull, 0x2b08190808190808ull, 0x2b08190808191919ull, 0x2b08190819080808ull,
+    0x2b081908192b0808ull, 0x2b08191908080808ull, 0x2b0819191908192bull, 0x2b0819192b191908ull, 0x2b08192b08082b19ull, 0x2b08192b19080808ull, 0x2b08192b192b0808ull, 0x2b082b080808082bull,
+    0x2b082b1908081908ull, 0x2b082b2b08190819ull, 0x2b19080808081908ull, 0x2b19080808190808ull, 0x2b190808082b1908ull, 0x2b19080819080808ull, 0x2b1908082b2b0819ull, 0x2b1908190819192bull,
+    0x2b1908192b080808ull, 0x2b19082b19081919ull, 0x2b19190808080808ull, 0x2b191908082b082bull, 0x2b19190819081908ull, 0x2b19191919190819ull, 0x2b192b082b080819ull, 0x2b192b19082b0808ull,
+    0x2b2b08080808082bull, 0x2b2b080819190808ull, 0x2b2b08082b081919ull, 0x2b2b081908082b19ull, 0x2b2b082b08080808ull, 0x2b2b190808192b08ull, 0x2b2b2b0819190808ull, 0x2b2b2b1908081908ull,
+};
+
+template <int TT>
+__device__ __forceinline__ void dot_iq2_xxs(const uint8_t* row, const float* xt, int k, int l, int n, float* out) {
+    float acc[TT];
+#pragma unroll
+    for (int j = 0; j < TT; j++) acc[j] = 0.0f;
+    for (int g = l; g < k / 32; g += 32) {
+        const uint8_t* blk = row + (g >> 3) * 66;
+        const unsigned short* q = (const unsigned short*)(blk + 2 + 8 * (g & 7));
+        const unsigned a0 = q[0] | ((unsigned)q[1] << 16), a1 = q[2] | ((unsigned)q[3] << 16);
+        const float db = ld_f16(blk) * (0.5f + (float)(a1 >> 28)) * 0.25f;
+        float w[32];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const unsigned long long gr = IQ2XXS_GRID[(a0 >> (8 * i)) & 255];
+            const unsigned s7 = (a1 >> (7 * i)) & 127, sg = s7 | ((__popc(s7) & 1) << 7);
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const float v = db * (float)((gr >> (8 * j)) & 255);
+                w[8 * i + j] = (sg >> j) & 1 ? -v : v;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < TT; j++) {
+            if (j >= n) break;
+            const float4* xp = (const float4*)(xt + (size_t)j * k + g * 32);
+#pragma unroll
+            for (int c = 0; c < 8; c++) {
+                const float4 x = xp[c];
+                acc[j] += w[4 * c] * x.x + w[4 * c + 1] * x.y + w[4 * c + 2] * x.z + w[4 * c + 3] * x.w;
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
+}
+
 // mm_X: y[t][r] = W[r] . x[t], one weight matrix. grid (ceil(n_rows / MM_ROWS), ceil(T / TT)).
 // mm_X_ids: the weights of token t start at wp[t] + off (grouped experts: one launch per
 // projection for all the experts of a layer, each gathered row reading its own expert).
@@ -376,6 +495,10 @@ MM_QUANT(q4_0, 8, _t8)
 MM_QUANT(q2_0, 8, _t8)
 MM_QUANT(mxfp4, 1, )
 MM_QUANT(mxfp4, 8, _t8)
+MM_QUANT(nvfp4, 1, )
+MM_QUANT(nvfp4, 8, _t8)
+MM_QUANT(iq2_xxs, 1, )
+MM_QUANT(iq2_xxs, 8, _t8)
 
 // _t4 (MTP verify): one warp takes MV_R rows, so each x load (4 tokens) feeds MV_R weight rows:
 // one row per warp re-read ~28 bytes of x per weight byte and ran at ~160 GB/s. Per (row,
@@ -2485,4 +2608,95 @@ extern "C" __global__ void sigmoid_dot_scale(float* o, const float* h, const flo
     for (int i = threadIdx.x; i < e; i += blockDim.x) acc += hrow[i] * sg[i];
     const float s = 1.0f / (1.0f + expf(-block_sum(acc)));
     for (int i = threadIdx.x; i < e; i += blockDim.x) orow[i] *= s;
+}
+
+// ---- nemotron_h (Nemotron 3.5 Bolt): Mamba-2 layers, relu² FFNs (src/nemotron_gpu.rs) ----
+
+// x *= s. grid ceil(n / 256), block 256.
+extern "C" __global__ void scale_inplace(float* x, float s, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= s;
+}
+
+// relu(x)^2 in place. grid ceil(n / 256), block 256.
+extern "C" __global__ void relu2(float* x, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { const float v = fmaxf(x[i], 0.0f); x[i] = v * v; }
+}
+
+// Mamba-2 causal depthwise conv (kc taps) + bias + SiLU over n tokens of one sequence, as ssm_conv
+// plus the bias: in rows `in_stride` apart (ch floats each), state [kc - 1][ch] raw rows, w
+// [ch][kc]. out: n x ch. grid ceil(ch / 256), block 256, one channel per thread.
+extern "C" __global__ void mamba_conv(float* out, const float* in, int in_stride, float* state,
+                                      const float* w, const float* b, int ch, int n, int kc) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    float hist[8], wc[8];
+    for (int k = 0; k < kc; k++) wc[k] = w[c * kc + k];
+    for (int k = 0; k < kc - 1; k++) hist[k] = state[k * ch + c];
+    const float bc = b[c];
+    for (int t = 0; t < n; t++) {
+        const float x = in[(size_t)t * in_stride + c];
+        float s = bc;
+        for (int k = 0; k < kc - 1; k++) s += wc[k] * hist[k];
+        s += wc[kc - 1] * x;
+        out[(size_t)t * ch + c] = s / (1.0f + expf(-s));
+        for (int k = 0; k < kc - 2; k++) hist[k] = hist[k + 1];
+        hist[kc - 2] = x;
+    }
+    for (int k = 0; k < kc - 1; k++) state[k * ch + c] = hist[k];
+}
+
+// Mamba-2 selective scan (llama.cpp ssm_scan, d_state 128), n tokens: one warp per (head h,
+// channel i) row, lane holding state j = lane + 32 m (m < 4). c: conv output rows [x | B | C]
+// (ch wide); dt: raw dt rows `dt_stride` apart; s: state [nh * hd][128]. y = C.s + D x.
+// grid ceil(nh * hd / 8), block 256.
+extern "C" __global__ void mamba_scan(float* y, const float* c, int ch, const float* dt, int dt_stride,
+                                      const float* dt_b, const float* A, const float* D, float* s,
+                                      int nh, int hd, int ng, int n) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int di = nh * hd;
+    if (row >= di) return;
+    const int h = row / hd, g = h / (nh / ng);
+    float st[4];
+    float* sp = s + (size_t)row * 128;
+#pragma unroll
+    for (int m = 0; m < 4; m++) st[m] = sp[lane + 32 * m];
+    const float a = A[h], dd = D[h], db = dt_b[h];
+    for (int t = 0; t < n; t++) {
+        const float* ct = c + (size_t)t * ch;
+        const float v = dt[(size_t)t * dt_stride + h] + db;
+        const float spv = v > 20.0f ? v : log1pf(expf(v));
+        const float da = expf(spv * a), x = ct[row], xdt = x * spv;
+        const float* B = ct + di + g * 128;
+        const float* C = ct + di + ng * 128 + g * 128;
+        float acc = 0.0f;
+#pragma unroll
+        for (int m = 0; m < 4; m++) {
+            const int j = lane + 32 * m;
+            st[m] = st[m] * da + B[j] * xdt;
+            acc += st[m] * C[j];
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) y[(size_t)t * di + row] = acc + x * dd;
+    }
+#pragma unroll
+    for (int m = 0; m < 4; m++) sp[lane + 32 * m] = st[m];
+}
+
+// y *= silu(z), then RMS norm over each group of gs times w. y rows di wide, z rows z_stride
+// apart. grid (n * di / gs), block 256.
+extern "C" __global__ void mamba_gate_norm(float* y, const float* z, int z_stride, const float* w,
+                                           int di, int gs, float eps) {
+    const int gi = blockIdx.x, t = gi / (di / gs), o = gi % (di / gs) * gs;
+    float* yr = y + (size_t)t * di + o;
+    const float* zr = z + (size_t)t * z_stride + o;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < gs; i += blockDim.x) {
+        const float v = yr[i] * (zr[i] / (1.0f + expf(-zr[i])));
+        yr[i] = v;
+        ss += v * v;
+    }
+    const float r = rsqrtf(block_sum(ss) / gs + eps);
+    for (int i = threadIdx.x; i < gs; i += blockDim.x) yr[i] = yr[i] * r * w[o + i];
 }

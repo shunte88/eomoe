@@ -72,3 +72,11 @@ fn cpu_matches_oracle() {
     let mut m = eomoe::nemotron::CpuModel::new(Gguf::open(path()).unwrap()).unwrap();
     common::greedy_floor_gate(&mut m, "greedy_bolt.json", common::BOLT_TIE, common::BOLT_FLOOR_MEAN);
 }
+
+#[test]
+#[ignore = "needs the Nemotron 3.5 Bolt model file and a CUDA GPU"]
+fn gpu_matches_oracle() {
+    let mut m = eomoe::nemotron_gpu::GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
+    println!("VRAM {} MiB", m.vram_bytes >> 20);
+    common::greedy_floor_gate(&mut m, "greedy_bolt.json", common::BOLT_TIE, common::BOLT_FLOOR_MEAN);
+}
