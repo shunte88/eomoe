@@ -8,7 +8,7 @@
 use crate::gguf::{GgmlType, Gguf, TensorInfo};
 use crate::nemotron::{Block, CpuModel};
 use crate::qwen3moe::Engine;
-use cudarc::driver::{result, sys::CUdeviceptr, CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{result, sys::CUdeviceptr, CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PinnedHostSlice, PushKernelArg};
 use cudarc::nvrtc::Ptx;
 use std::sync::Arc;
 
@@ -16,7 +16,9 @@ static FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/eomoe.fatbin"))
 type Ptr = CUdeviceptr;
 const F: usize = 4;
 /// Tokens per forward chunk: scratch, including chunk x n_vocab logits, is sized for this many.
-const UB: usize = 256;
+const UB: usize = 1024;
+/// Logit rows per chunk when every row's logits are wanted (forward); forward_last computes one.
+const LB: usize = 256;
 /// Batches of at least this many tokens take the tiled GEMMs (Q8_0, F32).
 const GEMM_MIN: usize = 16;
 /// Chunks of at least this many tokens stream each MoE layer's routed experts (up to ~670 MB)
@@ -24,6 +26,9 @@ const GEMM_MIN: usize = 16;
 const STREAM_MIN: usize = 32;
 /// NVFP4 / IQ2_XXS batches below this many tokens take the int8-x matvecs (mm8_*).
 const X8_TOK: usize = 2;
+/// gemm8_iq2_xxs(_ids)'s dynamic shared memory: eomoe.cu G8_SMEM(GB_T / GB_TI, 1).
+const G8_SMEM_T: usize = 8 * ((128 + 2 * 128) * 12 + 5 * 128 + 128 + 128);
+const G8_SMEM_TI: usize = 8 * ((128 + 2 * 64) * 12 + 5 * 128 + 128 + 64);
 /// KV positions per page (kernels/eomoe.cu KV_PAGE): the page table maps page i to i.
 const KV_PAGE: usize = 256;
 
@@ -63,7 +68,9 @@ struct Kernels {
     mamba_conv: CudaFunction,
     mamba_scan: CudaFunction,
     mamba_gate_norm: CudaFunction,
-    mm_iq2_xxs_ids_t8: CudaFunction,
+    gemm8_iq2_xxs: CudaFunction,
+    gemm_nvfp4: CudaFunction,
+    gemm8_iq2_xxs_ids: CudaFunction,
     mm8_iq2_xxs: CudaFunction,
     mm8_nvfp4: CudaFunction,
     quant_x8: CudaFunction,
@@ -89,7 +96,7 @@ struct Scratch {
     yu: Ptr,
     yd: Ptr,
     meta: Ptr,
-    /// quant_x8 rows for the int8-x matvecs (NVFP4 / IQ2_XXS at 1 token): 2.25 bytes per float.
+    /// quant_x8 rows for the int8-x matvecs and the IQ2_XXS int8 GEMMs: 2.25 bytes per float.
     x8: Ptr,
 }
 
@@ -97,6 +104,12 @@ struct Scratch {
 struct Stage {
     copy: Arc<CudaStream>,
     half: [Ptr; 2],
+    /// Pinned host bounce halves (the mapped GGUF can't be registered: CUDA_ERROR_NOT_SUPPORTED),
+    /// so the DMA runs at full PCIe speed; `host` is the base of each, owned by `_host`.
+    host: [usize; 2],
+    _host: [PinnedHostSlice<u8>; 2],
+    /// The background CPU copy into a host half: (MoE ordinal, done).
+    job: std::cell::RefCell<Option<(usize, std::sync::mpsc::Receiver<()>)>>,
     /// Half filled (copy stream) / last read (main stream).
     ready: [CudaEvent; 2],
     free: [CudaEvent; 2],
@@ -120,9 +133,10 @@ pub struct GpuModel {
     pub vram_bytes: usize,
 }
 
-/// Streamed rows for t tokens: t x n_used picks, each expert group padded up to 8.
-fn max_rows(t: usize, n_used: usize, n_expert: usize) -> usize {
-    t * n_used + 7 * n_expert
+
+/// Streamed rows for t tokens: t x n_used picks.
+fn max_rows(t: usize, n_used: usize) -> usize {
+    t * n_used
 }
 
 fn meta_bytes(np: usize, t: usize, n_used: usize) -> usize {
@@ -162,7 +176,9 @@ impl GpuModel {
             mamba_conv: f("mamba_conv")?,
             mamba_scan: f("mamba_scan")?,
             mamba_gate_norm: f("mamba_gate_norm")?,
-            mm_iq2_xxs_ids_t8: f("mm_iq2_xxs_ids_t8")?,
+            gemm8_iq2_xxs: f("gemm8_iq2_xxs")?,
+            gemm_nvfp4: f("gemm_nvfp4")?,
+            gemm8_iq2_xxs_ids: f("gemm8_iq2_xxs_ids")?,
             mm8_iq2_xxs: f("mm8_iq2_xxs")?,
             mm8_nvfp4: f("mm8_nvfp4")?,
             quant_x8: f("quant_x8")?,
@@ -262,7 +278,7 @@ impl GpuModel {
         unsafe { result::memcpy_htod_sync(pt, &pages[..]) }.map_err(err)?;
         let e = cpu.n_embd;
         let n_used = cpu.layers.iter().filter_map(|l| if let Block::Moe(m) = &l.block { Some(m.n_expert_used) } else { None }).max().unwrap_or(0);
-        let (np, le) = (max_rows(UB, n_used, n_expert_max), cpu.layers.iter().find_map(|l| if let Block::Moe(m) = &l.block { Some(m.latent_down.dims[1] as usize) } else { None }).unwrap_or(0));
+        let (np, le) = (max_rows(UB, n_used), cpu.layers.iter().find_map(|l| if let Block::Moe(m) = &l.block { Some(m.latent_down.dims[1] as usize) } else { None }).unwrap_or(0));
         let s = Scratch {
             x: alloc(UB * e * F)?,
             h: alloc(UB * e * F)?,
@@ -271,15 +287,18 @@ impl GpuModel {
             y: alloc(UB * di.max(cpu.n_head * cpu.head_dim) * F)?,
             o: alloc(UB * e * F)?,
             rl: alloc(UB * n_expert_max * F)?,
-            logits: alloc(UB * output.n_rows * F)?,
+            logits: alloc(LB * output.n_rows * F)?,
             xg: alloc(np * le * F)?,
             yu: alloc(np * ff_max * F)?,
             yd: alloc(np * le * F)?,
             meta: alloc(meta_bytes(np, UB, n_used))?,
-            x8: alloc(X8_TOK * di.max(widest) * 18 / 8)?,
+            x8: alloc((UB * di.max(widest)).max(np * le.max(ff_max)) * 18 / 8)?,
         };
         let ev = || ctx.new_event(None).map_err(err);
-        let st = Stage { copy: ctx.new_stream().map_err(err)?, half: [alloc(stage_bytes)?, alloc(stage_bytes)?], ready: [ev()?, ev()?], free: [ev()?, ev()?], moe };
+        let pin = || unsafe { ctx.alloc_pinned_with_flags::<u8>(stage_bytes, 0) }.map_err(err);
+        let _host = [pin()?, pin()?];
+        let host = [_host[0].as_ptr().map_err(err)? as usize, _host[1].as_ptr().map_err(err)? as usize];
+        let st = Stage { copy: ctx.new_stream().map_err(err)?, half: [alloc(stage_bytes)?, alloc(stage_bytes)?], host, _host, job: Default::default(), ready: [ev()?, ev()?], free: [ev()?, ev()?], moe };
         drop(alloc);
         Ok(Self { cpu, stream, k, layers, out_norm, output, pt, s, st, n_ctx, n_past: 0, _bufs: bufs, vram_bytes: vram })
     }
@@ -291,9 +310,13 @@ impl GpuModel {
             GgmlType::F32 if big && m.k.is_multiple_of(16) => launch!(self, self.k.gemm_f32, (m.n_rows.div_ceil(64) as u32, ntok.div_ceil(64) as u32, 1), 256, [p, rb, k, x, y, n, ti]),
             GgmlType::F32 => launch!(self, self.k.mm_f32, (m.n_rows as u32, ntok as u32, 1), 256, [p, rb, k, x, y, n]),
             GgmlType::Q8_0 if big => launch!(self, self.k.gemm_q8_0, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(128) as u32, 1), 256, [p, rb, k, x, y, n, ti]),
+            GgmlType::NVFP4 if big => launch!(self, self.k.gemm_nvfp4, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(128) as u32, 1), 256, [p, rb, k, x, y, n, ti]),
+            GgmlType::IQ2_XXS if big => {
+                let (x8, yst) = (self.quant_x8(x, m.k, ntok), n);
+                launch!(self, self.k.gemm8_iq2_xxs, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(128) as u32, 1), 256, G8_SMEM_T, [p, rb, k, x8, y, n, ti, yst]);
+            }
             GgmlType::NVFP4 | GgmlType::IQ2_XXS if ntok < X8_TOK => {
-                let (x8, ki, one) = (self.s.x8, m.k as i32, 1i32);
-                launch!(self, self.k.quant_x8, (m.k.div_ceil(256) as u32, ntok as u32, 1), 64, [x, x8, ki, ti, one]);
+                let x8 = self.quant_x8(x, m.k, ntok);
                 let f = if m.ty == GgmlType::NVFP4 { &self.k.mm8_nvfp4 } else { &self.k.mm8_iq2_xxs };
                 launch!(self, *f, (m.n_rows.div_ceil(16) as u32, ntok as u32, 1), 128, [p, rb, k, x8, y, n, ti]);
             }
@@ -311,6 +334,13 @@ impl GpuModel {
                 launch!(self, *f, (m.n_rows.div_ceil(4) as u32, gy as u32, 1), 128, [p, rb, k, x, y, n, ti]);
             }
         }
+    }
+
+    /// x (ntok rows of k) quantized for the int8 kernels (quant_x8, a scale per 32) into s.x8.
+    fn quant_x8(&self, x: Ptr, k: usize, ntok: usize) -> Ptr {
+        let (x8, ki, ti, one) = (self.s.x8, k as i32, ntok as i32, 1i32);
+        launch!(self, self.k.quant_x8, (k.div_ceil(256) as u32, ntok as u32, 1), 64, [x, x8, ki, ti, one]);
+        x8
     }
 
     fn scale(&self, x: Ptr, s: f32, n: usize) {
@@ -337,23 +367,61 @@ impl GpuModel {
         unsafe { result::memcpy_htod_sync(dst, v) }.expect("htod");
     }
 
-    /// Start uploading MoE layer `n`'s routed experts into staging half n % 2, once the layer
-    /// that last read the half is done.
-    fn prefetch(&self, n: usize) {
+    /// Start copying MoE layer n's routed experts (up | down) from the mapped GGUF into host half
+    /// n % 2, on the CPU pool in the background, once that half's last DMA is done. CUDA calls
+    /// stay on this thread.
+    fn fill(&self, n: usize) {
         let (st, h) = (&self.st, n % 2);
         let Block::Moe(m) = &self.cpu.layers[st.moe[n]].block else { unreachable!() };
-        st.copy.wait(&st.free[h]).expect("wait");
+        st.ready[h].synchronize().expect("sync");
         let (up, down) = (self.cpu.g.data(&m.up), self.cpu.g.data(&m.down));
-        // ponytail: pageable copies from the mapped GGUF (they block the host for the copy);
-        // register the mapping (cuMemHostRegister) if PCIe speed shows up short.
-        unsafe { result::memcpy_htod_async(st.half[h], up, st.copy.cu_stream()) }.expect("htod async");
-        unsafe { result::memcpy_htod_async(st.half[h] + up.len() as u64, down, st.copy.cu_stream()) }.expect("htod async");
+        let (pu, lu, pd, ld, dst) = (up.as_ptr() as usize, up.len(), down.as_ptr() as usize, down.len(), st.host[h]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::cpu_moe::pool().spawn(move || {
+            use rayon::prelude::*;
+            const C: usize = 4 << 20;
+            // SAFETY: the mapping outlives the job (prefetch joins it before the next use or
+            // drop), host half h holds stage_bytes >= lu + ld, and no DMA reads it until then.
+            let (up, down) = unsafe { (std::slice::from_raw_parts(pu as *const u8, lu), std::slice::from_raw_parts(pd as *const u8, ld)) };
+            let host = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, lu + ld) };
+            let (hu, hd) = host.split_at_mut(lu);
+            hu.par_chunks_mut(C).zip(up.par_chunks(C)).chain(hd.par_chunks_mut(C).zip(down.par_chunks(C))).for_each(|(d, s)| d.copy_from_slice(s));
+            tx.send(()).ok();
+        });
+        *st.job.borrow_mut() = Some((n, rx));
+    }
+
+    /// Upload MoE layer n's routed experts into staging half n % 2 (copy stream; ready[h]) once
+    /// the layer that last read it is done (free[h]), then start filling layer n + 1's host half.
+    fn prefetch(&self, n: usize) {
+        let (st, h) = (&self.st, n % 2);
+        let pending = st.job.borrow_mut().take();
+        let rx = match pending {
+            Some((j, rx)) if j == n => rx,
+            other => {
+                if let Some((_, rx)) = other {
+                    rx.recv().ok();
+                }
+                self.fill(n);
+                st.job.borrow_mut().take().unwrap().1
+            }
+        };
+        rx.recv().expect("expert copy job");
+        let Block::Moe(m) = &self.cpu.layers[st.moe[n]].block else { unreachable!() };
+        let len = self.cpu.g.data(&m.up).len() + self.cpu.g.data(&m.down).len();
+        st.copy.wait(&st.free[h]).expect("wait");
+        // SAFETY: host[h] is pinned, holds the filled layer, and is not written until ready[h].
+        let host = unsafe { std::slice::from_raw_parts(st.host[h] as *const u8, len) };
+        unsafe { result::memcpy_htod_async(st.half[h], host, st.copy.cu_stream()) }.expect("htod async");
         st.ready[h].record(&st.copy).expect("record");
+        if n + 1 < st.moe.len() {
+            self.fill(n + 1);
+        }
     }
 
     /// Routed experts of MoE layer li (ordinal n) on the GPU from its staging half: latent rows in
-    /// s.c, their weighted sum back into s.c. Rows are grouped by expert, each group padded to
-    /// the 8-token tile so a tile never straddles two experts.
+    /// s.c, their weighted sum back into s.c. Rows are grouped by expert (gemm8_iq2_xxs_ids takes
+    /// each expert's run within a tile as its own pass).
     #[allow(clippy::too_many_arguments)]
     fn experts_streamed(&self, li: usize, n: usize, rl: &[f32], ff: usize, urb: usize, drb: usize, le: usize, tn: usize) {
         let (s, st, h) = (&self.s, &self.st, n % 2);
@@ -366,7 +434,6 @@ impl GpuModel {
                 per_tok[ti].push((idx.len() as i32, w));
                 idx.push(toks[j].0 as i32);
             }
-            idx.resize(idx.len().next_multiple_of(8), toks[0].0 as i32);
             wu.resize(idx.len(), base_up + (ex * ff * urb) as u64);
             wd.resize(idx.len(), base_dn + (ex * le * drb) as u64);
         }
@@ -396,10 +463,13 @@ impl GpuModel {
         launch!(self, self.k.gather_rows, (np as u32, 1, 1), 256, [xg, lat, pidx, lei]);
         self.stream.wait(&st.ready[h]).expect("wait");
         let (z, ub, db) = (0u64, urb as u64, drb as u64);
-        launch!(self, self.k.mm_iq2_xxs_ids_t8, (ff.div_ceil(4) as u32, np.div_ceil(8) as u32, 1), 128, [pwu, z, ub, lei, xg, yu, ffi, npi]);
+        let (gf, ge, gt) = (ff.div_ceil(128) as u32, le.div_ceil(128) as u32, np.div_ceil(64) as u32);
+        let x8 = self.quant_x8(xg, le, np);
+        launch!(self, self.k.gemm8_iq2_xxs_ids, (gf, gt, 1), 128, G8_SMEM_TI, [pwu, z, ub, lei, x8, yu, ffi, npi]);
         let n2 = (np * ff) as i32;
         launch!(self, self.k.relu2, ((np * ff).div_ceil(256) as u32, 1, 1), 256, [yu, n2]);
-        launch!(self, self.k.mm_iq2_xxs_ids_t8, (le.div_ceil(4) as u32, np.div_ceil(8) as u32, 1), 128, [pwd, z, db, ffi, yu, yd, lei, npi]);
+        let x8 = self.quant_x8(yu, ff, np);
+        launch!(self, self.k.gemm8_iq2_xxs_ids, (ge, gt, 1), 128, G8_SMEM_TI, [pwd, z, db, ffi, x8, yd, lei, npi]);
         st.free[h].record(&self.stream).expect("record");
         unsafe { result::memset_d8_async(lat, 0, tn * le * F, self.stream.cu_stream()) }.expect("memset");
         launch!(self, self.k.moe_combine, (tn as u32, 1, 1), 256, [lat, yd, poff, prows, pws, lei]);
@@ -408,8 +478,9 @@ impl GpuModel {
         }
     }
 
-    /// One chunk of tn <= UB tokens at position n_past: logits rows into s.logits.
-    fn chunk(&mut self, tokens: &[u32]) {
+    /// One chunk of tn <= UB tokens at position n_past: logits into s.logits, of every row
+    /// (all; tn <= LB) or the last.
+    fn chunk(&mut self, tokens: &[u32], all: bool) {
         let (c, s) = (&self.cpu, &self.s);
         let (e, tn) = (c.n_embd, tokens.len());
         let mut x = vec![0f32; tn * e];
@@ -484,7 +555,11 @@ impl GpuModel {
         }
         let (x, wn) = (s.x, self.out_norm);
         launch!(self, self.k.rmsnorm, (tg, 1, 1), 256, [x, x, wn, ei, eps]);
-        self.mm(&self.output, s.x, s.logits, tn);
+        if all {
+            self.mm(&self.output, s.x, s.logits, tn);
+        } else {
+            self.mm(&self.output, s.x + ((tn - 1) * e * F) as u64, s.logits, 1);
+        }
         self.n_past += tn;
     }
 }
@@ -529,8 +604,8 @@ impl Engine for GpuModel {
         assert!(self.n_past + tokens.len() <= self.n_ctx, "context full");
         let nv = self.output.n_rows;
         let mut out = Vec::with_capacity(tokens.len() * nv);
-        for ch in tokens.chunks(UB) {
-            self.chunk(ch);
+        for ch in tokens.chunks(LB) {
+            self.chunk(ch, true);
             out.extend(self.dtoh(self.s.logits, ch.len() * nv));
         }
         out
@@ -539,9 +614,8 @@ impl Engine for GpuModel {
     fn forward_last(&mut self, tokens: &[u32]) -> Vec<f32> {
         let nv = self.output.n_rows;
         for ch in tokens.chunks(UB) {
-            self.chunk(ch);
+            self.chunk(ch, false);
         }
-        let last = (tokens.len() - 1) % UB;
-        self.dtoh(self.s.logits + (last * nv * F) as u64, nv)
+        self.dtoh(self.s.logits, nv)
     }
 }

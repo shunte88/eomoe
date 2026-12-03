@@ -1111,6 +1111,25 @@ __device__ __forceinline__ void gemm_store(float* y, int yst, int n_rows, int r0
 }
 
 // grid (ceil(n_rows / 128), ceil(T / GB_T)) (_ids: ceil(T / GB_TI)), block 256 (_ids: 128).
+// NVFP4: chunk j is half j & 1 of block j >> 1 (36 bytes, 4-aligned; see dot_nvfp4): sub-blocks
+// 2h, 2h + 1 with their UE4M3 scales; doubled e2m1 is exact in f16.
+__device__ __forceinline__ void qdeq32_nvfp4(const uint8_t* row, int j, uint32_t* q, float* sc, float* mn) {
+    const unsigned* b = (const unsigned*)(row + (j >> 1) * 36);
+    const unsigned s = b[0] >> (16 * (j & 1));
+    sc[0] = ue4m3_half(s & 255);
+    sc[1] = ue4m3_half((s >> 8) & 255);
+    mn[0] = mn[1] = 0.0f;
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        const unsigned* w = b + 1 + 2 * (2 * (j & 1) + h);
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const unsigned u = w[i >> 1] >> (16 * (i & 1));  // bytes 2i, 2i + 1 of the sub-block
+            q[8 * h + i] = h2u(e2m1x2(u & 15), e2m1x2((u >> 8) & 15));
+            q[8 * h + 4 + i] = h2u(e2m1x2((u >> 4) & 15), e2m1x2((u >> 12) & 15));
+        }
+    }
+}
 #define GEMM_QUANT(name, per32)                                                                          \
     extern "C" __global__ void __launch_bounds__(256) gemm_##name(const uint8_t* w, unsigned long long row_bytes, int k,  \
                                            const float* x, float* y, int n_rows, int T) {          \
@@ -1152,6 +1171,7 @@ GEMM_QUANT(q4_k, true)
 GEMM_QUANT(q6_k, false)
 GEMM_QUANT(q8_0, true)
 GEMM_QUANT(q4_0, true)
+GEMM_QUANT(nvfp4, false)  // Bolt Mamba projections (nemotron_gpu.rs)
 
 // Prism Hadamard fold (src/hadamard.rs): y[t][f] = (H . (D . x'))[f] per block of bs features, H
 // normalized Sylvester, D = signs, x' = x (or, with hd > 0, ssm_out's tiled DeltaNet heads
@@ -1328,6 +1348,24 @@ __device__ __forceinline__ void q8dec_q2_0(const uint32_t* w, int j, uint32_t* q
 }
 // Raw word i of sub-block j's load, from its aligned BLK: the first RW words by default.
 __device__ __forceinline__ int woff_lin(int, int i) { return i; }
+// IQ2_XXS: 66-byte blocks (f16 d, then per sub-block of 32 four grid-index bytes and a word of
+// 4 x 7 sign bits + a 4-bit scale); rows may be only 2-byte aligned. Raw words: the block's
+// first (d), then the 3 aligned words over sub-block j's 8 bytes, block words 2s..2s+2 once
+// shifted. Every one holds a byte of the block.
+__device__ __forceinline__ const uint8_t* q8blk_iq2_xxs(const uint8_t* row, int j) { return row + (j >> 3) * 66; }
+__device__ __forceinline__ int woff_iq2_xxs(int j, int i) { return i == 0 ? 0 : 2 * (j & 7) + i - 1; }
+__device__ __forceinline__ void q8dec_iq2_xxs(const uint32_t* w, int, uint32_t* q, float* sc, float*) {
+    const uint32_t a0 = __funnelshift_r(w[1], w[2], 16), a1 = __funnelshift_r(w[2], w[3], 16);
+    *sc = __half2float(__ushort_as_half((unsigned short)(w[0] & 0xFFFF))) * (0.5f + (float)(a1 >> 28)) * 0.25f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const unsigned long long gr = IQ2XXS_GRID[(a0 >> (8 * i)) & 255];
+        const unsigned s7 = (a1 >> (7 * i)) & 127, sg = (s7 | ((__popc(s7) & 1) << 7)) * 0x01010101u;
+        const unsigned m0 = __vcmpne4(sg & 0x08040201u, 0), m1 = __vcmpne4(sg & 0x80402010u, 0);
+        q[2 * i] = __vsub4((unsigned)gr ^ m0, m0);
+        q[2 * i + 1] = __vsub4((unsigned)(gr >> 32) ^ m1, m1);
+    }
+}
 // Q4_K (MIN): 144-byte superblocks of 8 sub-blocks; words 0-3 = f16 d, dmin + the 12 scale
 // bytes, words 4-11 = the 32 qs bytes of sub-block j's pair (low nibbles = even sub-block).
 // w = d * sc * q - dmin * m: q 0..15 as int8, *sc = d * sc, *mn = dmin * m.
@@ -1655,13 +1693,14 @@ extern "C" __global__ void quant_x8(const float* x, uint32_t* x8, int k, int T, 
 // gemm8_X / gemm8_X_ids: as gemm_X / gemm_X_ids (same grids and blocks; gemm8_X's rows of y are
 // yst floats apart), x pre-quantized by
 // quant_x8 (qb = KB), G8_SMEM(GB_T or GB_TI, KB) bytes of dynamic shared memory.
-#define GEMM_I8(name, KB, L1, sfx)                                                                          \
+#define GEMM_I8(name, KB, L1, sfx) GEMM_I8W(name, KB, L1, sfx, 5, woff_lin)
+#define GEMM_I8W(name, KB, L1, sfx, RW, WOFF)                                                              \
     extern "C" __global__ void __launch_bounds__(256) gemm8_##name##sfx(const uint8_t* w, unsigned long long row_bytes, int k, \
                                                                    const uint32_t* x8, float* y, int n_rows, int T, int yst) { \
         extern __shared__ __align__(16) uint8_t g8sm[];                                            \
         const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_T;                                  \
         float acc[2][GB_T / 16][4] = {};                                                           \
-        gemm_tile_i8<q8blk_##name, q8dec_##name, GB_T, 2, KB, L1>(w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, 0, min(GB_T, T - t0), acc, g8sm); \
+        gemm_tile_i8<q8blk_##name, q8dec_##name, GB_T, 2, KB, L1, false, RW, WOFF>(w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, 0, min(GB_T, T - t0), acc, g8sm); \
         gemm_store<GB_T, 2>(y, yst, n_rows, r0, t0, T, acc);                                       \
     }                                                                                              \
     extern "C" __global__ void __launch_bounds__(128) gemm8_##name##sfx##_ids(const unsigned long long* wp, unsigned long long off, \
@@ -1673,7 +1712,7 @@ extern "C" __global__ void quant_x8(const float* x, uint32_t* x8, int k, int T, 
         for (int s = 0; s < n;) {                                                                  \
             int e = s + 1;                                                                         \
             while (e < n && wp[t0 + e] == wp[t0 + s]) e++;                                         \
-            gemm_tile_i8<q8blk_##name, q8dec_##name, GB_TI, 1, KB, L1>((const uint8_t*)(wp[t0 + s] + off), row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, s, e, acc, g8sm); \
+            gemm_tile_i8<q8blk_##name, q8dec_##name, GB_TI, 1, KB, L1, false, RW, WOFF>((const uint8_t*)(wp[t0 + s] + off), row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, s, e, acc, g8sm); \
             s = e;                                                                                 \
         }                                                                                          \
         gemm_store<GB_TI, 1>(y, n_rows, n_rows, r0, t0, T, acc);                                   \
@@ -1681,6 +1720,7 @@ extern "C" __global__ void quant_x8(const float* x, uint32_t* x8, int k, int T, 
 GEMM_I8(mxfp4, 1, false, )
 GEMM_I8(q2_0, 2, false, )
 GEMM_I8(q2_0, 2, true, _l1)  // the dense FFN's (gpu.rs mm_ids `one`)
+GEMM_I8W(iq2_xxs, 1, false, , 4, woff_iq2_xxs)  // Bolt (nemotron_gpu.rs): routed + shared experts
 // Q4_K at two levels with mins (G8_SMEM_M(GB_T, 2, 12) bytes): x from quant_x8 qb 2.
 extern "C" __global__ void __launch_bounds__(256) gemm8_q4_k(const uint8_t* w, unsigned long long row_bytes, int k,
                                                            const uint32_t* x8, float* y, int n_rows, int T) {
