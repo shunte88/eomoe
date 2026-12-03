@@ -142,6 +142,7 @@ struct Kernels {
     mm_q8_0_t8: CudaFunction,
     gemm_q8_0: CudaFunction,
     gemm_f32: CudaFunction,
+    gemm_f32_s: CudaFunction,
     mm_q8_0_ids: CudaFunction,
     mm_q8_0_ids_t8: CudaFunction,
     mm_q4_0: CudaFunction,
@@ -517,6 +518,7 @@ impl GpuModel {
             mm_q8_0_t8: f("mm_q8_0_t8")?,
             gemm_q8_0: f("gemm_q8_0")?,
             gemm_f32: f("gemm_f32")?,
+            gemm_f32_s: f("gemm_f32_s")?,
             mm_q8_0_ids: f("mm_q8_0_ids")?,
             mm_q8_0_ids_t8: f("mm_q8_0_ids_t8")?,
             mm_q4_0: f("mm_q4_0")?,
@@ -1044,6 +1046,10 @@ impl GpuModel {
             None => x,
         };
         let (p, rb, k, n, ti) = (m.p, m.row_bytes as u64, m.k as i32, m.n_rows as i32, ntok as i32);
+        // Few 64 x 64 tiles (Bonsai's 96-row ssm_alpha + beta): 32 x 16 tiles, bit-identical, ~2x.
+        if m.ty == GgmlType::F32 && ntok >= GEMM_MIN && m.k.is_multiple_of(64) && m.n_rows.div_ceil(64) * ntok.div_ceil(64) <= 8 {
+            return launch!(self, self.k.gemm_f32_s, (m.n_rows.div_ceil(32) as u32, ntok.div_ceil(16) as u32, 1), 64, [p, rb, k, x, y, n, ti]);
+        }
         if m.ty == GgmlType::F32 && ntok >= GEMM_MIN && m.k.is_multiple_of(16) {
             return launch!(self, self.k.gemm_f32, (m.n_rows.div_ceil(64) as u32, ntok.div_ceil(64) as u32, 1), 256, [p, rb, k, x, y, n, ti]);
         }

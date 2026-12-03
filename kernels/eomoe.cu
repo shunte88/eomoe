@@ -992,6 +992,53 @@ __device__ __forceinline__ void cp4(void* s, const void* g, int n) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"((unsigned)__cvta_generic_to_shared(s)), "l"(g), "r"(n));
 }
 __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_all;" ::: "memory"); }
+// gemm_f32 for few output tiles (Bonsai's 96-row ssm_alpha + beta: 64 x 64 tiles leave 8 blocks
+// waiting on loads): 32 rows x 16 tokens per block, 4 x 2 outputs per thread, k steps of 64 in a
+// 3-stage cp.async pipeline. Same k-ascending FMA chain per output: bit-identical to gemm_f32.
+// Requires k % 64 == 0. grid (ceil(n_rows / 32), ceil(T / 16)), block 64.
+extern "C" __global__ void __launch_bounds__(64) gemm_f32_s(const uint8_t* w, unsigned long long row_bytes, int k,
+                                                           const float* x, float* y, int n_rows, int T) {
+    constexpr int KS = 64, ST = 3;
+    __shared__ float ws[ST][KS][36], xs[ST][KS][20];
+    const int r0 = blockIdx.x * 32, t0 = blockIdx.y * 16, tid = threadIdx.x;
+    const int tr = (tid & 7) * 4, tt = (tid >> 3) * 2, nk = k / KS;
+    auto issue = [&](int s) {
+        if (s < nk) {
+            const int k0 = s * KS, b = s % ST;
+            for (int e = tid; e < 32 * KS; e += 64) {
+                const int rr = e / KS, kk = e % KS, r = min(r0 + rr, n_rows - 1);
+                cp4(&ws[b][kk][rr], (const float*)(w + (size_t)r * row_bytes) + k0 + kk, r0 + rr < n_rows ? 4 : 0);
+            }
+            for (int e = tid; e < 16 * KS; e += 64) {
+                const int rr = e / KS, kk = e % KS, t = min(t0 + rr, T - 1);
+                cp4(&xs[b][kk][rr], x + (size_t)t * k + k0 + kk, t0 + rr < T ? 4 : 0);
+            }
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    float acc[4][2] = {};
+    for (int s = 0; s < ST - 1; s++) issue(s);
+    for (int s = 0; s < nk; s++) {
+        asm volatile("cp.async.wait_group 1;" ::: "memory");
+        __syncthreads();  // stage s landed for all; stage s - 1 consumed by all
+        issue(s + ST - 1);
+        const int b = s % ST;
+#pragma unroll 8
+        for (int kk = 0; kk < KS; kk++) {
+            const float4 a = *(const float4*)&ws[b][kk][tr];
+            const float2 x2 = *(const float2*)&xs[b][kk][tt];
+            const float av[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+            for (int i = 0; i < 4; i++) { acc[i][0] += av[i] * x2.x; acc[i][1] += av[i] * x2.y; }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 2; j++)
+            if (r0 + tr + i < n_rows && t0 + tt + j < T) y[(size_t)(t0 + tt + j) * n_rows + r0 + tr + i] = acc[i][j];
+}
+
 // The int8 GEMM's shared memory (dynamic, gemm8_smem bytes): two buffers each of decoded weights
 // wq[GB_R][KS], x qh / ql xq, xr[NT][KS], raw weight words wraw[GB_R][5], scales wsc[GB_R], xd[NT].
 // KS = 8 KB + 4 words: KB sub-blocks of 8 + 4 pad keeps the ldmatrix rows conflict free.

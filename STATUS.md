@@ -1995,6 +1995,14 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
 - Gates (gates29): clippy clean; lib 52; phase19_bonsai 2/2 (0.0170 / 0.0152 unchanged); gpt-oss 3, Qwen3.8 4, Qwen3.6 6, gemma4 6, GLM 3, 11b 2, Coder-Next 2: all pass.
 - Bench (`--parallel 1 --cache-mib 4300`, 2 loads x 5 runs, with the gated delta above): Bonsai **770.3** (764.0-773.8) prefill / 23.7 decode tok/s, up from 716.8 / 23.8. llama.cpp is 793 / 23.1 (speed8 bench). Remaining prefill gap: int8 GEMMs (4841 vs 4035 ms) and f32 GEMM (249 vs 44).
 
+## Bonsai prefill: small-tile cp.async f32 GEMM (2026-12-02)
+
+- `gemm_f32_s`: f32 GEMMs with at most 8 output tiles of 64 x 64 (Bonsai's 96-row ssm_alpha + beta; k % 64 == 0) use 32 x 16 tiles: 64 threads, 4 x 2 outputs each, through a 3-stage cp.async pipeline (KS 64). Each output keeps the same k-ascending fma chain, so it is **bit-identical**. The non-pipelined small tile from 2026-12-01 was latency bound, which is why it gave nothing.
+- nsys, one 5167-token prefill: f32 GEMM 253 -> 104 ms (llama.cpp 44). Probe 794 -> 816 tok/s.
+- Bench (`--parallel 1 --cache-mib 4300`, 2 loads x 5 runs): Bonsai **783.2** (781.5-786.1) prefill / 23.5 decode tok/s.
+- Gates (gates30): clippy clean; lib 52; phase19_bonsai 2/2 (0.0170 / 0.0152 unchanged, standalone run); gpt-oss 3, Qwen3.8 5, Qwen3.6 6, gemma4 6, GLM 3, 11b 2, Coder-Next 2: all pass.
+- Remaining: `gemm8_q2_0_l1` 4231 ms (Q2_0 decode + IMMA + per-32 float epilogue, issue bound); the epilogue order is fixed by the gate floor.
+
 ## Known gaps at v0.3.0 (2026-12-01)
 
 - ~~MTP gate P2 is half done~~ Closed 2026-12-02: `phase18_qwen38::gpu_accept_matches_plain_decode`. verify([a, b, x, y]) / accept(2) vs decoding a, b, c one at a time: the verify row for b and the next decode step after accept are both within top-5 |dlogprob| 0.002 (measured max 0.00014). **Red check:** with accept replaying n - 1 rows of the DeltaNet stash, the next decode is off by 4.2-9.8, and the gate fails. It runs in the gate chain (phase18 `gpu_` filter).
