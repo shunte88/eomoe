@@ -23,6 +23,10 @@ type Ptr = CUdeviceptr;
 
 /// Larger ubatches touch most experts of a layer: caching them would evict the decode set.
 const CACHE_MAX_BATCH: usize = 32;
+/// A dense FFN (one 173 MB expert at 27B) costs the CPU ~6 ms per 4 tokens a layer, streaming it
+/// ~20 ms: past 8 tokens prefill streams (Qwen3.8 29-token prompt 3.5 s on the CPU vs 46 tokens
+/// streamed 1.3 s). 8 still covers MTP verify.
+const DENSE_CACHE_MAX_BATCH: usize = 8;
 /// Staging slots for the misses of uncached (large) ubatches, used in waves; fewer when the
 /// experts are big (a dense 27B FFN is 173 MB), so the slots stay within STAGE_BYTES.
 const STAGE: usize = 32;
@@ -1125,7 +1129,8 @@ impl GpuModel {
     /// row's weights (one expert, e.g. a dense FFN), which takes the dense GEMM's bigger tile.
     #[allow(clippy::too_many_arguments)]
     fn mm_ids(&self, ty: GgmlType, wp: Ptr, one: Option<Ptr>, off: u64, row_bytes: usize, k: usize, x: Ptr, y: Ptr, n_rows: usize, ntok: usize, per_expert: usize) {
-        if let Some(p) = one.filter(|_| per_expert >= GEMM_MIN) {
+        // One expert (a dense FFN): the dense kernels, whose MTP-verify _t4 take 4 rows per warp.
+        if let Some(p) = one.filter(|_| per_expert >= GEMM_MIN || (2..=4).contains(&per_expert) && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K)) {
             return self.mm_l1(&Mat { p: p + off, ty, row_bytes, k, n_rows, had: None }, x, y, ntok, true, n_rows);
         }
         let (f, gx, gy) = match (ty, per_expert) {
@@ -1704,7 +1709,8 @@ impl GpuModel {
                 // Routed on the plain h; the experts read it transformed.
                 self.hadamard(g, e, s.h, s.h, t);
             }
-            if l.router.is_some() && self.hybrid && t <= CACHE_MAX_BATCH {
+            let cache_max = if n_expert == 1 { DENSE_CACHE_MAX_BATCH } else { CACHE_MAX_BATCH };
+            if l.router.is_some() && self.hybrid && t <= cache_max {
                 hrows = self.dtoh(s.h, t * e); // the CPU experts' input
             }
 
@@ -1726,7 +1732,7 @@ impl GpuModel {
             // Cached ubatches go through the cache policy and run as one wave; larger spans
             // bypass it (as in the oracle): resident experts are read in place (wave 0), misses
             // are streamed through the staging halves in waves of `half`, alternating halves.
-            let cached = t <= CACHE_MAX_BATCH;
+            let cached = t <= cache_max;
             let half_n = self.half;
             let mut half: Vec<Option<usize>> = vec![None]; // staging half each wave uses
             let waves: Vec<Vec<usize>> = if cached {
