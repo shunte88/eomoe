@@ -203,6 +203,8 @@ struct Kernels {
     l2norm_heads: CudaFunction,
     gated_delta: CudaFunction,
     gated_delta_t: CudaFunction,
+    ssm_conv_t: CudaFunction,
+    ssm_conv_state: CudaFunction,
     gated_rmsnorm: CudaFunction,
     split_qgate: CudaFunction,
     mul_sigmoid: CudaFunction,
@@ -576,6 +578,8 @@ impl GpuModel {
             l2norm_heads: f("l2norm_heads")?,
             gated_delta: f("gated_delta")?,
             gated_delta_t: f("gated_delta_t")?,
+            ssm_conv_t: f("ssm_conv_t")?,
+            ssm_conv_state: f("ssm_conv_state")?,
             gated_rmsnorm: f("gated_rmsnorm")?,
             split_qgate: f("split_qgate")?,
             mul_sigmoid: f("mul_sigmoid")?,
@@ -1297,7 +1301,15 @@ impl GpuModel {
         let sst = cst + ((q.d_conv - 1) * ch * F) as u64;
         let c = cv + (r0 * ch * F) as u64;
         let (ni, rep) = (n as i32, if q.grouped { (q.nv / q.nk) as i32 } else { 0 });
-        launch!(self, self.k.ssm_conv, (ch.div_ceil(256) as u32, 1, 1), 256, [c, dnr, wdi, cst, conv, chi, ni, kc, pi]);
+        if n >= 5 {
+            // Prefill: one thread per (token, channel), then the state shift (bit-identical).
+            launch!(self, self.k.ssm_conv_t, (ch.div_ceil(256) as u32, n as u32, 1), 256, [c, dnr, wdi, cst, conv, chi, kc]);
+            if persist {
+                launch!(self, self.k.ssm_conv_state, (ch.div_ceil(256) as u32, 1, 1), 256, [dnr, wdi, cst, chi, ni, kc]);
+            }
+        } else {
+            launch!(self, self.k.ssm_conv, (ch.div_ceil(256) as u32, 1, 1), 256, [c, dnr, wdi, cst, conv, chi, ni, kc, pi]);
+        }
         let (qk_heads, l2eps) = ((2 * q.nk) as i32, hp.eps);
         launch!(self, self.k.l2norm_heads, ((n * 2 * q.nk) as u32, 1, 1), q.dk as u32, [c, chi, qk_heads, dk, l2eps]);
         // Prefill chunks and MTP verify rows take the shared-memory kernel (bit-identical); decode

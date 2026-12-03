@@ -1534,8 +1534,8 @@ extern "C" __global__ void __launch_bounds__(256) attention_dec64(const float* q
 
 // Tensor-core attention (prefill), FlashAttention-2 layout with mma.sync m16n8k16 (f16 in, f32
 // accumulate). A block owns one KV head and 64 query rows (64/G tokens x the G heads sharing it);
-// warp w owns rows 16w..16w+15. K tiles of TC_KT positions are staged in shared memory (V
-// transposed, so both B fragments are half2 loads). The online softmax runs on the accumulator
+// warp w owns rows 16w..16w+15. K and V tiles of KT positions come into shared memory by cp.async
+// (V row-major; its B fragments via ldmatrix.trans). The online softmax runs on the accumulator
 // registers: thread (g = lane/4, tq = lane%4) holds rows g and g+8, columns 8n + 2tq + {0,1}.
 // Q and P are fed as f16 hi + lo pairs (two mmas each): ~f32 accuracy; K and V are exact f16.
 // HD 128: Q as f16 hi + lo, K tiles of 64. HD 256 (qwen35): Q plain f16 (as llama.cpp's FA) and K
@@ -1544,6 +1544,12 @@ extern "C" __global__ void __launch_bounds__(256) attention_dec64(const float* q
 // wholly before the block's first visible position are skipped). sinks (may be null): per-head
 // logit added to the softmax denominator, folded into split 0's state.
 // grid (nkv, ceil(T*G/64), S), block 128. Split-K as above, partials (m, l, acc[HD]) HD + 2 apart.
+// 2 transposed 8x8 b16 matrices from shared (B fragments of a row-major [k][n] tile); lanes 0-15
+// give the row addresses.
+__device__ __forceinline__ void ldsm2t(uint32_t* r, const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(r[0]), "=r"(r[1]) : "r"((unsigned)__cvta_generic_to_shared(p)));
+}
 template <int HD, int KT>
 __device__ __forceinline__ void attention_tc_impl(const float* q, const __half* kc, const __half* vc, const int* pt, float* out,
                                                   int nh, int nkv, int n_past, int T, float scale, float* part,
@@ -1551,7 +1557,7 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const __half* 
     constexpr bool LO = HD <= 128;
     constexpr int NK = HD / 16, NO = HD / 8, NS = KT / 8;
     __shared__ __align__(16) __half sk[KT][HD + 8];
-    __shared__ __align__(16) __half svt[HD][KT + 8];
+    __shared__ __align__(16) __half sv[KT][HD + 8];
     const int G = nh / nkv, QT = 64 / G, hk = blockIdx.x, t0 = blockIdx.y * QT;
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, g = lane >> 2, tq = lane & 3;
     const int rr[2] = {16 * w + g, 16 * w + g + 8};
@@ -1590,16 +1596,11 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const __half* 
         __syncthreads();  // previous tile consumed
         for (int i = threadIdx.x; i < KT * (HD / 8); i += 128) {
             const int j = i / (HD / 8), c = i % (HD / 8), p = p0 + j;
-            uint4 kv4 = make_uint4(0, 0, 0, 0), vv4 = make_uint4(0, 0, 0, 0);
-            if (p < pe) {
-                const size_t off = (kv_slot(pt, p) * nkv + hk) * HD + 8 * c;
-                kv4 = *(const uint4*)(kc + off);
-                vv4 = *(const uint4*)(vc + off);
-            }
-            *(uint4*)&sk[j][8 * c] = kv4;
-            const __half* vh = (const __half*)&vv4;
-            for (int e = 0; e < 8; e++) svt[8 * c + e][j] = vh[e];
+            const size_t off = (kv_slot(pt, min(p, pe - 1)) * nkv + hk) * HD + 8 * c;
+            cp16(&sk[j][8 * c], kc + off, p < pe ? 16 : 0);
+            cp16(&sv[j][8 * c], vc + off, p < pe ? 16 : 0);
         }
+        cp_wait();
         __syncthreads();
         float sc[NS][4];
 #pragma unroll
@@ -1654,10 +1655,10 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const __half* 
             split_h2(sc[2 * kk + 1][2], sc[2 * kk + 1][3], ph[3], pl[3]);
 #pragma unroll
             for (int n = 0; n < NO; n++) {
-                const __half* vr = &svt[8 * n + g][16 * kk + 2 * tq];
-                const uint32_t b0 = *(const uint32_t*)vr, b1 = *(const uint32_t*)(vr + 8);
-                mma16816(o[n], ph, b0, b1);
-                mma16816(o[n], pl, b0, b1);
+                uint32_t b[2];  // V^T fragment of columns 8n..
+                ldsm2t(b, &sv[16 * kk + (lane & 15)][8 * n]);
+                mma16816(o[n], ph, b[0], b[1]);
+                mma16816(o[n], pl, b[0], b[1]);
             }
         }
     }
@@ -2012,6 +2013,33 @@ extern "C" __global__ void ssm_conv(float* out, const float* in, int in_stride, 
     }
     if (persist)
         for (int k = 0; k < kc - 1; k++) state[k * ch + c] = hist[k];
+}
+
+// ssm_conv for prefill (n >= 5; same arithmetic and order, bit-identical): one thread per (token,
+// channel) instead of one per channel walking all n tokens, so a 256-token chunk fills the GPU.
+// Leaves the state alone; ssm_conv_state shifts it afterwards (blocks here still read it).
+// grid (ch / 256, n), block 256.
+extern "C" __global__ void ssm_conv_t(float* out, const float* in, int in_stride, const float* state,
+                                      const float* w, int ch, int kc) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (c >= ch) return;
+    const float* wc = w + c * kc;
+    float s = in[(size_t)t * in_stride + c] * wc[kc - 1];
+    for (int k = 0; k < kc - 1; k++) {
+        const int tk = t - (kc - 1) + k;
+        s += (tk >= 0 ? in[(size_t)tk * in_stride + c] : state[(tk + kc - 1) * ch + c]) * wc[k];
+    }
+    out[(size_t)t * ch + c] = s / (1.0f + expf(-s));
+}
+
+// The conv state after n raw rows: the last kc - 1 rows of [state; in]. grid ch / 256, block 256.
+extern "C" __global__ void ssm_conv_state(const float* in, int in_stride, float* state, int ch, int n, int kc) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    for (int k = 0; k < kc - 1; k++) {  // reads row k + n, ahead of the writes when n < kc - 1
+        const int tk = n - (kc - 1) + k;
+        state[k * ch + c] = tk >= 0 ? in[(size_t)tk * in_stride + c] : state[(k + n) * ch + c];
+    }
 }
 
 // x / sqrt(sum x^2 + eps) of the first `heads` d-wide pieces of rows `stride` apart.

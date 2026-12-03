@@ -1988,6 +1988,13 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
 - An inexact 2-lanes-per-row variant was faster per token but moved the Bonsai gate to 0.0199 (floor 0.0197): dropped.
 - Gates (gates28): clippy clean; lib 52; phase19_bonsai 2/2 (prefill 0.0170 unchanged, decode 0.0152); Qwen3.8 4, Qwen3.6 6, gemma4 6, GLM 3, gpt-oss 3, 11b 2, Coder-Next 2: all pass.
 
+## Bonsai prefill: cp.async attention tiles, token-parallel conv (2026-12-02)
+
+- `attention_tc_impl` (all HD): the K and V tiles come in by cp.async, and V stays row-major, with its PV B fragments read by `ldmatrix.trans`. Previously the tiles went through registers and V was transposed with scalar shared stores. The mma inputs are the same values, so the output is **bit-identical**. Microbench (24 heads / 4 KV, T 256): HD 256 at n_past 4864 (split 2): 2.93 -> 1.52 ms (x1.92); n_past 0 x1.76; HD 128 x1.16.
+- `ssm_conv_t` (n >= 5): one thread per (token, channel) instead of one per channel walking all n tokens (40 blocks for Bonsai). The fma order is the same, so it is **bit-identical**. `ssm_conv_state` then shifts the conv state in a second launch, because blocks of the first kernel still read it.
+- Gates (gates29): clippy clean; lib 52; phase19_bonsai 2/2 (0.0170 / 0.0152 unchanged); gpt-oss 3, Qwen3.8 4, Qwen3.6 6, gemma4 6, GLM 3, 11b 2, Coder-Next 2: all pass.
+- Bench (`--parallel 1 --cache-mib 4300`, 2 loads x 5 runs, with the gated delta above): Bonsai **770.3** (764.0-773.8) prefill / 23.7 decode tok/s, up from 716.8 / 23.8. llama.cpp is 793 / 23.1 (speed8 bench). Remaining prefill gap: int8 GEMMs (4841 vs 4035 ms) and f32 GEMM (249 vs 44).
+
 ## Known gaps at v0.3.0 (2026-12-01)
 
 - MTP gate P2 is half done: `gpu_spec_decode_matches_oracle` checks greedy tokens through the Spec engine, but nothing yet checks next logits after verify(4)/accept(2) within 0.002 of a plain run.
