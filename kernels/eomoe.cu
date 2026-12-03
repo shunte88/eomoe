@@ -1009,7 +1009,8 @@ __device__ __forceinline__ void qdeq32_q6_k(const uint8_t* row, int j, uint32_t*
 }
 
 #define GB_KS 40
-template <void (*DEQ)(const uint8_t*, int, uint32_t*, float*, float*), bool PER32, int NT, int WN>
+// LO false: x in f16 alone (gemm_nvfp4).
+template <void (*DEQ)(const uint8_t*, int, uint32_t*, float*, float*), bool PER32, int NT, int WN, bool LO = true>
 __device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long row_bytes, int k, const float* x, int xst,
                                           int n_rows, int r0, int t0, int ts, int te, float (*acc)[(NT / 8 / WN)][4],
                                           __half (*wq)[GB_KS], float (*wsc)[2], float (*wmn)[2],
@@ -1085,7 +1086,7 @@ __device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long r
                 float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
                 for (int hk = 0; hk < 2; hk++) {
-                    mma16816(p, a[hk][m], lo[hk][0], lo[hk][1]);
+                    if constexpr (LO) mma16816(p, a[hk][m], lo[hk][0], lo[hk][1]);
                     mma16816(p, a[hk][m], h[hk][0], h[hk][1]);
                     if (!PER32 || hk == 1) {
                         const float s0 = PER32 ? xsum[0][0] + xsum[1][0] : xsum[hk][0];
@@ -1178,7 +1179,17 @@ GEMM_QUANT(q4_k, true)
 GEMM_QUANT(q6_k, false)
 GEMM_QUANT(q8_0, true)
 GEMM_QUANT(q4_0, true)
-GEMM_QUANT(nvfp4, false)  // Bolt Mamba projections (nemotron_gpu.rs)
+// Bolt's Mamba projections (nemotron_gpu.rs): as gemm_X with x in f16 alone (no lo half: half the
+// mmas; 668 -> 770 tok/s prefill, gate mean 0.1220 -> 0.1246 vs floor 0.1494).
+extern "C" __global__ void __launch_bounds__(256) gemm_nvfp4(const uint8_t* w, unsigned long long row_bytes, int k,
+                                                             const float* x, float* y, int n_rows, int T) {
+    __shared__ __align__(16) __half wq[GB_R][GB_KS], xh[GB_T][GB_KS], xl[GB_T][GB_KS];
+    __shared__ float wsc[GB_R][2], wmn[GB_R][2], xs[GB_T][2];
+    const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_T;
+    float acc[2][GB_T / 16][4] = {};
+    gemm_tile<qdeq32_nvfp4, false, GB_T, 2, false>(w, row_bytes, k, x, k, n_rows, r0, t0, 0, min(GB_T, T - t0), acc, wq, wsc, wmn, xh, xl, xs);
+    gemm_store<GB_T, 2>(y, n_rows, n_rows, r0, t0, T, acc);
+}
 
 // Prism Hadamard fold (src/hadamard.rs): y[t][f] = (H . (D . x'))[f] per block of bs features, H
 // normalized Sylvester, D = signs, x' = x (or, with hd > 0, ssm_out's tiled DeltaNet heads
