@@ -202,6 +202,7 @@ struct Kernels {
     ssm_conv: CudaFunction,
     l2norm_heads: CudaFunction,
     gated_delta: CudaFunction,
+    gated_delta_t: CudaFunction,
     gated_rmsnorm: CudaFunction,
     split_qgate: CudaFunction,
     mul_sigmoid: CudaFunction,
@@ -574,6 +575,7 @@ impl GpuModel {
             ssm_conv: f("ssm_conv")?,
             l2norm_heads: f("l2norm_heads")?,
             gated_delta: f("gated_delta")?,
+            gated_delta_t: f("gated_delta_t")?,
             gated_rmsnorm: f("gated_rmsnorm")?,
             split_qgate: f("split_qgate")?,
             mul_sigmoid: f("mul_sigmoid")?,
@@ -1298,7 +1300,14 @@ impl GpuModel {
         launch!(self, self.k.ssm_conv, (ch.div_ceil(256) as u32, 1, 1), 256, [c, dnr, wdi, cst, conv, chi, ni, kc, pi]);
         let (qk_heads, l2eps) = ((2 * q.nk) as i32, hp.eps);
         launch!(self, self.k.l2norm_heads, ((n * 2 * q.nk) as u32, 1, 1), q.dk as u32, [c, chi, qk_heads, dk, l2eps]);
-        launch!(self, self.k.gated_delta, ((q.dk / 32) as u32, q.nv as u32, 1), 128, [c, chi, dnr, wdi, boff, aoff, dt, a, sst, out, vdi, nki, nvi, ni, rep, pi]);
+        // Prefill chunks and MTP verify rows take the shared-memory kernel (bit-identical); decode
+        // keeps the register one (faster below 5 rows).
+        if n >= 5 {
+            const GDT_SMEM: u32 = 2 * 8 * (2 * 160 + 64 + 4) * F as u32;
+            launch!(self, self.k.gated_delta_t, (2, q.nv as u32, 1), 128, GDT_SMEM, [c, chi, dnr, wdi, boff, aoff, dt, a, sst, out, vdi, nki, nvi, ni, rep, pi]);
+        } else {
+            launch!(self, self.k.gated_delta, ((q.dk / 32) as u32, q.nv as u32, 1), 128, [c, chi, dnr, wdi, boff, aoff, dt, a, sst, out, vdi, nki, nvi, ni, rep, pi]);
+        }
     }
 
     fn delta_net(&self, a: &DAttn, di: usize, h: Ptr, tc: usize, ps: &[(usize, usize, usize, usize)]) -> Ptr {

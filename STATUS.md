@@ -1981,6 +1981,13 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
 - Gates (gates26): clippy clean; lib 49; phase19_bonsai 2/2 (prefill 0.0170, floor 0.0197); gpt-oss 3, Qwen3.8 4, Qwen3.6 6, gemma4 6, GLM 3, 11b 2, Coder-Next 2: all pass.
 - Next: gated delta, attention and ssm_conv (~660 ms over llama.cpp together).
 
+## Bonsai prefill: shared-memory gated delta (2026-12-02)
+
+- `gated_delta_t` (prefill and MTP verify, n >= 5): the block's q, k, v and gates are staged through shared memory in 8-token chunks (cp.async, double-buffered). Lanes work in groups of 8 per 4 rows. Lane class l owns gated_delta's lanes l + 8b, so warp_sum's xor 16 and xor 8 run in registers in the same order, and the result is **bit-identical** to `gated_delta`. 121 registers.
+- Microbench, nv 48, n 256: 0.549 -> 0.264 ms (x2.07; ~255 ms per 5167-token prefill vs 537, llama.cpp 258); n 512 x2.11; n 8 x1.22; below n 5 the register kernel stays (decode).
+- An inexact 2-lanes-per-row variant was faster per token but moved the Bonsai gate to 0.0199 (floor 0.0197): dropped.
+- Gates (gates28): clippy clean; lib 52; phase19_bonsai 2/2 (prefill 0.0170 unchanged, decode 0.0152); Qwen3.8 4, Qwen3.6 6, gemma4 6, GLM 3, gpt-oss 3, 11b 2, Coder-Next 2: all pass.
+
 ## Known gaps at v0.3.0 (2026-12-01)
 
 - MTP gate P2 is half done: `gpu_spec_decode_matches_oracle` checks greedy tokens through the Spec engine, but nothing yet checks next logits after verify(4)/accept(2) within 0.002 of a plain run.

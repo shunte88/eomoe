@@ -2101,6 +2101,131 @@ extern "C" __global__ void gated_delta(const float* c, int ch, const float* dn, 
         for (int i = 0; i < 4; i++) rows[r * 128 + lane + 32 * i] = m[r][i];
 }
 
+// gated_delta for prefill (n >= 5; same arguments, bit-identical results). The loop above waits on
+// global loads; here the block's q, k, v and gates come through shared memory in GDT_T-token
+// chunks, double-buffered with cp.async. Lanes go in groups of 8 per 4 rows: lane class l owns
+// gated_delta's lanes L = l + 8 b (b < 4), so warp_sum's xor 16 and 8 run in registers in the
+// same order and xor 4, 2, 1 are shuffles; k / q loads are shared by the thread's 4 rows. q / k
+// sit permuted at l * GDT_LS + 4 b + mm. Bonsai's 5K-token prefill: 537 -> ~260 ms.
+// grid (2, nv), block 128, dynamic smem 2 * GDT_T * (2 * GDT_KS + 68) * 4 bytes.
+#define GDT_T 8
+#define GDT_LS 20
+#define GDT_KS (8 * GDT_LS)
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+__device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1;" ::: "memory"); }
+extern "C" __global__ void __launch_bounds__(128) gated_delta_t(const float* c, int ch, const float* dn, int dn_stride,
+                                                                      int beta_off, int alpha_off, const float* dt, const float* a,
+                                                                      float* state, float* out, int out_stride, int nk, int nv, int n, int rep, int persist) {
+    constexpr int T = GDT_T, R = 4, COLS = 64, BUF = T * (2 * GDT_KS + COLS + 4);
+    extern __shared__ float4 sm4[];
+    float* sm = (float*)sm4;
+    const int tid = threadIdx.x, lane = tid & 31, l = lane & 7, rg = lane >> 3;
+    const int jl0 = ((tid >> 5) * 4 + rg) * R, j0 = blockIdx.x * COLS, h = blockIdx.y, kh = rep ? h / rep : h % nk;
+    float4 m[R][4];  // m[r][b] = row j0 + jl0 + r, elements l + 8 b + 32 {0, 1, 2, 3}
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        const float* row = state + ((size_t)h * 128 + j0 + jl0 + r) * 128 + l;
+#pragma unroll
+        for (int b = 0; b < 4; b++) m[r][b] = make_float4(row[8 * b], row[8 * b + 32], row[8 * b + 64], row[8 * b + 96]);
+    }
+    const float dth = dt[h], ah = a[h];
+    auto issue = [&](int ci) {
+        float* bf = sm + (ci & 1) * BUF;
+        const int t0 = ci * T;
+        for (int x = tid; x < T * 256; x += 128) {
+            const int which = x / (T * 128), r = x % (T * 128), tt = r >> 7, i = r & 127, t = min(t0 + tt, n - 1);
+            const int p = (i & 7) * GDT_LS + 4 * ((i & 31) >> 3) + (i >> 5);
+            cp4(bf + which * T * GDT_KS + tt * GDT_KS + p, c + (size_t)t * ch + (which ? nk + kh : kh) * 128 + i, t0 + tt < n ? 4 : 0);
+        }
+        for (int x = tid; x < T * COLS / 4; x += 128) {
+            const int tt = x / (COLS / 4), c4 = x % (COLS / 4), t = min(t0 + tt, n - 1);
+            cp16(bf + 2 * GDT_KS * T + tt * COLS + c4 * 4, c + (size_t)t * ch + (2 * nk + h) * 128 + j0 + c4 * 4, t0 + tt < n ? 16 : 0);
+        }
+        if (tid < 2 * T) {
+            const int tt = tid % T, t = min(t0 + tt, n - 1);
+            cp4(bf + (2 * GDT_KS + COLS) * T + tid, dn + (size_t)t * dn_stride + (tid < T ? alpha_off : beta_off) + h, t0 + tt < n ? 4 : 0);
+        }
+        cp_commit();
+    };
+    const int nch = (n + T - 1) / T;
+    if (nch > 0) issue(0);
+    for (int ci = 0; ci < nch; ci++) {
+        if (ci + 1 < nch) issue(ci + 1);
+        else cp_commit();
+        cp_wait1();
+        __syncthreads();
+        float* bf = sm + (ci & 1) * BUF;
+        float* gt = bf + (2 * GDT_KS + COLS) * T;
+        if (tid < T) {  // gated_delta's gate math, same expressions
+            const float x = gt[tid] + dth;
+            const float decay = expf((x > 20.0f ? x : log1pf(expf(x))) * ah);
+            const float bb = 1.0f / (1.0f + expf(-gt[T + tid]));
+            gt[tid] = decay;
+            gt[T + tid] = bb;
+        }
+        __syncthreads();
+        const int tn = min(T, n - ci * T);
+        for (int tt = 0; tt < tn; tt++) {
+            float4 k4[4], q4[4];
+#pragma unroll
+            for (int b = 0; b < 4; b++) {
+                k4[b] = *(const float4*)(bf + T * GDT_KS + tt * GDT_KS + l * GDT_LS + 4 * b);
+                q4[b] = *(const float4*)(bf + tt * GDT_KS + l * GDT_LS + 4 * b);
+            }
+            const float decay = gt[tt], bb = gt[T + tt];
+            float s[R];
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                float p[4];
+#pragma unroll
+                for (int b = 0; b < 4; b++) {
+                    m[r][b].x *= decay; m[r][b].y *= decay; m[r][b].z *= decay; m[r][b].w *= decay;
+                    float x = 0.0f;
+                    x += m[r][b].x * k4[b].x; x += m[r][b].y * k4[b].y; x += m[r][b].z * k4[b].z; x += m[r][b].w * k4[b].w;
+                    p[b] = x;
+                }
+                s[r] = (p[0] + p[2]) + (p[1] + p[3]);
+            }
+#pragma unroll
+            for (int o = 4; o; o >>= 1)
+#pragma unroll
+                for (int r = 0; r < R; r++) s[r] += __shfl_xor_sync(0xffffffff, s[r], o);
+            float ov[R];
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                const float d = (bf[2 * GDT_KS * T + tt * COLS + jl0 + r] - s[r]) * bb;
+                float p[4];
+#pragma unroll
+                for (int b = 0; b < 4; b++) {
+                    m[r][b].x += d * k4[b].x; m[r][b].y += d * k4[b].y; m[r][b].z += d * k4[b].z; m[r][b].w += d * k4[b].w;
+                    float x = 0.0f;
+                    x += m[r][b].x * q4[b].x; x += m[r][b].y * q4[b].y; x += m[r][b].z * q4[b].z; x += m[r][b].w * q4[b].w;
+                    p[b] = x;
+                }
+                ov[r] = (p[0] + p[2]) + (p[1] + p[3]);
+            }
+#pragma unroll
+            for (int o = 4; o; o >>= 1)
+#pragma unroll
+                for (int r = 0; r < R; r++) ov[r] += __shfl_xor_sync(0xffffffff, ov[r], o);
+            if (l < R) {
+                float o = ov[0];
+#pragma unroll
+                for (int r = 1; r < R; r++) o = l == r ? ov[r] : o;
+                out[(size_t)(ci * T + tt) * out_stride + h * 128 + j0 + jl0 + l] = o * 0.08838834764831845f;  // 1/sqrt(128)
+            }
+        }
+        __syncthreads();
+    }
+    if (!persist) return;
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        float* row = state + ((size_t)h * 128 + j0 + jl0 + r) * 128 + l;
+#pragma unroll
+        for (int b = 0; b < 4; b++) { row[8 * b] = m[r][b].x; row[8 * b + 32] = m[r][b].y; row[8 * b + 64] = m[r][b].z; row[8 * b + 96] = m[r][b].w; }
+    }
+}
+
 // x (rows of heads x d) = rmsnorm(x, w) * silu(z) per d-wide head; z rows `z_stride` apart.
 // grid n * heads, block d.
 extern "C" __global__ void gated_rmsnorm(float* x, const float* z, int z_stride, const float* w,
