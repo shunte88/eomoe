@@ -1191,6 +1191,17 @@ extern "C" __global__ void __launch_bounds__(256) gemm_nvfp4(const uint8_t* w, u
     gemm_store<GB_T, 2>(y, n_rows, n_rows, r0, t0, T, acc);
 }
 
+// Bolt's Q8_0 linears (nemotron_gpu.rs): as gemm_q8_0 with x in f16 alone, like gemm_nvfp4 above.
+extern "C" __global__ void __launch_bounds__(256) gemm_q8_0_h(const uint8_t* w, unsigned long long row_bytes, int k,
+                                                              const float* x, float* y, int n_rows, int T) {
+    __shared__ __align__(16) __half wq[GB_R][GB_KS], xh[GB_T][GB_KS], xl[GB_T][GB_KS];
+    __shared__ float wsc[GB_R][2], wmn[GB_R][2], xs[GB_T][2];
+    const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_T;
+    float acc[2][GB_T / 16][4] = {};
+    gemm_tile<qdeq32_q8_0, true, GB_T, 2, false>(w, row_bytes, k, x, k, n_rows, r0, t0, 0, min(GB_T, T - t0), acc, wq, wsc, wmn, xh, xl, xs);
+    gemm_store<GB_T, 2>(y, n_rows, n_rows, r0, t0, T, acc);
+}
+
 // Prism Hadamard fold (src/hadamard.rs): y[t][f] = (H . (D . x'))[f] per block of bs features, H
 // normalized Sylvester, D = signs, x' = x (or, with hd > 0, ssm_out's tiled DeltaNet heads
 // [hd, nk, rep] read in grouped order [hd, rep, nk]). grid (k / bs, T), block bs (<= 1024).

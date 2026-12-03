@@ -243,7 +243,7 @@ impl GpuModel {
             gemm_f32: f("gemm_f32")?,
             mm_q8_0: f("mm_q8_0")?,
             mm_q8_0_t8: f("mm_q8_0_t8")?,
-            gemm_q8_0: f("gemm_q8_0")?,
+            gemm_q8_0: f("gemm_q8_0_h")?,
             mm_nvfp4: f("mm_nvfp4")?,
             mm_nvfp4_t8: f("mm_nvfp4_t8")?,
             mm_iq2_xxs: f("mm_iq2_xxs")?,
