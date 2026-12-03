@@ -136,6 +136,51 @@ fn gpu_spec_decode_matches_oracle() {
     eprintln!("SPEC {emitted} tokens in {steps} verify steps = {:.2} per step", emitted as f64 / steps as f64);
 }
 
+/// Phase 17 P2: verify(4) / accept(2) leaves the sequence as if the two tokens were decoded one by
+/// one: the verify row of the second accepted token and the next decode step after the accept
+/// both match a plain run (top-5 |dlogprob| <= 0.002).
+#[test]
+#[ignore = "needs the Qwen3.8-27B model file and a CUDA GPU"]
+fn gpu_accept_matches_plain_decode() {
+    use eomoe::qwen3moe::Engine;
+    let mut m = GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
+    let nv = m.n_vocab();
+    let top = |l: &[f32]| (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as u32;
+    let logp = |l: &[f32]| {
+        let mx = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let lse = mx + l.iter().map(|&x| (x - mx).exp()).sum::<f32>().ln();
+        l.iter().map(|&x| x - lse).collect::<Vec<f32>>()
+    };
+    let dtop5 = |want: &[f32], got: &[f32]| {
+        let (w, g) = (logp(want), logp(got));
+        let mut ids: Vec<usize> = (0..w.len()).collect();
+        ids.sort_by(|&a, &b| w[b].total_cmp(&w[a]));
+        ids[..5].iter().map(|&i| (w[i] - g[i]).abs()).fold(0.0f32, f32::max)
+    };
+    let mut worst = 0.0f32;
+    for case in golden("greedy_qwen38.json").as_array().unwrap() {
+        let prompt: Vec<u32> = serde_json::from_value(case["prompt_tokens"].clone()).unwrap();
+        // Plain: decode a, b, c one at a time.
+        m.reset();
+        let a = top(&m.forward_last(&prompt));
+        let b = top(&m.forward_last(&[a]));
+        let after_b = m.forward_last(&[b]);
+        let c = top(&after_b);
+        let after_c = m.forward_last(&[c]);
+        // Spec: verify [a, b, x, y] with two wrong drafts, accept a and b, decode c.
+        m.reset();
+        m.forward_last(&prompt);
+        let (x, y) = ((c + 1) % nv as u32, (c + 2) % nv as u32);
+        let lg = m.verify(&[a, b, x, y]);
+        m.accept(2);
+        let d1 = dtop5(&after_b, &lg[nv..2 * nv]);
+        let d2 = dtop5(&after_c, &m.forward_last(&[c]));
+        eprintln!("P2: verify row {d1:.5}, next decode {d2:.5}");
+        worst = worst.max(d1).max(d2);
+    }
+    assert!(worst <= 0.002, "accept vs plain decode: top-5 |dlogprob| {worst} > 0.002");
+}
+
 /// Speed probe (no gate): a plain decode step vs a speculative one's parts.
 #[test]
 #[ignore = "speed probe; needs the Qwen3.8-27B model file and a CUDA GPU"]

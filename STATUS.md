@@ -1997,5 +1997,5 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
 
 ## Known gaps at v0.3.0 (2026-12-01)
 
-- MTP gate P2 is half done: `gpu_spec_decode_matches_oracle` checks greedy tokens through the Spec engine, but nothing yet checks next logits after verify(4)/accept(2) within 0.002 of a plain run.
+- ~~MTP gate P2 is half done~~ Closed 2026-12-02: `phase18_qwen38::gpu_accept_matches_plain_decode`. verify([a, b, x, y]) / accept(2) vs decoding a, b, c one at a time: the verify row for b and the next decode step after accept are both within top-5 |dlogprob| 0.002 (measured max 0.00014). **Red check:** with accept replaying n - 1 rows of the DeltaNet stash, the next decode is off by 4.2-9.8, and the gate fails. It runs in the gate chain (phase18 `gpu_` filter).
 - Update `auto` checks the archive against the release's SHA256SUMS: integrity (a corrupt or truncated download), not origin (both come from the same GitHub release). Signed releases would close that.
