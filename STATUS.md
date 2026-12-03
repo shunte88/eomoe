@@ -2040,6 +2040,29 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
 - P3: CUDA engine. Kernels: NVFP4 matvec / GEMM, IQ2_XXS matvec (GPU) + AVX2 dot (CPU experts), Mamba-2 conv + scan (decode step and a chunked prefill scan). Engine: per-layer heterogeneous expert count / ff (the qwen3moe Hparams assume uniform), single-kind layers, expert cache in leftover VRAM. Gate: GPU vs greedy_bolt at the CPU floor.
 - P4: speed past 31.5 / 501: resident Mamba + attention + shared experts (~4.5 GB) and hot experts in the rest; prefill int8 GEMMs.
 
+## Post-v0.4.0: release hot box, client context, v_5 list (2026-12-03)
+
+- **v0.4.0 tagged** (1b96959; review fixes b3b6de1, gates46 green). Release binaries for Linux x86_64, Linux aarch64 and Windows, plus SHA256SUMS, published by release.yml.
+- **Hot box on the downloaded release binary** (Bolt, SHA256 verified, headless bug-fix task; every run fixed the bug):
+  - Claude Code at the 32K default: 6m03s. Its ~20K system prompt left no headroom, so it compacted three times, each a 0-cached ~21K re-prefill (~27 s).
+  - Claude Code at `--ctx-size 65536`: **1m13s**, every follow-up cached, VRAM 7.1 of 8.1 GB.
+  - codex at 32K: 1m24s, every follow-up cached (its prompt is 7-10K).
+- **Launchers read the server's context** (2537ca5). `eomoe claude` / `eomoe codex` without `--ctx-size` take n_ctx from `/v1/models`; `eomoe claude` warns below 64K. Test `cli::tests::server_ctx_reads_v1_models_meta`. Tuned setups: `examples/claude-code/README.md` (Bolt 64K, Qwen3.6 128K, conversation tips).
+- **Research** (`docs/research/clients-and-strata.md`):
+  - Strata v1.4.6 has no TUI, only a web panel polling `/api/stats`.
+  - opencode v2 needs `limit.context` in its provider JSON.
+  - Hermes Agent refuses less than 64K context.
+  - OpenClaw speaks OpenAI or Ollama and checks tool calls during setup.
+  - New candidate model: Recursive Flint 1.1 (40B-A2.5B, SWA + sinks; llama.cpp PR 30928).
+- **Next (v_5 list):**
+  1. `eomoe opencode` launcher.
+  2. `/props` + `/api/stats` endpoints.
+  3. ratatui `eomoe top` dashboard polling `/api/stats`.
+  4. Hermes and OpenClaw launchers, each tested on a real install.
+  5. Flint.
+
+  Strata ideas to borrow: prompt-lookup drafting, q8/q4 KV, calibrate, streamed tool-call args.
+
 ## Known gaps at v0.4.0 (2026-12-03)
 
 - Bolt prefill runs `mamba_scan` token by token (~1.0 s of a 5120-token prefill); the chunked SSD form is next.
