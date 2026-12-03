@@ -25,8 +25,9 @@ const LB: usize = 256;
 /// Batches of at least this many tokens take the tiled GEMMs (Q8_0, F32).
 const GEMM_MIN: usize = 16;
 /// Chunks of at least this many tokens stream each MoE layer's routed experts (up to ~670 MB)
-/// into VRAM and run them there; shorter ones run them on the CPU from the mapped GGUF.
-const STREAM_MIN: usize = 32;
+/// into VRAM and run them there; shorter ones run them on the CPU from the mapped GGUF. Streaming
+/// costs ~1.9 s a pass, the CPU ~14 ms a token: even at ~130 (32 tokens: 1.84 -> 0.48 s).
+const STREAM_MIN: usize = 128;
 /// NVFP4 / IQ2_XXS batches below this many tokens take the int8-x matvecs (mm8_*).
 const X8_TOK: usize = 2;
 /// gemm8_iq2_xxs(_ids)'s dynamic shared memory: eomoe.cu G8_SMEM(GB_T / GB_TI, 1).
