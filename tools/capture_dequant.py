@@ -24,6 +24,13 @@ PICK = {"qwen3moe": [
     ("blk.0.attn_q.weight", [0, 4095]),          # Q8_0
     ("blk.0.ffn_down_exps.weight", [0, 90000]),  # MXFP4 expert tensor, rows flattened
     ("blk.23.ffn_up_exps.weight", [0, 92159]),   # MXFP4, last row
+], "nemotron_h_moe": [
+    ("blk.0.ssm_in.weight", [0, 18559]),         # NVFP4
+    ("blk.86.ssm_out.weight", [0, 4095]),        # NVFP4
+    ("blk.1.ffn_up_exps.weight", [0, 491519]),   # IQ2_XXS expert tensor (240 x 2048 rows), last row
+    ("blk.85.ffn_down_exps.weight", [0, 500000]),  # IQ2_XXS, k 2560
+    ("blk.1.ffn_up_shexp.weight", [5375]),       # IQ2_XXS
+    ("blk.1.ffn_latent_down.weight", [1023]),    # Q8_0
 ]}
 
 r = GGUFReader(sys.argv[1])

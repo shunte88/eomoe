@@ -5,7 +5,7 @@ splits added tokens).
 
 Usage: uv run --with tokenizers python tools/capture_tokenize_hf.py openai/gpt-oss-20b gpt-oss
        (also zai-org/GLM-4.7-Flash glm, Qwen/Qwen3.6-35B-A3B qwen36,
-       google/gemma-4-26B-A4B-it gemma4)
+       google/gemma-4-26B-A4B-it gemma4, nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB bolt)
 """
 import json, sys
 from pathlib import Path

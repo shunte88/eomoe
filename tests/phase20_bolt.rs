@@ -1,0 +1,67 @@
+//! Phase 20: NVIDIA Nemotron 3.5 Bolt 74B-A9B (llama.cpp arch `nemotron_h_moe`; 88 layers: 40
+//! Mamba-2, 40 latent MoE (top-9 of 240-496 IQ2_XXS relu² experts + a shared expert), 8 GQA
+//! attention; Mamba linears NVFP4, the rest Q8_0).
+//! (a) Tokenizer: tekken ("pixtral") pre-tokenizer with ignore_merges matches HF `tokenizers`
+//!     running the model's tokenizer.json (tests/golden/tokenize_bolt.json, tools/capture_tokenize_hf.py).
+//! (b) Chat template: the GGUF's template renders as jinja2 configured like HF transformers
+//!     (tests/golden/template_nemotron_h_moe.json, tools/capture_template_jinja.py).
+//! (c) NVFP4 and IQ2_XXS rows dequantize to gguf-py's values (tests/golden/dequant_nemotron_h_moe.json,
+//!     tools/capture_dequant.py).
+//! (d) Greedy oracle: tests/golden/greedy_bolt.json (llama-server, GPU, `-ot exps=CPU`).
+//! `systemd-run --user --scope -p MemoryMax=26G -p MemorySwapMax=0 cargo test --release --test
+//! phase20_bolt -- --include-ignored --nocapture --test-threads=1`
+
+mod common;
+use common::golden;
+use eomoe::{gguf::Gguf, template::ChatTemplate, tokenizer::Tokenizer};
+
+fn path() -> String {
+    std::env::var("EOMOE_TEST_BOLT")
+        .unwrap_or_else(|_| format!("{}/.local/share/eomoe/models/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf", std::env::var("HOME").unwrap()))
+}
+
+#[test]
+#[ignore = "needs the Nemotron 3.5 Bolt model file"]
+fn tokenize_matches_hf() {
+    let tok = Tokenizer::from_gguf(&Gguf::open(path()).unwrap()).unwrap();
+    let mut bad = vec![];
+    for case in golden("tokenize_bolt.json").as_array().unwrap() {
+        let text = case["text"].as_str().unwrap();
+        let want: Vec<u32> = serde_json::from_value(case["tokens"].clone()).unwrap();
+        let got = tok.encode(text, true);
+        if got != want {
+            bad.push(format!("{text:?}\n  want {want:?}\n  got  {got:?}"));
+        }
+        assert_eq!(tok.decode(&want), text, "decode round trip");
+    }
+    assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.join("\n"));
+}
+
+#[test]
+#[ignore = "needs the Nemotron 3.5 Bolt model file"]
+fn template_matches_jinja() {
+    let tpl = ChatTemplate::from_gguf(&Gguf::open(path()).unwrap()).unwrap();
+    for case in golden("template_nemotron_h_moe.json").as_array().unwrap() {
+        let got = tpl.render(&case["request"]);
+        match case["prompt"].as_str() {
+            Some(want) => assert_eq!(got.unwrap(), want, "request: {}", case["request"]),
+            None => assert!(got.is_err(), "template error {} expected, got {got:?}", case["error"]),
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the Nemotron 3.5 Bolt model file"]
+fn dequant_matches_gguf_py() {
+    let g = Gguf::open(path()).unwrap();
+    for case in golden("dequant_nemotron_h_moe.json").as_array().unwrap() {
+        let t = g.tensor(case["tensor"].as_str().unwrap()).unwrap();
+        let row = case["row"].as_u64().unwrap() as usize;
+        let want: Vec<f32> = serde_json::from_value(case["values"].clone()).unwrap();
+        let mut got = vec![0f32; want.len()];
+        eomoe::quant::dequant_row(t.ty, g.row(t, row), &mut got);
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert!((a - b).abs() <= 1e-6 * b.abs().max(1e-3), "{} {} row {row} [{i}]: {a} vs {b}", t.name, case["type"]);
+        }
+    }
+}

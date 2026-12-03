@@ -29,6 +29,10 @@ pub enum GgmlType {
     Q6_K,
     BF16,
     MXFP4,
+    /// 2.06 bpw: 256 per block, f16 d + 32 u16 (8-weight E8-lattice grid index, signs, 4-bit scale).
+    IQ2_XXS,
+    /// 64 per block: four UE4M3 scales (one per 16) + 32 bytes of E2M1 nibbles.
+    NVFP4,
 }
 
 impl GgmlType {
@@ -44,6 +48,8 @@ impl GgmlType {
             14 => Self::Q6_K,
             30 => Self::BF16,
             39 => Self::MXFP4,
+            16 => Self::IQ2_XXS,
+            40 => Self::NVFP4,
             _ => return None,
         })
     }
@@ -58,6 +64,8 @@ impl GgmlType {
             Self::Q4_K => (256, 144),
             Self::Q5_K => (256, 176),
             Self::Q6_K => (256, 210),
+            Self::IQ2_XXS => (256, 66),
+            Self::NVFP4 => (64, 36),
             Self::MXFP4 => (32, 17),
         }
     }

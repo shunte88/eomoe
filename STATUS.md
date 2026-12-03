@@ -2018,6 +2018,15 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
 - Remaining: int8 GEMMs 4.83 s of ~6.1 s prefill kernels. gemm8_q2_0_l1's step is ~800 SASS instructions for 32 IMMA (epilogue ~320, x / weight load + decode ~225); ncu would settle it but needs GPU counter access (ERR_NVGPUCTRPERM: NVreg_RestrictProfilingToAdminUsers=0, root).
 - Gates (gates32): clippy clean; lib 52; phase19_bonsai 2/2 (0.0170 / 0.0152 unchanged); gpt-oss 3, Qwen3.8 5, Qwen3.6 6, gemma4 6, GLM 3, 11b 2, Coder-Next 2: all pass.
 
+## Phase 20 plan: NVIDIA Nemotron 3.5 Bolt 74B-A9B (nemotron_h_moe; user request 2026-12-02)
+
+- Model: `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf` (22.0 GB). 88 single-kind layers: 40 Mamba-2 (NVFP4 in/out projections with a per-tensor scale; conv 4, state 128, 8 groups, 128 heads x 64), 8 NoPE GQA attention layers (32 q / 2 kv heads x 128), 40 latent MoE layers (4096 -> 1024 latent Q8_0; top-9 sigmoid routing with bias, weights normalized x 5.0; 240-496 IQ2_XXS relu^2 experts per layer, ff 1536-2560 per layer; plus a shared relu^2 expert on the full width). Tekken tokenizer, no MTP. Experts ~17 GB, but only ~48 MB of them are active per token.
+- Bar (tuned llama.cpp, `-ngl 99 -fa on -c 8192 -np 1 --n-cpu-moe 82 -ub 1024`, 6.8 GB VRAM): **31.5 tok/s decode, 501 tok/s prefill** (2786-token prompt). Default `-ot exps=CPU`: 28.8-30.7 / 345. `--n-cpu-moe 78` and `-ub 2048` OOM.
+- P1 (done): tekken pre-tokenizer (ignore_merges), NVFP4 + IQ2_XXS dequant, goldens (tokenize_bolt 33, template 10, dequant 10 rows, greedy_bolt 5 cases / 109 steps from a GPU llama-server, `-ot exps=CPU`). `tests/phase20_bolt.rs` (a)-(c) pass. Gates (gates35): clippy clean; lib 52; phase20 3; Bonsai 2, gpt-oss 3, Qwen3.8 5, Qwen3.6 6, gemma4 6, GLM 3, 11b 2, Coder-Next 2: all pass.
+- P2: CPU reference `src/nemotron.rs` (Mamba-2 per llama.cpp `ssm_conv` / `ssm_scan`, latent MoE, NoPE GQA) gated on greedy_bolt via `greedy_floor_gate`, with the floor measured as llama.cpp `-fa off` vs the oracle.
+- P3: CUDA engine. Kernels: NVFP4 matvec / GEMM, IQ2_XXS matvec (GPU) + AVX2 dot (CPU experts), Mamba-2 conv + scan (decode step and a chunked prefill scan). Engine: per-layer heterogeneous expert count / ff (the qwen3moe Hparams assume uniform), single-kind layers, expert cache in leftover VRAM. Gate: GPU vs greedy_bolt at the CPU floor.
+- P4: speed past 31.5 / 501: resident Mamba + attention + shared experts (~4.5 GB) and hot experts in the rest; prefill int8 GEMMs.
+
 ## Known gaps at v0.3.0 (2026-12-01)
 
 - ~~MTP gate P2 is half done~~ Closed 2026-12-02: `phase18_qwen38::gpu_accept_matches_plain_decode`. verify([a, b, x, y]) / accept(2) vs decoding a, b, c one at a time: the verify row for b and the next decode step after accept are both within top-5 |dlogprob| 0.002 (measured max 0.00014). **Red check:** with accept replaying n - 1 rows of the DeltaNet stash, the next decode is off by 4.2-9.8, and the gate fails. It runs in the gate chain (phase18 `gpu_` filter).
