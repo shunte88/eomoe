@@ -38,7 +38,7 @@ fn bias(b: Option<&[u8]>, i: usize) -> f32 {
 
 /// Physical cores only: the work streams weights from RAM, and SMT siblings just contend
 /// (bench_moe_vs_bandwidth: 16 threads 27 GB/s, 32 threads 24 GB/s).
-fn pool() -> &'static rayon::ThreadPool {
+pub(crate) fn pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         // ponytail: assumes 2-way SMT; read the topology if a non-SMT host shows up.
@@ -133,6 +133,7 @@ pub fn dot(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
             GgmlType::Q4_K => return unsafe { avx2::dot_q4_k(row, x) },
             GgmlType::Q6_K => return unsafe { avx2::dot_q6_k(row, x) },
             GgmlType::Q2_0 => return unsafe { avx2::dot_q2_0(row, x) },
+            GgmlType::IQ2_XXS => return unsafe { avx2::dot_iq2_xxs(row, x) },
             _ => {}
         }
     }
@@ -162,6 +163,38 @@ pub fn dots(ty: GgmlType, row: &[u8], xs: &[&[f32]], out: &mut [f32]) {
     }
     for (x, o) in xs.iter().zip(out) {
         *o = dot(ty, row, x);
+    }
+}
+
+/// x as int8 per 32 elements (scale max|x| / 127), for the int8 dots (as llama.cpp's q8 x).
+pub struct Q8 {
+    pub q: Vec<i8>,
+    pub d: Vec<f32>,
+}
+
+pub fn quant_q8(x: &[f32]) -> Q8 {
+    let (mut q, mut d) = (Vec::with_capacity(x.len()), Vec::with_capacity(x.len() / 32));
+    for c in x.chunks(32) {
+        let am = c.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let id = if am > 0.0 { 127.0 / am } else { 0.0 };
+        q.extend(c.iter().map(|v| (v * id).round() as i8));
+        d.push(am / 127.0);
+    }
+    Q8 { q, d }
+}
+
+/// `out[t] = row . xs[t]` on int8 x: AVX2 for IQ2_XXS, else the dequantized row against the
+/// dequantized x (the same sums, in f32).
+pub fn dots_q8(ty: GgmlType, row: &[u8], xs: &[&Q8], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if ty == GgmlType::IQ2_XXS && std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        xs.iter().zip(out).for_each(|(x, o)| *o = unsafe { avx2::dot_iq2_xxs_q8(row, x) });
+        return;
+    }
+    let mut w = vec![0f32; xs[0].q.len()];
+    dequant_row(ty, row, &mut w);
+    for (x, o) in xs.iter().zip(out) {
+        *o = w.chunks(32).zip(x.q.chunks(32)).zip(&x.d).map(|((w, q), d)| d * w.iter().zip(q).map(|(a, b)| a * *b as f32).sum::<f32>()).sum();
     }
 }
 
@@ -199,6 +232,73 @@ mod avx2 {
             }
             let s = _mm256_add_ps(_mm256_add_ps(s[0], s[1]), _mm256_add_ps(s[2], s[3]));
             acc = _mm256_fmadd_ps(_mm256_set1_ps(f16(b, 0)), s, acc);
+        }
+        hsum(acc)
+    }
+
+    /// IQ2_XXS: per 32 elements, 4 x 8 grid magnitudes with their signs (the 8th sign makes the
+    /// count even) times d * (0.5 + scale) / 4, as quant.rs.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_iq2_xxs(row: &[u8], x: &[f32]) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        let (bits, sign) = (_mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128), _mm256_set1_epi32(i32::MIN));
+        for (sb, b) in row.as_chunks::<66>().0.iter().enumerate() {
+            let d = f16(b, 0);
+            for ib in 0..8 {
+                let q = &b[2 + 8 * ib..];
+                let a1 = u32::from_le_bytes([q[4], q[5], q[6], q[7]]);
+                let xb = x.as_ptr().add(sb * 256 + 32 * ib);
+                let mut s = [_mm256_setzero_ps(); 2];
+                for l in 0..4 {
+                    let gr = crate::quant::IQ2XXS_GRID[q[l] as usize];
+                    let w = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(gr as i64)));
+                    let sg = crate::quant::KSIGNS_IQ2XS[((a1 >> (7 * l)) & 127) as usize] as i32;
+                    let neg = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32(sg), bits), bits);
+                    let w = _mm256_xor_ps(w, _mm256_castsi256_ps(_mm256_and_si256(neg, sign)));
+                    s[l % 2] = _mm256_fmadd_ps(w, _mm256_loadu_ps(xb.add(8 * l)), s[l % 2]);
+                }
+                let db = d * (0.5 + (a1 >> 28) as f32) * 0.25;
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(db), _mm256_add_ps(s[0], s[1]), acc);
+            }
+        }
+        hsum(acc)
+    }
+
+    /// KSIGNS_IQ2XS as 8 sign bytes (1 / -1) each, for _mm256_sign_epi8.
+    const SIGN64: [i64; 128] = {
+        let mut t = [0i64; 128];
+        let mut i = 0;
+        while i < 128 {
+            let (s, mut v, mut j) = (crate::quant::KSIGNS_IQ2XS[i], 0u64, 0);
+            while j < 8 {
+                v |= (if (s >> j) & 1 == 1 { 0xFF } else { 1 }) << (8 * j);
+                j += 1;
+            }
+            t[i] = v as i64;
+            i += 1;
+        }
+        t
+    };
+
+    /// IQ2_XXS . int8 x: the signs go on x (_mm256_sign_epi8), maddubs takes the unsigned grid
+    /// bytes (<= 43, so pair sums stay in i16), as llama.cpp's ggml_vec_dot_iq2_xxs_q8_K.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_iq2_xxs_q8(row: &[u8], x: &super::Q8) -> f32 {
+        use crate::quant::IQ2XXS_GRID as G;
+        let (mut acc, ones) = (_mm256_setzero_ps(), _mm256_set1_epi16(1));
+        for (sb, b) in row.as_chunks::<66>().0.iter().enumerate() {
+            let d = f16(b, 0);
+            for ib in 0..8 {
+                let q = &b[2 + 8 * ib..];
+                let (a0, a1) = (u32::from_le_bytes([q[0], q[1], q[2], q[3]]), u32::from_le_bytes([q[4], q[5], q[6], q[7]]));
+                let g = _mm256_set_epi64x(G[(a0 >> 24) as usize] as i64, G[(a0 >> 16 & 255) as usize] as i64, G[(a0 >> 8 & 255) as usize] as i64, G[(a0 & 255) as usize] as i64);
+                let sg = _mm256_set_epi64x(SIGN64[(a1 >> 21 & 127) as usize], SIGN64[(a1 >> 14 & 127) as usize], SIGN64[(a1 >> 7 & 127) as usize], SIGN64[(a1 & 127) as usize]);
+                let gi = sb * 8 + ib;
+                let xv = _mm256_sign_epi8(_mm256_loadu_si256(x.q.as_ptr().add(gi * 32) as *const __m256i), sg);
+                let p = _mm256_madd_epi16(_mm256_maddubs_epi16(g, xv), ones);
+                let db = d * (0.5 + (a1 >> 28) as f32) * 0.25 * x.d[gi];
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(db), _mm256_cvtepi32_ps(p), acc);
+            }
         }
         hsum(acc)
     }
@@ -393,6 +493,21 @@ mod tests {
         let want: f64 = w.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
         let got = dot(GgmlType::Q2_0, &row, &x) as f64;
         assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "Q2_0: {got} vs {want}");
+        // IQ2_XXS: 8 blocks of f16 d + 64 bytes (grid indices, sign / scale words).
+        let row: Vec<u8> = (0..8u32).flat_map(|b| half::f16::from_f32(0.003 * (b + 1) as f32).to_le_bytes().into_iter().chain((0..64u32).map(move |i| ((b * 64 + i).wrapping_mul(2654435761) >> 13) as u8))).collect();
+        let mut w = vec![0f32; 2048];
+        dequant_row(GgmlType::IQ2_XXS, &row, &mut w);
+        let want: f64 = w.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
+        let got = dot(GgmlType::IQ2_XXS, &row, &x) as f64;
+        assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "IQ2_XXS: {got} vs {want}");
+        // int8 x: the AVX2 sums as the f32 fallback's, and near the f32 dot (x rounding).
+        let xq = quant_q8(&x);
+        let mut q8 = [0f32];
+        dots_q8(GgmlType::IQ2_XXS, &row, &[&xq], &mut q8);
+        let xd: Vec<f32> = xq.q.iter().enumerate().map(|(i, q)| *q as f32 * xq.d[i / 32]).collect();
+        let want_q: f64 = w.iter().zip(&xd).map(|(a, b)| *a as f64 * *b as f64).sum();
+        assert!((q8[0] as f64 - want_q).abs() <= 1e-4 * want_q.abs().max(1.0), "IQ2_XXS q8: {} vs {want_q}", q8[0]);
+        assert!((q8[0] as f64 - want).abs() <= 1e-2 * want.abs().max(1.0), "IQ2_XXS q8 vs f32: {} vs {want}", q8[0]);
     }
 
     /// Qwen3.8's dense FFN (Q4_K gate/up, Q6_K down, 5120 x 17408) on the CPU, 1-8 rows

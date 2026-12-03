@@ -293,22 +293,57 @@ impl CpuModel {
 
     /// Layer li's routed experts on T latent rows `lat` (T x latent) given the router logits
     /// (T x n_expert): their weighted sum, T x latent (before latent_up).
-    pub(crate) fn experts(&self, li: usize, lat: &[f32], logits: &[f32]) -> Vec<f32> {
+    /// Per expert of MoE layer li, its (token, weight) picks from the router logits.
+    pub(crate) fn assign(&self, li: usize, logits: &[f32]) -> Vec<Vec<(usize, f32)>> {
         let Block::Moe(m) = &self.layers[li].block else { unreachable!() };
-        let le = m.latent_down.dims[1] as usize;
-        let (ff, n_expert) = (m.up.dims[1] as usize, m.up.dims[2] as usize);
         let scale = if self.w_norm { self.w_scale } else { unimplemented!("nemotron_h_moe without expert_weights_norm") };
-        let mut assign: Vec<Vec<(usize, f32)>> = vec![vec![]; n_expert];
+        let mut assign: Vec<Vec<(usize, f32)>> = vec![vec![]; m.up.dims[2] as usize];
         for (ti, sel) in route_sigmoid(logits, self.g.f32s(&m.bias), m.n_expert_used, scale).into_iter().enumerate() {
             sel.into_iter().for_each(|(i, w)| assign[i].push((ti, w)));
         }
+        assign
+    }
+
+    pub(crate) fn experts(&self, li: usize, lat: &[f32], logits: &[f32]) -> Vec<f32> {
+        let Block::Moe(m) = &self.layers[li].block else { unreachable!() };
+        let (le, ff) = (m.latent_down.dims[1] as usize, m.up.dims[1] as usize);
+        let assign = self.assign(li, logits);
         let t_n = lat.len() / le;
+        let jobs: Vec<(usize, &Vec<(usize, f32)>)> = assign.iter().enumerate().filter(|(_, t)| !t.is_empty()).collect();
+        let (wu, wd, urb, drb) = (self.g.data(&m.up), self.g.data(&m.down), m.up.row_bytes(), m.down.row_bytes());
+        // Per expert: up rows -> relu² ([unit][token]), each token's activations as int8, down rows
+        // ([row][token]). (One flat pass per phase over (expert, row block) measured the same.)
+        use crate::cpu_moe::{dots_q8, quant_q8, Q8};
+        let outs: Vec<Vec<f32>> = crate::cpu_moe::pool().install(|| {
+            let lq: Vec<Q8> = lat.par_chunks(le).map(quant_q8).collect();
+            jobs.par_iter()
+                .map(|&(ex, toks)| {
+                    let xs: Vec<&Q8> = toks.iter().map(|&(ti, _)| &lq[ti]).collect();
+                    let n = xs.len();
+                    let mut a = vec![0f32; ff * n];
+                    a.par_chunks_mut(64 * n).enumerate().for_each(|(b, o)| {
+                        for (k, ov) in o.chunks_mut(n).enumerate() {
+                            dots_q8(m.up.ty, &wu[(ex * ff + 64 * b + k) * urb..][..urb], &xs, ov);
+                            ov.iter_mut().for_each(|v| *v = v.max(0.0) * v.max(0.0));
+                        }
+                    });
+                    let aq: Vec<Q8> = (0..n).map(|t| quant_q8(&a.iter().skip(t).step_by(n).copied().collect::<Vec<_>>())).collect();
+                    let xs: Vec<&Q8> = aq.iter().collect();
+                    let mut d = vec![0f32; le * n];
+                    d.par_chunks_mut(64 * n).enumerate().for_each(|(b, o)| {
+                        for (k, ov) in o.chunks_mut(n).enumerate() {
+                            dots_q8(m.down.ty, &wd[(ex * le + 64 * b + k) * drb..][..drb], &xs, ov);
+                        }
+                    });
+                    d
+                })
+                .collect()
+        });
         let mut acc = vec![0f32; t_n * le];
-        for (ex, toks) in assign.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
-            let xin: Vec<f32> = toks.iter().flat_map(|&(ti, _)| lat[ti * le..][..le].iter().copied()).collect();
-            let d = self.relu2(&m.up, &m.down, ex * ff..(ex + 1) * ff, ex * le..(ex + 1) * le, &xin);
+        for (&(_, toks), d) in jobs.iter().zip(&outs) {
+            let n = toks.len();
             for (j, &(ti, w)) in toks.iter().enumerate() {
-                acc[ti * le..][..le].iter_mut().zip(&d[j * le..][..le]).for_each(|(a, b)| *a += w * b);
+                acc[ti * le..][..le].iter_mut().enumerate().for_each(|(r, a)| *a += w * d[r * n + j]);
             }
         }
         acc

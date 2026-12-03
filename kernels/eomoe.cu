@@ -706,6 +706,95 @@ extern "C" __global__ void mm8_q2_0_ids(const unsigned long long* wp, unsigned l
     q2_0_rows8((const uint8_t*)(wp[t] + off), row_bytes, k, x8 + (size_t)t * k / 2, sc, T, y + (size_t)t * n_rows, n_rows);
 }
 
+// IQ2_XXS / NVFP4 decode on int8 x (quant_x8 qb 1, both levels: X = 254 qh + ql): the float
+// dots read 4 bytes of x per weight against 0.26 / 0.56 bytes of weights (Bolt decode: shared
+// experts ~40 GB/s, Mamba projections ~170 GB/s). Each warp does I8R rows so every x chunk it
+// loads feeds I8R rows; lane l takes 32-element chunks l, l + 32, ... grid (ceil(n_rows / 16), T), block 128.
+#define I8R 4
+// One chunk of one row: sum over its 32 elements of w * X, times the weight scale(s).
+__device__ __forceinline__ float i8c_iq2_xxs(const uint8_t* row, int c, const uint32_t* t, const uint32_t* u) {
+    const uint8_t* blk = row + (c >> 3) * 66;
+    const unsigned short* q = (const unsigned short*)(blk + 2 + 8 * (c & 7));
+    const unsigned a0 = q[0] | ((unsigned)q[1] << 16), a1 = q[2] | ((unsigned)q[3] << 16);
+    int h = 0, lo = 0;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const unsigned long long gr = IQ2XXS_GRID[(a0 >> (8 * i)) & 255];
+        const unsigned s7 = (a1 >> (7 * i)) & 127, sg = (s7 | ((__popc(s7) & 1) << 7)) * 0x01010101u;
+        // Byte masks of the negated elements; (g ^ m) - m negates those bytes.
+        const unsigned m0 = __vcmpne4(sg & 0x08040201u, 0), m1 = __vcmpne4(sg & 0x80402010u, 0);
+        const int w0 = (int)__vsub4((unsigned)gr ^ m0, m0), w1 = (int)__vsub4((unsigned)(gr >> 32) ^ m1, m1);
+        h = __dp4a(w0, (int)t[2 * i], h);
+        h = __dp4a(w1, (int)t[2 * i + 1], h);
+        lo = __dp4a(w0, (int)u[2 * i], lo);
+        lo = __dp4a(w1, (int)u[2 * i + 1], lo);
+    }
+    return ld_f16(blk) * (0.5f + (float)(a1 >> 28)) * 0.25f * (float)(254 * h + lo);
+}
+// The 8 nibbles of q through a 16-entry int8 table (llama.cpp's get_int_from_table_16):
+// .x = the low nibbles' values of bytes 0..3, .y = the high nibbles'.
+__device__ __forceinline__ int2 nib_lut(unsigned q, unsigned t0, unsigned t1, unsigned t2, unsigned t3) {
+    const unsigned sel = 0x32103210u | ((q & 0x88888888u) >> 1);
+    unsigned tmp[2];
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        const unsigned lo = __byte_perm(t0, t1, q >> (16 * i)), hi = __byte_perm(t2, t3, q >> (16 * i));
+        tmp[i] = __byte_perm(lo, hi, sel >> (16 * i));
+    }
+    return make_int2((int)__byte_perm(tmp[0], tmp[1], 0x6420), (int)__byte_perm(tmp[0], tmp[1], 0x7531));
+}
+// NVFP4: doubled e2m1 {0, 1, 2, 3, 4, 6, 8, 12} with the sign bit, one sum per 16 (its scale).
+__device__ __forceinline__ float i8c_nvfp4(const uint8_t* row, int c, const uint32_t* t, const uint32_t* u) {
+    const unsigned* blk = (const unsigned*)(row + (c >> 1) * 36);
+    const unsigned sc = blk[0] >> (16 * (c & 1));
+    float r = 0.0f;
+#pragma unroll
+    for (int s = 0; s < 2; s++) {
+        const unsigned* q = blk + 1 + 2 * (2 * (c & 1) + s);
+        const int2 a = nib_lut(q[0], 0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu);
+        const int2 b = nib_lut(q[1], 0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu);
+        const int ws[4] = {a.x, b.x, a.y, b.y};  // elements 0-3, 4-7, 8-11, 12-15 of the 16
+        int h = 0, lo = 0;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            h = __dp4a(ws[j], (int)t[4 * s + j], h);
+            lo = __dp4a(ws[j], (int)u[4 * s + j], lo);
+        }
+        r += ue4m3_half((sc >> (8 * s)) & 255) * (float)(254 * h + lo);
+    }
+    return r;
+}
+template <float (*CH)(const uint8_t*, int, const uint32_t*, const uint32_t*)>
+__device__ __forceinline__ void rows_i8(const uint8_t* w0, unsigned long long row_bytes, int k, const uint32_t* x8, const float* xsc,
+                                        int xs, float* y, int n_rows) {
+    const int r = (blockIdx.x * MM_ROWS + (threadIdx.x >> 5)) * I8R;
+    if (r >= n_rows) return;
+    const int nr = min(I8R, n_rows - r), l = threadIdx.x & 31;
+    const uint8_t* w = w0 + (size_t)r * row_bytes;
+    float acc[I8R] = {};
+    for (int c = l; c < k / 32; c += 32) {
+        const uint4* xp = (const uint4*)(x8 + (size_t)c * 16);
+        const uint4 a0 = xp[0], a1 = xp[1], b0 = xp[2], b1 = xp[3];
+        const uint32_t t[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w}, u[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+        const float dx = xsc[(size_t)c * xs];
+#pragma unroll
+        for (int i = 0; i < I8R; i++) acc[i] += dx * CH(w + min(i, nr - 1) * row_bytes, c, t, u);
+    }
+#pragma unroll
+    for (int i = 0; i < I8R; i++) acc[i] = warp_sum(acc[i]);
+    if (l == 0)
+        for (int i = 0; i < nr; i++) y[r + i] = acc[i];
+}
+#define MM8_I8(name)                                                                                   \
+    extern "C" __global__ void mm8_##name(const uint8_t* w, unsigned long long row_bytes, int k, const uint32_t* x8, float* y, \
+                                          int n_rows, int T) {                                         \
+        const int t = blockIdx.y;                                                                      \
+        rows_i8<i8c_##name>(w, row_bytes, k, x8 + (size_t)t * k / 2, (const float*)(x8 + (size_t)T * k / 2) + t, T, \
+                            y + (size_t)t * n_rows, n_rows);                                           \
+    }
+MM8_I8(iq2_xxs)
+MM8_I8(nvfp4)
+
 // MXFP4 expert decode (one token per grid row): each warp does MXR rows of one expert so every x
 // float4 it loads feeds MXR blocks (x traffic was ~7.5x the 17-byte weight blocks). Lanes take
 // whole blocks as dot_mxfp4. grid (ceil(n_rows / (MM_ROWS * MXR)), T), block 32 * MM_ROWS.

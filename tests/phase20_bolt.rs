@@ -80,3 +80,31 @@ fn gpu_matches_oracle() {
     println!("VRAM {} MiB", m.vram_bytes >> 20);
     common::greedy_floor_gate(&mut m, "greedy_bolt.json", common::BOLT_TIE, common::BOLT_FLOOR_MEAN);
 }
+
+/// The same gate one token at a time (the decode kernels: int8-x matvecs, CPU experts).
+#[test]
+#[ignore = "needs the Nemotron 3.5 Bolt model file and a CUDA GPU"]
+fn gpu_decode_matches_oracle() {
+    let m = eomoe::nemotron_gpu::GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
+    common::greedy_floor_gate(&mut common::Decode(m), "greedy_bolt.json", common::BOLT_TIE, common::BOLT_FLOOR_MEAN);
+}
+
+#[test]
+#[ignore = "speed probe: needs the Nemotron 3.5 Bolt model file and a CUDA GPU"]
+fn speed_probe() {
+    use eomoe::qwen3moe::Engine;
+    let mut m = eomoe::nemotron_gpu::GpuModel::new(Gguf::open(path()).unwrap(), 8192).unwrap();
+    // EOMOE_PROBE_PREFILL: prompt length (default 2048; small to profile decode alone).
+    let n: u32 = std::env::var("EOMOE_PROBE_PREFILL").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+    let toks: Vec<u32> = (0..n).map(|i| 1000 + (i * 7919) % 50000).collect();
+    let t = std::time::Instant::now();
+    let mut l = m.forward_last(&toks);
+    let pf = t.elapsed().as_secs_f64();
+    let t = std::time::Instant::now();
+    for _ in 0..32 {
+        let next = l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        l = m.forward_last(&[next]);
+    }
+    let dc = t.elapsed().as_secs_f64();
+    eprintln!("SPEED prefill {:.1} tok/s, decode {:.2} tok/s", n as f64 / pf, 32.0 / dc);
+}
