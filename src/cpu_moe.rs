@@ -172,6 +172,7 @@ pub struct Q8 {
     pub d: Vec<f32>,
 }
 
+/// Quantize x to int8 per 32 (see `Q8`).
 pub fn quant_q8(x: &[f32]) -> Q8 {
     let (mut q, mut d) = (Vec::with_capacity(x.len()), Vec::with_capacity(x.len() / 32));
     for c in x.chunks(32) {

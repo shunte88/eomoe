@@ -43,8 +43,8 @@ fn run() -> Result<(), String> {
             let (alias, ollama) = (s.alias.clone(), server::ollama::describe(&g, &s.model));
             let app = if g.str("general.architecture") == Some("nemotron_h_moe") {
                 // ponytail: one sequence, no expert-count override; add when the engine batches.
-                if par != 1 || moe.is_some() {
-                    log::warn!("nemotron_h_moe: serving one sequence with the model's expert count (--parallel / --moe-experts ignored)");
+                if par != 1 || moe.is_some() || s.cache_mib.is_some() || s.cache_ram > 0 {
+                    log::warn!("nemotron_h_moe: serving one sequence with the model's expert count (--parallel / --moe-experts / --cache-mib / --cache-ram ignored)");
                 }
                 server::App::new(tok, tpl, alias, ollama, s.cache_ram, limits, move || eomoe::nemotron_gpu::GpuModel::new(Gguf::open(&path)?, ctx))?
             } else {

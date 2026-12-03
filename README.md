@@ -4,11 +4,11 @@
 
 # eomoe - everyman's own MoE: big open models on one 8 GB GPU
 
-A single-binary Rust server that runs mixture-of-experts and hybrid models (Q4_K_M / Q4_0 / MXFP4 / ternary Q2_0 GGUF) on one 8 GB GPU: Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, Qwen3-Coder-Next, gpt-oss-20b, GLM-4.7-Flash, gemma-4-26B-A4B, Qwen3.8-27B and Ternary-Bonsai-2.5-27B. It speaks the same HTTP APIs as llama-server, so Claude Code, Codex and OpenAI clients work unchanged.
+A single-binary Rust server that runs mixture-of-experts and hybrid models (Q4_K_M / Q4_0 / MXFP4 / NVFP4 / IQ2_XXS / ternary Q2_0 GGUF) on one 8 GB GPU: Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, Qwen3-Coder-Next, gpt-oss-20b, GLM-4.7-Flash, gemma-4-26B-A4B, Qwen3.8-27B, Ternary-Bonsai-2.5-27B and Nemotron 3.5 Bolt (74B-A9B). It speaks the same HTTP APIs as llama-server, so Claude Code, Codex and OpenAI clients work unchanged.
 
 NVIDIA GPUs only (CUDA, sm_80 and newer); there is no AMD, Vulkan or ROCm backend. Hardware, coding ability and long-session questions: [docs/faq.md](docs/faq.md).
 
-Experts live in RAM. The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 12 of the 14 numbers:
+Experts live in RAM. The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 14 of the 16 numbers:
 
 | Model | eomoe | Best tuned llama.cpp | RustingStrata v1.4.2 |
 |---|---|---|---|
@@ -17,6 +17,7 @@ Experts live in RAM. The ones in use are cached in VRAM, and misses are streamed
 | gpt-oss-20b | **1881 / 51.4** | 1804 / 44.7 | does not load |
 | GLM-4.7-Flash | **977 / 35.6** | 863 / 29.2 | does not load |
 | Qwen3-Coder-Next (80B-A3B, 64 GB RAM) | **909 / 42.8** | 389 / 26.1 | does not load |
+| Nemotron 3.5 Bolt (74B-A9B Mamba-2 hybrid, 24 GB GGUF) | **775 / 34.0** | 480 / 32.2 | not tested |
 | Ternary-Bonsai-2.5-27B (dense, Q2_0) | **811 / 23.6** | 793 / 23.3 | not tested |
 | Qwen3.8-27B (dense, MTP drafts on both) | **371** / 6.2 | 306 / **7.3** | not tested |
 

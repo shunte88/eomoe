@@ -149,6 +149,23 @@ fn gpu_rewind_resumes_from_checkpoint() {
     assert!(d <= 0.05, "max |dlogprob| {d}");
 }
 
+/// Of several checkpoints, rewind restores the latest at or before n; past the CKPTS (4) kept,
+/// the oldest is evicted, and with none left it resets to 0.
+#[test]
+#[ignore = "needs the Nemotron 3.5 Bolt model file and a CUDA GPU"]
+fn gpu_rewind_picks_latest_checkpoint() {
+    use eomoe::qwen3moe::Engine;
+    let toks: Vec<u32> = (0..500).map(|i| 1000 + (i * 7919) % 50000).collect();
+    let mut m = eomoe::nemotron_gpu::GpuModel::new(Gguf::open(path()).unwrap(), 1024).unwrap();
+    for ch in toks.chunks(100) {
+        m.forward_last(ch);
+        m.checkpoint();
+    }
+    assert_eq!(m.rewind(450), 400);
+    assert_eq!(m.rewind(250), 200);
+    assert_eq!(m.rewind(150), 0, "the checkpoint at 100 was evicted");
+}
+
 #[test]
 #[ignore = "speed probe: needs the Nemotron 3.5 Bolt model file and a CUDA GPU"]
 fn speed_probe() {

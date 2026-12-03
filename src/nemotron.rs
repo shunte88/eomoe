@@ -62,6 +62,8 @@ struct State {
     v: Vec<f32>,
 }
 
+/// Nemotron 3.5 Bolt (nemotron_h_moe) f32 CPU reference: the oracle the GPU engine is gated
+/// against, and the weight map + routing it shares.
 pub struct CpuModel {
     pub(crate) g: Gguf,
     pub(crate) layers: Vec<Layer>,
@@ -84,6 +86,7 @@ pub struct CpuModel {
 }
 
 impl CpuModel {
+    /// Map `g`'s weights; Err unless it is a latent-MoE sigmoid-gated nemotron_h_moe model.
     pub fn new(g: Gguf) -> Result<Self, String> {
         const A: &str = "nemotron_h_moe";
         if g.str("general.architecture") != Some(A) {
@@ -106,7 +109,9 @@ impl CpuModel {
         let scale = |n: &str| -> Result<f32, String> { Ok(t(n).map(|s| g.f32s(&s)[0]).unwrap_or(1.0)) };
         let n_layer = u("block_count")?;
         let (n_kv, n_ff, k_used) = (arr("attention.head_count_kv")?, arr("feed_forward_length")?, arr("expert_used_count")?);
-        if u("moe_latent_size").is_err() || g.u64(&format!("{A}.expert_gating_func")) != Some(2) {
+        if u("moe_latent_size").is_err() || g.u64(&format!("{A}.expert_gating_func")) != Some(2)
+            || g.bool(&format!("{A}.expert_weights_norm")) != Some(true)
+        {
             return Err(format!("{A}: only latent-MoE sigmoid-gated models (Nemotron 3.5 Bolt) are supported"));
         }
         let layers = (0..n_layer)
@@ -291,12 +296,10 @@ impl CpuModel {
         out
     }
 
-    /// Layer li's routed experts on T latent rows `lat` (T x latent) given the router logits
-    /// (T x n_expert): their weighted sum, T x latent (before latent_up).
     /// Per expert of MoE layer li, its (token, weight) picks from the router logits.
     pub(crate) fn assign(&self, li: usize, logits: &[f32]) -> Vec<Vec<(usize, f32)>> {
         let Block::Moe(m) = &self.layers[li].block else { unreachable!() };
-        let scale = if self.w_norm { self.w_scale } else { unimplemented!("nemotron_h_moe without expert_weights_norm") };
+        let scale = if self.w_norm { self.w_scale } else { unreachable!("new() rejects models without expert_weights_norm") };
         let mut assign: Vec<Vec<(usize, f32)>> = vec![vec![]; m.up.dims[2] as usize];
         for (ti, sel) in route_sigmoid(logits, self.g.f32s(&m.bias), m.n_expert_used, scale).into_iter().enumerate() {
             sel.into_iter().for_each(|(i, w)| assign[i].push((ti, w)));
@@ -304,6 +307,8 @@ impl CpuModel {
         assign
     }
 
+    /// Layer li's routed experts on T latent rows `lat` (T x latent) given the router logits
+    /// (T x n_expert): their weighted sum, T x latent (before latent_up).
     pub(crate) fn experts(&self, li: usize, lat: &[f32], logits: &[f32]) -> Vec<f32> {
         self.experts_of(li, lat, &self.assign(li, logits))
     }

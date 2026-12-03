@@ -177,6 +177,8 @@ impl Hot {
     }
 }
 
+/// Nemotron 3.5 Bolt (nemotron_h_moe) on the GPU, one sequence: Mamba-2, attention and the
+/// shared experts resident; routed experts on the CPU for short steps, streamed for prefill.
 pub struct GpuModel {
     cpu: CpuModel,
     stream: Arc<CudaStream>,
@@ -192,6 +194,7 @@ pub struct GpuModel {
     /// (position, every Mamba layer's conv + ssm state) saved by `checkpoint`, oldest first.
     ckpt: Vec<(usize, Vec<u8>)>,
     _bufs: Vec<CudaSlice<u8>>,
+    /// Device memory this model holds.
     pub vram_bytes: usize,
 }
 
@@ -234,6 +237,7 @@ fn nt_copy(d: &mut [u8], s: &[u8]) {
 }
 
 impl GpuModel {
+    /// Load `g` with room for n_ctx tokens of KV.
     pub fn new(g: Gguf, n_ctx: usize) -> Result<Self, String> {
         let cpu = CpuModel::new(g)?;
         if cpu.d_state != 128 {
@@ -499,8 +503,8 @@ impl GpuModel {
         unsafe { result::memcpy_htod_sync(dst, v) }.expect("htod");
     }
 
-    /// Start copying MoE layer n's routed experts (up | down) from the mapped GGUF into host half
-    /// n % 2, on the CPU pool in the background, once that half's last DMA is done. CUDA calls
+    /// Start copying MoE layer n's routed experts (up | down) from the mapped GGUF into pinned host
+    /// buffer n % 3, on the CPU pool in the background, once that half's last DMA is done. CUDA calls
     /// stay on this thread.
     fn fill(&self, n: usize) {
         let (st, h) = (&self.st, n % 3);
@@ -722,7 +726,7 @@ impl GpuModel {
         }
     }
 
-    /// One chunk of tn <= UB tokens at position n_past: logits into s.logits, of every row
+    /// One chunk of tn <= SB tokens (each layer in UB pieces) at position n_past: logits into s.logits, of every row
     /// (all; tn <= LB) or the last.
     fn chunk(&mut self, tokens: &[u32], all: bool) {
         let (c, s) = (&self.cpu, &self.s);
@@ -925,6 +929,7 @@ impl Engine for GpuModel {
     }
 
     fn forward_last(&mut self, tokens: &[u32]) -> Vec<f32> {
+        assert!(self.n_past + tokens.len() <= self.n_ctx, "context full");
         let nv = self.output.n_rows;
         for ch in tokens.chunks(SB) {
             self.chunk(ch, false);
