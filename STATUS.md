@@ -2003,6 +2003,13 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
 - Gates (gates30): clippy clean; lib 52; phase19_bonsai 2/2 (0.0170 / 0.0152 unchanged, standalone run); gpt-oss 3, Qwen3.8 5, Qwen3.6 6, gemma4 6, GLM 3, 11b 2, Coder-Next 2: all pass.
 - Remaining: `gemm8_q2_0_l1` 4231 ms (Q2_0 decode + IMMA + per-32 float epilogue, issue bound); the epilogue order is fixed by the gate floor.
 
+## Bonsai prefill: swiglu + Hadamard fused, strided DeltaNet projection (2026-12-03)
+
+- `swiglu_hadamard1024`: the dense FFN's swiglu and the down projection's Hadamard (bs 1024) in one pass (float4 loads; `hadamard_fwd1024` shares the body and also takes float4 loads when unpermuted). Same expressions, **bit-identical**. nsys: 145 + ~81 ms -> 136 ms; a first version with scalar strided loads was slower (324 ms).
+- The int8 GEMMs (gemm8_q2_0 / _l1 / mxfp4) take a y row stride (`gemm_store` already had one), so DeltaNet's qkv+z projection writes straight into the `dn` rows instead of scratch + `copy_cols` (80 ms).
+- Probe 816 -> 848 tok/s. Bench: Bonsai **799.4** (792.4-802.7) prefill / 23.6 decode. llama.cpp re-benched the same day (`-np 1 -ot blk\.(5[6-9]|6[0-3])\.ffn=CPU`; the old unescaped `blk.(56-63)` form now OOMs at context creation): **792.7** (787.0-809.6) / 23.3. One more FFN layer on CPU: 781.9 / 22.0.
+- Gates (gates31): clippy clean; lib 52; phase19_bonsai 2/2 (0.0170 / 0.0152 unchanged); gpt-oss 3, Qwen3.8 5, Qwen3.6 6, gemma4 6, GLM 3, 11b 2, Coder-Next 2: all pass.
+
 ## Known gaps at v0.3.0 (2026-12-01)
 
 - ~~MTP gate P2 is half done~~ Closed 2026-12-02: `phase18_qwen38::gpu_accept_matches_plain_decode`. verify([a, b, x, y]) / accept(2) vs decoding a, b, c one at a time: the verify row for b and the next decode step after accept are both within top-5 |dlogprob| 0.002 (measured max 0.00014). **Red check:** with accept replaying n - 1 rows of the DeltaNet stash, the next decode is off by 4.2-9.8, and the gate fails. It runs in the gate chain (phase18 `gpu_` filter).

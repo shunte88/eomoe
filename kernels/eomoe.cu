@@ -861,21 +861,16 @@ extern "C" __global__ void hadamard_fwd(const float* x, float* y, int k, const f
 // no block barrier inside a stage. Thread i holds 8i..8i+7 for h 1..4 (registers) and h 8..128
 // (lane shuffles), then, after one shared transpose, c, c+256, c+512, c+768 (c = i, i + 128) for
 // h 256, 512. grid (k / 1024, T), block 128.
-extern "C" __global__ void __launch_bounds__(128) hadamard_fwd1024(const float* x, float* y, int k, const float* signs, int hd, int nk, int rep) {
+// LD(f, v) fills v[0..8) with elements f..f+7 of the block's row (before the signs).
+template <class LD>
+__device__ __forceinline__ void hadamard1024_impl(LD ld, float* y, int k, const float* signs) {
     __shared__ float s[1024];
     const int i = threadIdx.x, lane = i & 31, b0 = blockIdx.x * 1024;
     const size_t t = (size_t)blockIdx.y * k;
     float v[8];
+    ld(b0 + 8 * i, v);
 #pragma unroll
-    for (int e = 0; e < 8; e++) {
-        const int f = b0 + 8 * i + e;
-        int src = f;
-        if (hd > 0) {
-            const int d = f % hd, r = (f / hd) % rep, n = f / (hd * rep);
-            src = d + hd * (n + nk * r);
-        }
-        v[e] = x[t + src] * signs[f];
-    }
+    for (int e = 0; e < 8; e++) v[e] *= signs[b0 + 8 * i + e];
 #pragma unroll
     for (int h = 1; h < 8; h *= 2)
 #pragma unroll
@@ -907,6 +902,34 @@ extern "C" __global__ void __launch_bounds__(128) hadamard_fwd1024(const float* 
 #pragma unroll
         for (int m = 0; m < 4; m++) y[t + b0 + c + 256 * m] = w[m] * rsqrtf(1024.0f);
     }
+}
+extern "C" __global__ void __launch_bounds__(128) hadamard_fwd1024(const float* x, float* y, int k, const float* signs, int hd, int nk, int rep) {
+    const float* xt = x + (size_t)blockIdx.y * k;
+    hadamard1024_impl([&](int f0, float* v) {
+        if (hd == 0) {
+            const float4 a = *(const float4*)(xt + f0), b = *(const float4*)(xt + f0 + 4);
+            v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+            return;
+        }
+#pragma unroll
+        for (int e = 0; e < 8; e++) {
+            const int f = f0 + e, d = f % hd, r = (f / hd) % rep, n = f / (hd * rep);
+            v[e] = xt[d + hd * (n + nk * r)];
+        }
+    }, y, k, signs);
+}
+// swiglu (same expression) feeding hadamard_fwd1024 (hd 0) in one pass: y[t] = H D silu(g) u for
+// rows t of [gate | up] (2 * ff wide). grid (ff / 1024, T), block 128.
+extern "C" __global__ void __launch_bounds__(128) swiglu_hadamard1024(const float* gu, float* y, int ff, const float* signs) {
+    const float* row = gu + (size_t)blockIdx.y * 2 * ff;
+    hadamard1024_impl([&](int f0, float* v) {
+        const float4 g4[2] = {*(const float4*)(row + f0), *(const float4*)(row + f0 + 4)};
+        const float4 u4[2] = {*(const float4*)(row + ff + f0), *(const float4*)(row + ff + f0 + 4)};
+        const float* g = (const float*)g4;
+        const float* u = (const float*)u4;
+#pragma unroll
+        for (int e = 0; e < 8; e++) v[e] = g[e] / (1.0f + expf(-g[e])) * u[e];
+    }, y, ff, signs);
 }
 
 // ---- int8 prefill GEMM (MXFP4, Q2_0: weights exact in int8), MMQ-style but with two-level x:
@@ -1288,16 +1311,17 @@ extern "C" __global__ void quant_x8(const float* x, uint32_t* x8, int k, int T, 
     hs += __shfl_xor_sync(live, hs, 4);
     if (l == 0) ((float*)(x8 + (size_t)T * k / 2))[(size_t)(k / 32 / qb + j) * T + t] = d * hs;
 }
-// gemm8_X / gemm8_X_ids: as gemm_X / gemm_X_ids (same grids and blocks), x pre-quantized by
+// gemm8_X / gemm8_X_ids: as gemm_X / gemm_X_ids (same grids and blocks; gemm8_X's rows of y are
+// yst floats apart), x pre-quantized by
 // quant_x8 (qb = KB), G8_SMEM(GB_T or GB_TI, KB) bytes of dynamic shared memory.
 #define GEMM_I8(name, KB, L1, sfx)                                                                          \
     extern "C" __global__ void __launch_bounds__(256) gemm8_##name##sfx(const uint8_t* w, unsigned long long row_bytes, int k, \
-                                                                   const uint32_t* x8, float* y, int n_rows, int T) { \
+                                                                   const uint32_t* x8, float* y, int n_rows, int T, int yst) { \
         extern __shared__ __align__(16) uint8_t g8sm[];                                            \
         const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_T;                                  \
         float acc[2][GB_T / 16][4] = {};                                                           \
         gemm_tile_i8<q8blk_##name, q8dec_##name, GB_T, 2, KB, L1>(w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, 0, min(GB_T, T - t0), acc, g8sm); \
-        gemm_store<GB_T, 2>(y, n_rows, n_rows, r0, t0, T, acc);                                    \
+        gemm_store<GB_T, 2>(y, yst, n_rows, r0, t0, T, acc);                                       \
     }                                                                                              \
     extern "C" __global__ void __launch_bounds__(128) gemm8_##name##sfx##_ids(const unsigned long long* wp, unsigned long long off, \
                                                                          unsigned long long row_bytes, int k, const uint32_t* x8, \

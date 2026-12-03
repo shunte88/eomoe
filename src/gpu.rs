@@ -157,6 +157,7 @@ struct Kernels {
     mm_q2_0_ids_t8: CudaFunction,
     hadamard_fwd: CudaFunction,
     hadamard_fwd1024: CudaFunction,
+    swiglu_hadamard1024: CudaFunction,
     geglu: CudaFunction,
     add_scale: CudaFunction,
     mm_mxfp4: CudaFunction,
@@ -533,6 +534,7 @@ impl GpuModel {
             mm_q2_0_ids_t8: f("mm_q2_0_ids_t8")?,
             hadamard_fwd: f("hadamard_fwd")?,
             hadamard_fwd1024: f("hadamard_fwd1024")?,
+            swiglu_hadamard1024: f("swiglu_hadamard1024")?,
             geglu: f("geglu")?,
             add_scale: f("add_scale")?,
             mm_mxfp4: f("mm_mxfp4")?,
@@ -1024,11 +1026,13 @@ impl GpuModel {
     }
 
     fn mm(&self, m: &Mat, x: Ptr, y: Ptr, ntok: usize) {
-        self.mm_l1(m, x, y, ntok, false)
+        self.mm_l1(m, x, y, ntok, false, m.n_rows)
     }
 
     /// `mm`; l1 (dense FFN): Q2_0 and Q4_K GEMMs take x at one level (gemm8_*_l1), faster and coarser.
-    fn mm_l1(&self, m: &Mat, x: Ptr, y: Ptr, ntok: usize, l1: bool) {
+    /// yst: y's row stride in floats, other than n_rows only where `mm_strided`.
+    fn mm_l1(&self, m: &Mat, x: Ptr, y: Ptr, ntok: usize, l1: bool, yst: usize) {
+        debug_assert!(yst == m.n_rows || Self::mm_strided(m, ntok));
         let q4l1 = l1 && m.ty == GgmlType::Q4_K;
         // Q2_0 also takes one level for every projection of the normed residual (k = n_embd):
         // Bonsai prefill 676 -> 717 tok/s, gate mean 0.0178 -> 0.0170. Not for the output
@@ -1089,10 +1093,18 @@ impl GpuModel {
             (t, _) => unreachable!("checked at load: {t:?}"),
         };
         let bs = if ntok >= GEMM_MIN { 256 } else { 128 }; // gemm_*: 256 threads
-        let g8 = ntok >= GEMM_MIN && matches!(m.ty, GgmlType::Q2_0 | GgmlType::MXFP4);
-        let x = if g8 { self.quant_x8(x, m.k, ntok, if l1 { 1 } else { g8_kb(m.ty) }) } else if (m.ty, ntok) == (GgmlType::Q2_0, 1) { self.quant_x8(x, m.k, 1, 1) } else { x };
-        let smem = if g8 { g8_smem(GEMM_T, g8_kb(m.ty), l1) } else { 0 };
-        launch!(self, f, (gx as u32, gy as u32, 1), bs, smem, [p, rb, k, x, y, n, ti]);
+        if Self::mm_strided(m, ntok) {
+            let x = self.quant_x8(x, m.k, ntok, if l1 { 1 } else { g8_kb(m.ty) });
+            let (smem, ys) = (g8_smem(GEMM_T, g8_kb(m.ty), l1), yst as i32);
+            return launch!(self, f, (gx as u32, gy as u32, 1), bs, smem, [p, rb, k, x, y, n, ti, ys]);
+        }
+        let x = if (m.ty, ntok) == (GgmlType::Q2_0, 1) { self.quant_x8(x, m.k, 1, 1) } else { x };
+        launch!(self, f, (gx as u32, gy as u32, 1), bs, 0, [p, rb, k, x, y, n, ti]);
+    }
+
+    /// Whether `mm_l1` takes a y row stride (the int8 Q2_0 / MXFP4 GEMMs, gemm8_*).
+    fn mm_strided(m: &Mat, ntok: usize) -> bool {
+        ntok >= GEMM_MIN && matches!(m.ty, GgmlType::Q2_0 | GgmlType::MXFP4)
     }
 
     /// ntok rows of k floats at x as the int8 GEMMs' input (quant_x8), in self.x8.
@@ -1112,7 +1124,7 @@ impl GpuModel {
     #[allow(clippy::too_many_arguments)]
     fn mm_ids(&self, ty: GgmlType, wp: Ptr, one: Option<Ptr>, off: u64, row_bytes: usize, k: usize, x: Ptr, y: Ptr, n_rows: usize, ntok: usize, per_expert: usize) {
         if let Some(p) = one.filter(|_| per_expert >= GEMM_MIN) {
-            return self.mm_l1(&Mat { p: p + off, ty, row_bytes, k, n_rows, had: None }, x, y, ntok, true);
+            return self.mm_l1(&Mat { p: p + off, ty, row_bytes, k, n_rows, had: None }, x, y, ntok, true, n_rows);
         }
         let (f, gx, gy) = match (ty, per_expert) {
             (GgmlType::Q4_K, ..4) => (&self.k.mm_q4_k_ids, n_rows.div_ceil(4), ntok),
@@ -1341,6 +1353,8 @@ impl GpuModel {
             for w in w {
                 if tc == 1 {
                     self.mm(w, h, s.dn + (col * F) as u64, 1);
+                } else if Self::mm_strided(w, tc) {
+                    self.mm_l1(w, h, s.dn + (col * F) as u64, tc, false, wd);
                 } else {
                     // s.gu (FFN scratch) is free during attention.
                     let (gu, dst, wdi, n) = (s.gu, s.dn + (col * F) as u64, wd as i32, w.n_rows as i32);
@@ -1855,9 +1869,18 @@ impl GpuModel {
                         crate::qwen3moe::Glu::Silu => &self.k.swiglu,
                         crate::qwen3moe::Glu::Gelu => &self.k.geglu,
                     };
-                    launch!(self, *glu, ((r * ff).div_ceil(256) as u32, 1, 1), 256, [act, gu, ffi, ri]);
-                    if let Some((_, d)) = l.ehad {
-                        self.hadamard(d, ff, act, act, r);
+                    match l.ehad {
+                        // Bonsai: swiglu and the down projection's Hadamard in one pass (same sums).
+                        Some((_, d)) if d.bs == 1024 && d.perm.0 == 0 && matches!(hp.glu(), crate::qwen3moe::Glu::Silu) => {
+                            let sg = d.signs;
+                            launch!(self, self.k.swiglu_hadamard1024, ((ff / 1024) as u32, r as u32, 1), 128, [gu, act, ffi, sg]);
+                        }
+                        ehad => {
+                            launch!(self, *glu, ((r * ff).div_ceil(256) as u32, 1, 1), 256, [act, gu, ffi, ri]);
+                            if let Some((_, d)) = ehad {
+                                self.hadamard(d, ff, act, act, r);
+                            }
+                        }
                     }
                     self.mm_ids(wm.down.ty, wp, one, down_off, wm.down.row_bytes(), ff, act, dbuf, e, r, per_ex);
                     if oai {
