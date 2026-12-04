@@ -2054,8 +2054,9 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
   - Hermes Agent refuses less than 64K context.
   - OpenClaw speaks OpenAI or Ollama and checks tool calls during setup.
   - New candidate model: Recursive Flint 1.1 (40B-A2.5B, SWA + sinks; llama.cpp PR 30928).
+- **`eomoe opencode`** (2026-12-04). It passes the provider config in `OPENCODE_CONFIG_CONTENT`: openai-compatible on `/v1`, `limit.context` set to the server's n_ctx, `headerTimeout` 600 s. It also turns off autoupdate, model fetch and free models. `eomoe install` now adds `@opencode/cli` (v2.4.4). Hot box: Qwen3.6 at 64K, `eomoe opencode run --auto`, fixed in **55.7 s**, every follow-up cached. Lib tests 53/53, clippy clean.
 - **Next (v_5 list):**
-  1. `eomoe opencode` launcher.
+  1. ~~`eomoe opencode` launcher.~~ Done.
   2. `/props` + `/api/stats` endpoints.
   3. ratatui `eomoe top` dashboard polling `/api/stats`.
   4. Hermes and OpenClaw launchers, each tested on a real install.

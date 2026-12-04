@@ -24,7 +24,7 @@ pub struct CliArgs {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)] // parsed once
 pub enum Command {
-    /// Download the model and install the Codex and Claude Code clients
+    /// Download the model and install the Codex, Claude Code and opencode clients
     Install,
     /// Start the model server on loopback. Leave it running.
     Serve(ServeArgs),
@@ -34,6 +34,8 @@ pub enum Command {
     Codex(ClientArgs),
     /// Launch Claude Code on the local Messages endpoint
     Claude(ClientArgs),
+    /// Launch opencode on the local Chat Completions endpoint
+    Opencode(ClientArgs),
     /// List third-party components and their licenses
     About,
 }
@@ -187,7 +189,7 @@ pub fn install() -> Result<(), String> {
         std::fs::rename(&part, &model).map_err(|e| e.to_string())?;
     }
     if client("codex").is_err() || client("claude").is_err() {
-        run(Proc::new("npm").args(["install", "--prefix"]).arg(h.join("clients")).args(["--no-audit", "--no-fund", "@openai/codex", "@anthropic-ai/claude-code"]))?;
+        run(Proc::new("npm").args(["install", "--prefix"]).arg(h.join("clients")).args(["--no-audit", "--no-fund", "@openai/codex", "@anthropic-ai/claude-code", "@opencode/cli"]))?;
     }
     println!("model: {}\nStart the server with `eomoe serve`, then run check, codex or claude from another terminal.", model.display());
     Ok(())
@@ -283,6 +285,34 @@ pub fn claude(a: &ClientArgs) -> Result<(), String> {
     }
     c.env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ctx.to_string());
     exec(c.args(["--model", "local-code"]).args(&a.args))
+}
+
+/// opencode config for the local server: one provider, one model, the server's context size.
+fn opencode_config(base: &str, key: Option<&str>, ctx: usize) -> serde_json::Value {
+    serde_json::json!({
+        "model": "eomoe/local-code",
+        "providers": {"eomoe": {
+            "name": "eomoe",
+            "package": "@opencode/ai/providers/openai-compatible",
+            // headerTimeout: a long cold prefill sends no headers until the first token
+            "settings": {"baseURL": format!("{base}/v1"), "apiKey": key.unwrap_or("local"), "headerTimeout": 600_000},
+            "models": {"local-code": {
+                "modelID": "local-code",
+                "capabilities": {"tools": true, "input": ["text"], "output": ["text"], "reasoning": {"supported": true}},
+                "limit": {"context": ctx, "output": 8192},
+            }},
+        }},
+    })
+}
+
+/// Replace this process with opencode, pointed at the local Chat Completions endpoint.
+pub fn opencode(a: &ClientArgs) -> Result<(), String> {
+    let mut c = Proc::new(client("opencode")?);
+    c.env("OPENCODE_CONFIG_CONTENT", opencode_config(&a.base(), a.api_key.as_deref(), a.ctx()).to_string());
+    for k in ["OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_DISABLE_MODELS_FETCH", "OPENCODE_DISABLE_FREE_MODELS"] {
+        c.env(k, "1");
+    }
+    exec(c.args(&a.args))
 }
 
 #[cfg(unix)]

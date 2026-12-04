@@ -44,3 +44,5 @@ eomoe claude
 - **Headless:** `eomoe claude -p "..." --allowedTools "Read,Edit,Bash" </dev/null`.
 - **gpt-oss-20b** guesses paths with the full tool set; use `--tools "Read,Edit"`.
 - **Codex:** `eomoe codex` works the same way. Its prompt is smaller (about 7K), so 32K is workable.
+- **opencode:** `eomoe opencode` (headless: `eomoe opencode run --auto "..." </dev/null`). Its
+  prompt is 7-12K; the hot box fix took 56 s on Qwen3.6 at 64K, every follow-up cached.

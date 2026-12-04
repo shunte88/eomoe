@@ -31,6 +31,7 @@ cargo build --release
 ./target/release/eomoe serve            # leave running (127.0.0.1:8080)
 ./target/release/eomoe claude           # Claude Code on the local server
 ./target/release/eomoe codex            # Codex CLI on the local server
+./target/release/eomoe opencode         # opencode on the local server
 ./target/release/eomoe check            # streamed smoke test of both APIs
 ```
 
