@@ -2063,9 +2063,6 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
 - **`eomoe top`**: a plain ANSI repaint once a second, with no TUI crate (lean beat ratatui).
   - It shows state with live decode tok/s, VRAM (nvidia-smi, local server only), RAM / RSS, totals with cache-hit %, a decode sparkline, and the 12 newest requests.
   - Test `top::tests::render_shows_state_totals_and_recent`. Checked live on Qwen3.6: "Writing 1 reply · 386 tokens · 58.7 tok/s".
-- **Next (v_5 list):**
-  1. ~~`eomoe opencode` launcher.~~ Done.
-  2. ~~`/props` + `/api/stats` endpoints.~~ Done.
 - **`eomoe openclaw`** (OpenClaw 2026.12.2).
   - State goes in `<eomoe home>/openclaw` (0700). The launcher merges the eomoe provider (openai-completions, `contextWindow` = server n_ctx, llamacpp tool-schema profile) and the default model into `openclaw.json`, keeping the user's other settings (test `openclaw_config_merges_provider_and_keeps_user_settings`).
   - `OPENCLAW_WORKSPACE_DIR` is the current directory, and autoupdate is off. `eomoe install` adds `openclaw`.
@@ -2076,8 +2073,11 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
   - `uv pip install` of the v0.23.6 tag fails on its own conflicting pins (pillow).
   - `uv sync --frozen` on the clone (`~/.local/share/eomoe/clients/hermes-src`) was denied by the permission classifier and needs the user's OK.
   - No launcher code is needed beyond docs: Hermes reads `/props` (now served) or `/v1/models` meta.n_ctx.
+- **Next (v_5 list):**
+  1. ~~`eomoe opencode` launcher.~~ Done.
+  2. ~~`/props` + `/api/stats` endpoints.~~ Done.
   3. ~~`eomoe top` dashboard.~~ Done.
-  4. Hermes and OpenClaw launchers, each tested on a real install.
+  4. ~~OpenClaw launcher.~~ Done. Hermes: needs the install approved.
   5. Flint.
 
   Strata ideas to borrow: prompt-lookup drafting, q8/q4 KV, calibrate, streamed tool-call args.
