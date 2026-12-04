@@ -24,7 +24,7 @@ pub struct CliArgs {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)] // parsed once
 pub enum Command {
-    /// Download the model and install the Codex, Claude Code and opencode clients
+    /// Download the model and install the Codex, Claude Code, opencode and OpenClaw clients
     Install,
     /// Start the model server on loopback. Leave it running.
     Serve(ServeArgs),
@@ -36,6 +36,8 @@ pub enum Command {
     Claude(ClientArgs),
     /// Launch opencode on the local Chat Completions endpoint
     Opencode(ClientArgs),
+    /// Launch OpenClaw on the local Chat Completions endpoint (e.g. `eomoe openclaw chat`)
+    Openclaw(ClientArgs),
     /// Live dashboard of a running server: requests, tokens, cache hits, decode speed, memory
     Top(ClientArgs),
     /// List third-party components and their licenses
@@ -200,7 +202,7 @@ pub fn install() -> Result<(), String> {
         std::fs::rename(&part, &model).map_err(|e| e.to_string())?;
     }
     if client("codex").is_err() || client("claude").is_err() {
-        run(Proc::new("npm").args(["install", "--prefix"]).arg(h.join("clients")).args(["--no-audit", "--no-fund", "@openai/codex", "@anthropic-ai/claude-code", "@opencode/cli"]))?;
+        run(Proc::new("npm").args(["install", "--prefix"]).arg(h.join("clients")).args(["--no-audit", "--no-fund", "@openai/codex", "@anthropic-ai/claude-code", "@opencode/cli", "openclaw"]))?;
     }
     println!("model: {}\nStart the server with `eomoe serve`, then run check, codex or claude from another terminal.", model.display());
     Ok(())
@@ -326,6 +328,57 @@ pub fn opencode(a: &ClientArgs) -> Result<(), String> {
     exec(c.args(&a.args))
 }
 
+/// eomoe's OpenClaw config: `cfg` (the user's, or Null) with the eomoe provider and default
+/// model set. Other settings, channels included, are kept.
+fn openclaw_config(mut cfg: serde_json::Value, base: &str, key: Option<&str>, ctx: usize) -> serde_json::Value {
+    use serde_json::json;
+    if !cfg.is_object() {
+        cfg = json!({});
+    }
+    for path in [&["models"][..], &["agents", "defaults", "model"]] {
+        let v = path.iter().fold(&mut cfg, |v, k| &mut v[*k]);
+        if !v.is_object() {
+            *v = json!({});
+        }
+    }
+    if cfg["models"]["mode"].is_null() {
+        cfg["models"]["mode"] = "merge".into();
+    }
+    cfg["models"]["providers"]["eomoe"] = json!({
+        "baseUrl": format!("{base}/v1"), "apiKey": key.unwrap_or("local"), "api": "openai-completions", "timeoutSeconds": 600,
+        "models": [{
+            "id": "local-code", "name": "eomoe", "reasoning": true, "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": ctx, "maxTokens": 8192, "compat": {"toolSchemaProfile": "llamacpp"},
+        }],
+    });
+    cfg["agents"]["defaults"]["model"]["primary"] = "eomoe/local-code".into();
+    cfg
+}
+
+/// Replace this process with OpenClaw, using its own state under eomoe's home and the current
+/// directory as the agent workspace (unless the config names one).
+pub fn openclaw(a: &ClientArgs) -> Result<(), String> {
+    let dir = home().join("openclaw");
+    let path = dir.join("openclaw.json");
+    let user = match std::fs::read_to_string(&path) {
+        Ok(t) => serde_json::from_str(&t).map_err(|e| format!("{}: {e} (eomoe rewrites this file and reads plain JSON only)", path.display()))?,
+        Err(_) => serde_json::Value::Null,
+    };
+    let cfg = openclaw_config(user, &a.base(), a.api_key.as_deref(), a.ctx());
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Private: it can hold the API key, and OpenClaw won't log into a group-writable dir.
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(|e| e.to_string())?;
+    std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut c = Proc::new(client("openclaw")?);
+    c.env("OPENCLAW_STATE_DIR", &dir).env("OPENCLAW_CONFIG_PATH", &path).env("OPENCLAW_NO_AUTO_UPDATE", "1");
+    if let Ok(cwd) = std::env::current_dir() {
+        c.env("OPENCLAW_WORKSPACE_DIR", cwd);
+    }
+    exec(c.args(&a.args))
+}
+
 #[cfg(unix)]
 fn exec(c: &mut Proc) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
@@ -345,6 +398,21 @@ pub const ABOUT: &str = include_str!("about.txt");
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn openclaw_config_merges_provider_and_keeps_user_settings() {
+        let user = serde_json::json!({"channels": {"telegram": {"enabled": true}}, "agents": {"defaults": {"model": "openai/gpt-5", "timeoutSeconds": 60}}, "models": {"mode": "replace"}});
+        let c = super::openclaw_config(user, "http://127.0.0.1:8091", None, 65536);
+        assert_eq!(c["channels"]["telegram"]["enabled"], true, "{c}");
+        assert_eq!(c["agents"]["defaults"]["timeoutSeconds"], 60, "{c}");
+        assert_eq!(c["agents"]["defaults"]["model"]["primary"], "eomoe/local-code", "{c}");
+        assert_eq!(c["models"]["mode"], "replace", "the user's mode is kept: {c}");
+        let p = &c["models"]["providers"]["eomoe"];
+        assert_eq!((p["baseUrl"].as_str(), p["apiKey"].as_str()), (Some("http://127.0.0.1:8091/v1"), Some("local")), "{c}");
+        assert_eq!(p["models"][0]["contextWindow"], 65536, "{c}");
+        let fresh = super::openclaw_config(serde_json::Value::Null, "http://h:1", Some("k"), 4096);
+        assert_eq!((fresh["models"]["mode"].as_str(), fresh["models"]["providers"]["eomoe"]["apiKey"].as_str()), (Some("merge"), Some("k")), "{fresh}");
+    }
+
     #[test]
     fn server_ctx_reads_v1_models_meta() {
         use std::io::{Read, Write};

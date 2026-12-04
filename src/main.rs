@@ -30,6 +30,7 @@ fn run() -> Result<(), String> {
         Command::Claude(a) => cli::claude(a),
         Command::Opencode(a) => cli::opencode(a),
         Command::Top(a) => cli::top(a),
+        Command::Openclaw(a) => cli::openclaw(a),
         Command::Serve(a) => {
             let s = config.resolve_serve(a)?;
             log::info!("model={} ctx={} cache={:?} MiB moeexperts={:?} parallel={} cache_ram={}MiB api_keys={} https={}", s.model.display(), s.ctx_size, s.cache_mib, s.moe_experts, s.parallel, s.cache_ram >> 20, s.api_keys.len(), s.tls.is_some());

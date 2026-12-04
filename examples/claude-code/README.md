@@ -46,3 +46,6 @@ eomoe claude
 - **Codex:** `eomoe codex` works the same way. Its prompt is smaller (about 7K), so 32K is workable.
 - **opencode:** `eomoe opencode` (headless: `eomoe opencode run --auto "..." </dev/null`). Its
   prompt is 7-12K; the hot box fix took 56 s on Qwen3.6 at 64K, every follow-up cached.
+- **OpenClaw:** `eomoe openclaw chat` (headless: `eomoe openclaw agent --local -m "..." </dev/null`).
+  It keeps its state in eomoe's home, adds the eomoe provider to its config there, and works in the
+  current directory. Its prompt is ~11K; the hot box fix took 38 s on Qwen3.6 at 64K, every follow-up cached.

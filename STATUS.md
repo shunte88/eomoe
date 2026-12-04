@@ -2066,6 +2066,16 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
 - **Next (v_5 list):**
   1. ~~`eomoe opencode` launcher.~~ Done.
   2. ~~`/props` + `/api/stats` endpoints.~~ Done.
+- **`eomoe openclaw`** (OpenClaw 2026.12.2).
+  - State goes in `<eomoe home>/openclaw` (0700). The launcher merges the eomoe provider (openai-completions, `contextWindow` = server n_ctx, llamacpp tool-schema profile) and the default model into `openclaw.json`, keeping the user's other settings (test `openclaw_config_merges_provider_and_keeps_user_settings`).
+  - `OPENCLAW_WORKSPACE_DIR` is the current directory, and autoupdate is off. `eomoe install` adds `openclaw`.
+  - Hot box with `agent --local`: **38 s**, every follow-up cached (prompt ~11K, 67 tools).
+  - OpenClaw skips its file log when `~/.local/share/eomoe` is group-writable (umask 002); harmless.
+- **Hermes Agent: blocked on install approval.**
+  - The PyPI package is stale (0.15.2 vs v0.23.6), and the official installer is curl | bash that also installs system tools.
+  - `uv pip install` of the v0.23.6 tag fails on its own conflicting pins (pillow).
+  - `uv sync --frozen` on the clone (`~/.local/share/eomoe/clients/hermes-src`) was denied by the permission classifier and needs the user's OK.
+  - No launcher code is needed beyond docs: Hermes reads `/props` (now served) or `/v1/models` meta.n_ctx.
   3. ~~`eomoe top` dashboard.~~ Done.
   4. Hermes and OpenClaw launchers, each tested on a real install.
   5. Flint.
