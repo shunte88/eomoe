@@ -19,6 +19,13 @@ const GLM4_PRE: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\
 /// tekken / pixtral (Mistral; Nemotron 3.5), the original regex from its tokenizer.json.
 const TEKKEN_PRE: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// llama.cpp LLAMA_VOCAB_PRE_TYPE_FLINT: three regexes, each splitting the pieces of the last.
+const FLINT_PRE: [&str; 3] = [
+    r"\p{N}{1,3}",
+    r"[一-龥぀-ゟ゠-ヿ]+",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+];
+
 /// llama.cpp LLAMA_VOCAB_PRE_TYPE_GEMMA4: SPM-style BPE (spaces escaped to U+2581, no byte-level
 /// mapping, `<0xXX>` byte fallback); only newline runs split the text.
 const GEMMA4_PRE: &str = r"[^\n]+|[\n]+";
@@ -39,7 +46,9 @@ pub struct Tokenizer {
     specials: Vec<u32>,
     byte_enc: [char; 256],
     byte_dec: HashMap<char, u8>,
-    pre: Regex,
+    /// Pre-tokenizer regexes, applied in turn (llama.cpp unicode_regex_split): each splits every
+    /// piece of the last into matches and the text between them.
+    pre: Vec<Regex>,
     ignore_merges: bool,
     /// gemma4: SPM-style BPE (see GEMMA4_PRE).
     spm: bool,
@@ -76,13 +85,14 @@ impl Tokenizer {
         let pre = g.str("tokenizer.ggml.pre").unwrap_or("");
         // ignore_merges (llama-vocab.cpp): a pre-token that is itself in the vocab is one token.
         let (pre_re, ignore_merges) = match (model, pre) {
-            ("gpt2", "qwen2") => (QWEN2_PRE, false),
-            ("gpt2", "qwen35") => (QWEN35_PRE, false),
-            ("gpt2", "gpt-4o") => (GPT4O_PRE, false),
-            ("gpt2", "glm4") => (GLM4_PRE, true),
-            ("gpt2", "tekken" | "pixtral") => (TEKKEN_PRE, true),
-            ("gemma4", _) => (GEMMA4_PRE, false),
-            _ => return Err(format!("unsupported tokenizer {model}/{pre} (gpt2 with qwen2, qwen35, gpt-4o, glm4 or tekken; gemma4)")),
+            ("gpt2", "qwen2") => (&[QWEN2_PRE][..], false),
+            ("gpt2", "qwen35") => (&[QWEN35_PRE][..], false),
+            ("gpt2", "gpt-4o") => (&[GPT4O_PRE][..], false),
+            ("gpt2", "glm4") => (&[GLM4_PRE][..], true),
+            ("gpt2", "tekken" | "pixtral") => (&[TEKKEN_PRE][..], true),
+            ("gpt2", "flint") => (&FLINT_PRE[..], false),
+            ("gemma4", _) => (&[GEMMA4_PRE][..], false),
+            _ => return Err(format!("unsupported tokenizer {model}/{pre} (gpt2 with qwen2, qwen35, gpt-4o, glm4, tekken or flint; gemma4)")),
         };
         let strs = |k: &str| -> Result<Vec<String>, String> {
             g.arr(k)
@@ -130,7 +140,7 @@ impl Tokenizer {
             specials,
             byte_enc,
             byte_dec,
-            pre: Regex::new(pre_re).map_err(|e| e.to_string())?,
+            pre: pre_re.iter().map(|r| Regex::new(r)).collect::<Result<_, _>>().map_err(|e| e.to_string())?,
             ignore_merges,
             spm: model == "gemma4",
             eos,
@@ -190,8 +200,22 @@ impl Tokenizer {
                 Frag::Tok(id) => out.push(id),
                 Frag::Raw(s) => {
                     let s = if self.spm { s.replace(' ', "\u{2581}") } else { s.to_string() };
-                    for m in self.pre.find_iter(&s) {
-                        self.bpe_word(m.expect("pre-tokenizer regex").as_str(), &mut out);
+                    let mut pieces = vec![s.as_str()];
+                    for re in &self.pre {
+                        let mut next = vec![];
+                        for p in pieces {
+                            let mut at = 0;
+                            for m in re.find_iter(p) {
+                                let m = m.expect("pre-tokenizer regex");
+                                next.extend([&p[at..m.start()], m.as_str()].into_iter().filter(|x| !x.is_empty()));
+                                at = m.end();
+                            }
+                            next.extend(Some(&p[at..]).filter(|x| !x.is_empty()));
+                        }
+                        pieces = next;
+                    }
+                    for p in pieces {
+                        self.bpe_word(p, &mut out);
                     }
                 }
             }
