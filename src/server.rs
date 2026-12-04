@@ -45,7 +45,27 @@ pub struct App {
     think: Option<(u32, u32)>,
     /// Tool-call / reasoning tag family (GLM `<arg_key>`, gemma4 `<|tool_call>`, else Qwen).
     dialect: Dialect,
+    stats: Arc<Stats>,
+    started: std::time::Instant,
 }
+
+/// Counters for `/api/stats`, updated on the model thread as tokens come out.
+#[derive(Default)]
+struct Stats {
+    /// Tokens generated so far by requests still running.
+    live: AtomicU64,
+    log: std::sync::Mutex<StatsLog>,
+}
+
+#[derive(Default)]
+struct StatsLog {
+    /// Lifetime requests, prompt, cached and completion tokens.
+    totals: [u64; 4],
+    /// The last RECENT finished requests, oldest first.
+    recent: std::collections::VecDeque<Value>,
+}
+
+const RECENT: usize = 40;
 
 /// Request limits (`--max-request-mb`, `--queue-limit`, `--req-timeout`).
 pub struct Limits {
@@ -134,34 +154,64 @@ impl App {
         } else {
             Dialect::Qwen
         };
-        Ok(Arc::new(Self { tok, tpl, jobs, alias, n_ctx, ollama, limits, n_seq, busy: Arc::default(), harmony, think, dialect }))
+        Ok(Arc::new(Self { tok, tpl, jobs, alias, n_ctx, ollama, limits, n_seq, busy: Arc::default(), harmony, think, dialect, stats: Arc::default(), started: std::time::Instant::now() }))
     }
 }
 
 /// A request for the model thread whose events go to `tx`, logging its timings when done.
-fn request(prompt: Vec<u32>, max_tokens: usize, sampling: Sampling, tx: tmpsc::UnboundedSender<Event>) -> Request {
-    let (n_prompt, t0) = (prompt.len(), std::time::Instant::now());
-    let (mut n_cached, mut t1, mut n) = (0, None, 0usize);
+fn request(prompt: Vec<u32>, max_tokens: usize, sampling: Sampling, tx: tmpsc::UnboundedSender<Event>, stats: Arc<Stats>) -> Request {
+    let mut t = Tally { stats, n_prompt: prompt.len(), n_cached: 0, n: 0, t0: std::time::Instant::now(), t1: None, finish: None };
     let sink = Box::new(move |ev: Event| {
         match ev {
-            Event::Started { n_cached: c } => n_cached = c,
+            Event::Started { n_cached } => t.n_cached = n_cached,
             Event::Token(_) => {
-                t1.get_or_insert_with(std::time::Instant::now);
-                n += 1;
+                t.t1.get_or_insert_with(std::time::Instant::now);
+                t.n += 1;
+                t.stats.live.fetch_add(1, Ordering::Relaxed);
             }
-            Event::Done(f) => {
-                let t1 = t1.unwrap_or_else(std::time::Instant::now);
-                let (pre, dec) = (t1 - t0, t1.elapsed());
-                log::info!(
-                    "prompt {n_prompt} tok ({n_cached} cached), queue+prefill {:.1}s ({:.0} tok/s), {n} out ({:.1} tok/s), {f:?}",
-                    pre.as_secs_f32(), (n_prompt - n_cached) as f32 / pre.as_secs_f32(),
-                    n.saturating_sub(1) as f32 / dec.as_secs_f32().max(1e-6)
-                );
-            }
+            Event::Done(f) => t.finish = Some(format!("{f:?}")),
         }
         tx.send(ev).is_ok()
     });
     Request { prompt, max_tokens, sampling, sink }
+}
+
+/// One request's counts; logged and added to `Stats` when the model thread drops it, which it
+/// also does without `Done` when the client goes away or the request times out.
+struct Tally {
+    stats: Arc<Stats>,
+    n_prompt: usize,
+    n_cached: usize,
+    n: usize,
+    t0: std::time::Instant,
+    t1: Option<std::time::Instant>,
+    finish: Option<String>,
+}
+
+impl Drop for Tally {
+    fn drop(&mut self) {
+        let Self { n_prompt, n_cached, n, .. } = *self;
+        let finish = self.finish.take().unwrap_or_else(|| "Cancelled".into());
+        let t1 = self.t1.unwrap_or_else(std::time::Instant::now);
+        let (pre, dec) = (t1 - self.t0, t1.elapsed());
+        log::info!(
+            "prompt {n_prompt} tok ({n_cached} cached), queue+prefill {:.1}s ({:.0} tok/s), {n} out ({:.1} tok/s), {finish}",
+            pre.as_secs_f32(), (n_prompt - n_cached) as f32 / pre.as_secs_f32(),
+            n.saturating_sub(1) as f32 / dec.as_secs_f32().max(1e-6)
+        );
+        self.stats.live.fetch_sub(n as u64, Ordering::Relaxed);
+        let mut l = self.stats.log.lock().unwrap();
+        for (t, v) in l.totals.iter_mut().zip([1, n_prompt, n_cached, n]) {
+            *t += v as u64;
+        }
+        if l.recent.len() == RECENT {
+            l.recent.pop_front();
+        }
+        l.recent.push_back(json!({
+            "at": now(), "prompt_tokens": n_prompt, "cached_tokens": n_cached, "completion_tokens": n,
+            "prefill_ms": pre.as_secs_f64() * 1e3, "decode_ms": dec.as_secs_f64() * 1e3, "finish": finish,
+        }));
+    }
 }
 
 /// One chat request in the internal (OpenAI chat) form.
@@ -311,7 +361,7 @@ impl App {
             close_text.extend(self.tok.encode("\n\n", false));
             sampling.think = Some(Think { open, close, budget, close_text, open_now: think_open });
         }
-        self.jobs.send(request(prompt, chat.max_tokens, sampling, gtx)).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "model thread stopped"))?;
+        self.jobs.send(request(prompt, chat.max_tokens, sampling, gtx, self.stats.clone())).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "model thread stopped"))?;
         let app = self.clone();
         let has_tools = chat.tools.as_array().is_some_and(|t| !t.is_empty());
         let mut split = if !chat_out {
@@ -1289,6 +1339,31 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
 
 /// llama-server's `middleware_validate_api_key`: with keys set, every path but the health checks
 /// and the page at `/` needs one, as `Authorization: [Bearer ]KEY` or else `X-Api-Key: KEY`.
+/// Server state for `eomoe top`; answered off the model thread, so it responds mid-generation.
+async fn stats(State(app): State<Arc<App>>) -> Json<Value> {
+    let l = app.stats.log.lock().unwrap();
+    let [requests, prompt, cached, completion] = l.totals;
+    Json(json!({
+        "model": app.alias, "version": env!("CARGO_PKG_VERSION"), "ctx": app.n_ctx, "slots": app.n_seq,
+        "busy": app.busy.load(Ordering::Relaxed), "live_tokens": app.stats.live.load(Ordering::Relaxed),
+        "totals": {"requests": requests, "prompt_tokens": prompt, "cached_tokens": cached, "completion_tokens": completion},
+        "recent": l.recent, "system": system(), "uptime_s": app.started.elapsed().as_secs(),
+    }))
+}
+
+/// Host RAM and this process's RSS in bytes (null off Linux).
+fn system() -> Value {
+    let kb = |file: &str, key: &str| -> Option<u64> {
+        std::fs::read_to_string(file).ok()?.lines().find_map(|l| l.strip_prefix(key)?.trim().strip_suffix(" kB")?.parse::<u64>().ok()).map(|k| k << 10)
+    };
+    json!({"ram_total": kb("/proc/meminfo", "MemTotal:"), "ram_available": kb("/proc/meminfo", "MemAvailable:"), "rss": kb("/proc/self/status", "VmRSS:")})
+}
+
+/// The llama-server `/props` fields clients read for the context size (Hermes Agent, Strata).
+async fn props(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(json!({"default_generation_settings": {"n_ctx": app.n_ctx}, "total_slots": app.n_seq, "model_alias": app.alias, "build_info": concat!("eomoe v", env!("CARGO_PKG_VERSION"))}))
+}
+
 async fn check_key(State(keys): State<Arc<Vec<String>>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let ok = {
         let open = keys.is_empty() || matches!(req.uri().path(), "/health" | "/v1/health" | "/") || req.method() == axum::http::Method::OPTIONS;
@@ -1313,6 +1388,8 @@ pub fn router(app: Arc<App>, keys: Vec<String>) -> Router {
         .route("/v1/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/v1/models", get(models))
         .route("/models", get(models))
+        .route("/props", get(props))
+        .route("/api/stats", get(stats))
         .route("/v1/messages", post(messages))
         .route("/v1/messages/count_tokens", post(count_tokens))
         .route("/v1/responses", post(responses))
