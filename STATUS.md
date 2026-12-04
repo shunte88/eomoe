@@ -2078,7 +2078,7 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
   2. ~~`/props` + `/api/stats` endpoints.~~ Done.
   3. ~~`eomoe top` dashboard.~~ Done.
   4. ~~OpenClaw launcher.~~ Done. Hermes: needs the install approved.
-  5. Flint: engine and gates done (below); hot box and bench next.
+  5. ~~Flint.~~ Done (Phase 21 below).
 
   Strata ideas to borrow: prompt-lookup drafting, q8/q4 KV, calibrate, streamed tool-call args.
 
@@ -2109,7 +2109,22 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
   - Any expert pass of at least 16 tokens (GEMM_MIN) takes the f16-x `gemm_q4_k_ids`, which overflows to inf.
   - attention_tc then spreads the NaN to earlier rows of the same KV tile: masked P=0 times NaN V.
   - The fix is `DOWN_PRESCALE`: those passes scale the down input by 1/32 and the combine weight back by 32 (llama.cpp's amax rescale exists for the same reason). Other models are unchanged.
-- Throughput in the gates: prefill 466 tok/s at 2950 tokens; hybrid decode ~45-50 tok/s. llama.cpp untuned `-ot exps=CPU`: 234 / 35.2. A tuned bench (tools/bench.py) and a hot box are still to do.
+- **Bench** (tools/bench.py, 4695-token prompt, 2 loads x 5 runs), prefill / decode tok/s:
+
+  | Engine | Prefill | Decode |
+  |---|---|---|
+  | eomoe | **1462.8** | **50.5** |
+  | llama.cpp `-ncmoe 38` (best) | 292.5 | 44.2 |
+  | llama.cpp `-ncmoe 39` | 286.1 | 43.5 |
+  | llama.cpp `-ncmoe 40` | 279.2 | 43.0 |
+  | llama.cpp `-ot exps=CPU` | 232.9 | 36.6 |
+
+  - `-ncmoe 36` runs out of VRAM.
+  - The gate's 466 tok/s reads back logits for every row; the server computes only the last.
+  - Strata: not tested.
+- **Hot box** (`eomoe serve` at 64K, `--parallel 1`, the stats.py bug-fix task; both runs fixed the bug and printed ok, and every follow-up was cached):
+  - Claude Code: **56 s**. First turn was 18.4K tokens at 1296 tok/s; decode 36-40 tok/s.
+  - codex: **23 s**. First turn was 6.5K tokens at 1598 tok/s.
 
 ## Known gaps at v0.4.0 (2026-12-03)
 
