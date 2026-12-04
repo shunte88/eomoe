@@ -2055,10 +2055,18 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
   - OpenClaw speaks OpenAI or Ollama and checks tool calls during setup.
   - New candidate model: Recursive Flint 1.1 (40B-A2.5B, SWA + sinks; llama.cpp PR 30928).
 - **`eomoe opencode`** (2026-12-04). It passes the provider config in `OPENCODE_CONFIG_CONTENT`: openai-compatible on `/v1`, `limit.context` set to the server's n_ctx, `headerTimeout` 600 s. It also turns off autoupdate, model fetch and free models. `eomoe install` now adds `@opencode/cli` (v2.4.4). Hot box: Qwen3.6 at 64K, `eomoe opencode run --auto`, fixed in **55.7 s**, every follow-up cached. Lib tests 53/53, clippy clean.
+- **`/api/stats` and `/props`** (2577ee9).
+  - Both are answered off the model thread, so they respond mid-generation.
+  - `/api/stats` returns busy, live tokens, lifetime totals, the last 40 requests and host RAM / RSS. A `Drop` guard records each request, so timed-out and disconnected ones count too (finish "Cancelled").
+  - `/props` gives llama-server's `default_generation_settings.n_ctx` and `total_slots`.
+  - The phase12 gate covers both; gates47 green.
+- **`eomoe top`**: a plain ANSI repaint once a second, with no TUI crate (lean beat ratatui).
+  - It shows state with live decode tok/s, VRAM (nvidia-smi, local server only), RAM / RSS, totals with cache-hit %, a decode sparkline, and the 12 newest requests.
+  - Test `top::tests::render_shows_state_totals_and_recent`. Checked live on Qwen3.6: "Writing 1 reply · 386 tokens · 58.7 tok/s".
 - **Next (v_5 list):**
   1. ~~`eomoe opencode` launcher.~~ Done.
-  2. `/props` + `/api/stats` endpoints.
-  3. ratatui `eomoe top` dashboard polling `/api/stats`.
+  2. ~~`/props` + `/api/stats` endpoints.~~ Done.
+  3. ~~`eomoe top` dashboard.~~ Done.
   4. Hermes and OpenClaw launchers, each tested on a real install.
   5. Flint.
 

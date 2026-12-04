@@ -32,6 +32,7 @@ cargo build --release
 ./target/release/eomoe claude           # Claude Code on the local server
 ./target/release/eomoe codex            # Codex CLI on the local server
 ./target/release/eomoe opencode         # opencode on the local server
+./target/release/eomoe top              # live dashboard: requests, cache hits, tok/s, memory
 ./target/release/eomoe check            # streamed smoke test of both APIs
 ```
 

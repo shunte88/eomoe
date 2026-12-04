@@ -36,6 +36,8 @@ pub enum Command {
     Claude(ClientArgs),
     /// Launch opencode on the local Chat Completions endpoint
     Opencode(ClientArgs),
+    /// Live dashboard of a running server: requests, tokens, cache hits, decode speed, memory
+    Top(ClientArgs),
     /// List third-party components and their licenses
     About,
 }
@@ -130,12 +132,21 @@ impl ClientArgs {
 
 /// n_ctx from the server's /v1/models meta (None if it is down or doesn't say).
 fn server_ctx(base: &str, key: Option<&str>) -> Option<usize> {
-    let mut r = ureq::get(&format!("{base}/v1/models")).timeout(std::time::Duration::from_secs(3));
+    get_json(base, "/v1/models", key)?["data"][0]["meta"]["n_ctx"].as_u64().map(|n| n as usize)
+}
+
+/// GET a JSON endpoint of the server (None if it is down or the reply isn't JSON).
+pub(crate) fn get_json(base: &str, path: &str, key: Option<&str>) -> Option<serde_json::Value> {
+    let mut r = ureq::get(&format!("{base}{path}")).timeout(std::time::Duration::from_secs(3));
     if let Some(k) = key {
         r = r.set("Authorization", &format!("Bearer {k}"));
     }
-    let v: serde_json::Value = serde_json::from_str(&r.call().ok()?.into_string().ok()?).ok()?;
-    v["data"][0]["meta"]["n_ctx"].as_u64().map(|n| n as usize)
+    serde_json::from_str(&r.call().ok()?.into_string().ok()?).ok()
+}
+
+/// Live dashboard of a running server (`/api/stats`).
+pub fn top(a: &ClientArgs) -> ! {
+    crate::top::run(&a.base(), a.api_key.as_deref())
 }
 
 /// Where eomoe keeps the model, the clients and their config: $EOMOE_HOME, default
