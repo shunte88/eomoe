@@ -5,12 +5,15 @@
 //!     running the model's tokenizer.json (tests/golden/tokenize_flint.json, tools/capture_tokenize_hf.py).
 //! (b) Chat template: the GGUF's template renders as jinja2 configured like HF transformers
 //!     (tests/golden/template_flint.json, tools/capture_template_jinja.py).
+//! (c) CUDA engine vs llama.cpp's greedy oracle (tests/golden/greedy_flint.json: llama-server, GPU,
+//!     experts on the CPU; `tools/capture_greedy_gptoss.py URL flint`), and greedy_flint_long.json
+//!     (`... flint long`), 2919 tokens: the SWA layers' KV rings wrap.
 //! `systemd-run --user --scope -p MemoryMax=26G -p MemorySwapMax=0 cargo test --release --test
 //! phase21_flint -- --include-ignored --nocapture --test-threads=1`
 
 mod common;
 use common::golden;
-use eomoe::{gguf::Gguf, template::ChatTemplate, tokenizer::Tokenizer};
+use eomoe::{gguf::Gguf, gpu::GpuModel, template::ChatTemplate, tokenizer::Tokenizer};
 
 fn path() -> String {
     std::env::var("EOMOE_TEST_FLINT").unwrap_or_else(|_| format!("{}/.local/share/eomoe/models/Flint-v1.1-Q4_K_M.gguf", std::env::var("HOME").unwrap()))
@@ -44,4 +47,34 @@ fn template_matches_jinja() {
             None => assert!(got.is_err(), "template error {} expected, got {got:?}", case["error"]),
         }
     }
+}
+
+#[test]
+#[ignore = "needs the Flint 1.1 model file and a CUDA GPU"]
+fn gpu_matches_oracle() {
+    let _ = env_logger::builder().filter_level(log::LevelFilter::Info).try_init();
+    let mut m = GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
+    common::greedy_floor_gate(&mut m, "greedy_flint.json", common::FLINT_TIE, common::FLINT_FLOOR_MEAN);
+}
+
+/// Token by token: the cached-expert / CPU hybrid path, 5% over the floor as gemma4's long decode
+/// (0.3138 vs 0.3056; cache admission is timing dependent).
+#[test]
+#[ignore = "needs the Flint 1.1 model file and a CUDA GPU"]
+fn gpu_decode_matches_oracle() {
+    let m = GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
+    common::greedy_floor_gate(&mut common::Decode(m), "greedy_flint.json", common::FLINT_TIE, common::FLINT_FLOOR_MEAN * 1.05);
+}
+
+/// Past the 513 window (ring KV wraps 5x). Prefill 0.1353 vs the 0.1477 floor; token by token
+/// 0.1610 (0/32 flips, max 0.93): the decode matvecs take f32 x where the oracle (and our prefill
+/// GEMMs) quantize it, so decode sits further from the oracle here too (short: +5%), 10% allowed.
+/// Regression guard: before DOWN_PRESCALE (gpu.rs) any expert pass >= GEMM_MIN tokens late in the
+/// stack overflowed f16 to NaN.
+#[test]
+#[ignore = "needs the Flint 1.1 model file and a CUDA GPU"]
+fn gpu_long_matches_oracle() {
+    let mut m = GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
+    common::greedy_floor_gate(&mut m, "greedy_flint_long.json", common::FLINT_TIE, common::FLINT_LONG_FLOOR_MEAN);
+    common::greedy_floor_gate(&mut common::Decode(m), "greedy_flint_long.json", common::FLINT_TIE, common::FLINT_LONG_FLOOR_MEAN * 1.10);
 }

@@ -87,6 +87,16 @@ pub const GEMMA4_LONG_FLOOR_MEAN: f64 = 0.1902;
 /// 0.29 margin (18710 vs 2455) is a tie at that noise.
 pub const GEMMA4_LONG_TIE: f32 = 0.3;
 
+/// Recursive Flint 1.1 Q4_K_M (tests/golden/greedy_flint.json, 160 steps): llama.cpp's `-fa off`
+/// floor (GPU, `-ot exps=CPU`, top 200) 6/160 flips, mean |dlogprob| 0.3056. The model is chaotic
+/// at its decision points: llama.cpp flips its own top-1 at golden margins up to 1.144, and fa-off
+/// drops golden top-5 ids out of its top 100 (case 4 step 15), as eomoe does, so the tie sits
+/// above that margin.
+pub const FLINT_TIE: f32 = 1.2;
+pub const FLINT_FLOOR_MEAN: f64 = 0.3056;
+/// greedy_flint_long.json (2919-token chat, the 513 window wraps 5x): fa-off floor 0/32, mean 0.1477.
+pub const FLINT_LONG_FLOOR_MEAN: f64 = 0.1477;
+
 pub fn log_softmax(l: &[f32]) -> Vec<f32> {
     let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let lse = m + l.iter().map(|x| ((x - m) as f64).exp()).sum::<f64>().ln() as f32;

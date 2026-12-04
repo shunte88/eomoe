@@ -4,7 +4,9 @@ against a llama-server in a different backend configuration and compare it with 
 same way tests/common::greedy_floor_gate compares eomoe (top-1 vs oracle, mean |dlogprob| over the
 oracle's top 5).
 
-  python3 -I tools/capture_floor_gptoss.py [base_url] [name]   (name: gpt-oss or glm)
+  python3 -I tools/capture_floor_gptoss.py [base_url] [name]   (name: the greedy_<name>.json golden)
+
+An oracle id missing from the replay's top 200 counts at the 200th logprob (a lower bound).
 """
 import json
 import sys
@@ -25,7 +27,7 @@ fails, d, worst, steps = [], [], 0.0, 0
 for ci, case in enumerate(json.loads(GOLDEN.read_text())):
     for k, step in enumerate(case["probs"]):
         r = post("/completion", {"prompt": case["prompt_tokens"] + case["tokens"][:k], "n_predict": 1,
-                                 "temperature": 0, "top_k": 1, "n_probs": 20, "cache_prompt": True})
+                                 "temperature": 0, "top_k": 1, "n_probs": 200, "cache_prompt": True})
         mine = {e["id"]: e["logprob"] for e in r["completion_probabilities"][0]["top_logprobs"]}
         top = step["top_logprobs"]
         steps += 1

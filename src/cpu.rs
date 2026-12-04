@@ -31,6 +31,9 @@ impl CpuModel {
         if w.hp.glm.is_some() {
             return Err("GLM: use glm::CpuModel".into());
         }
+        if w.hp.pattern.is_some() {
+            return Err("Flint: CUDA engine only (gpu::GpuModel)".into());
+        }
         if w.hp.qwen35.is_some() {
             return Err("Qwen3.6: use qwen35::CpuModel".into());
         }

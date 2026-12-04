@@ -2078,9 +2078,38 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
   2. ~~`/props` + `/api/stats` endpoints.~~ Done.
   3. ~~`eomoe top` dashboard.~~ Done.
   4. ~~OpenClaw launcher.~~ Done. Hermes: needs the install approved.
-  5. Flint.
+  5. Flint: engine and gates done (below); hot box and bench next.
 
   Strata ideas to borrow: prompt-lookup drafting, q8/q4 KV, calibrate, streamed tool-call args.
+
+## Phase 21: Recursive Flint 1.1 (2026-12-04)
+
+- Flint-v1.1 Q4_K_M (40B-A2.5B, 49 layers). Layers 0-1 are a dense SiLU FFN. Every other layer uses a top-6 sigmoid MoE plus an ungated shared expert.
+- Attention:
+  - Most layers use a 513 sliding window with NeoX RoPE; a per-layer pattern makes the rest global with no RoPE.
+  - Every layer has attention sinks and Q/K RMS norm.
+- P1 (52b2778): tokenizer (the flint pre-tokenizer: three regexes applied in turn), template gates, and greedy goldens from the GPU llama-server oracle (5 prompts, plus a 2919-token chat past the window).
+- P2/P3: CUDA engine only (the CPU engine refuses Flint).
+  - Shared loader (`qwen3moe.rs` `pattern` / `sigmoid`).
+  - Windowed layers keep their KV in a ring.
+  - The model loads only if the GGUF says sigmoid gating, normalised weights and no selection bias.
+- **Gates** (`phase21_flint`, gates49 all green). Floors come from llama.cpp `-fa off` on the GPU (top 200).
+
+  | Gate | Flips | Mean | Floor |
+  |---|---|---|---|
+  | Prefill | 0/160 | 0.2985 | 0.3056 |
+  | Decode | 0/160 | 0.3138 | 0.3209 (floor ×1.05) |
+  | Long prefill (2950 tokens, window wraps 5x) | 0/32 | 0.1353 | 0.1477 |
+  | Long decode | 0/32 | 0.1610 | 0.1625 (floor ×1.10) |
+
+  - The tie margin is 1.2, above llama.cpp's own 1.144 flip margin.
+  - The decode matvecs take f32 x, while the oracle and our prefill GEMMs quantize it, so decode sits further from the oracle.
+- **Bug found by the long gate: NaN.**
+  - Late in the stack (layers 46 and 48), Flint's expert down input reaches about 1.5e5.
+  - Any expert pass of at least 16 tokens (GEMM_MIN) takes the f16-x `gemm_q4_k_ids`, which overflows to inf.
+  - attention_tc then spreads the NaN to earlier rows of the same KV tile: masked P=0 times NaN V.
+  - The fix is `DOWN_PRESCALE`: those passes scale the down input by 1/32 and the combine weight back by 32 (llama.cpp's amax rescale exists for the same reason). Other models are unchanged.
+- Throughput in the gates: prefill 466 tok/s at 2950 tokens; hybrid decode ~45-50 tok/s. llama.cpp untuned `-ot exps=CPU`: 234 / 35.2. A tuned bench (tools/bench.py) and a hot box are still to do.
 
 ## Known gaps at v0.4.0 (2026-12-03)
 

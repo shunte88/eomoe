@@ -62,6 +62,10 @@ const SPAN: usize = 8192;
 const SPAN_DENSE: usize = 768;
 /// Positions per split-K block of decode attention.
 const ATT_SPLIT: usize = 128;
+/// Flint's expert down input reaches ~1.5e5 late in the stack, past f16 (the f16-x GEMMs, per
+/// expert >= GEMM_MIN, overflow to inf). Such passes scale it by this power of two and the
+/// combine weight back (llama.cpp's amax rescale for the same reason; exact in f32).
+const DOWN_PRESCALE: f32 = 1.0 / 32.0;
 /// Logit rows per output matmul at most (all-logits calls).
 const LOGIT_ROWS: usize = 64;
 /// Logit rows per output matmul: LOGIT_ROWS, or for a dense model (whose decode is bound by the
@@ -194,6 +198,7 @@ struct Kernels {
     add_bias: CudaFunction,
     bias_ids: CudaFunction,
     moe_combine: CudaFunction,
+    scale_inplace: CudaFunction,
     ssm_conv: CudaFunction,
     l2norm_heads: CudaFunction,
     gated_delta: CudaFunction,
@@ -572,6 +577,7 @@ impl GpuModel {
             add_bias: f("add_bias")?,
             bias_ids: f("bias_ids")?,
             moe_combine: f("moe_combine")?,
+            scale_inplace: f("scale_inplace")?,
             ssm_conv: f("ssm_conv")?,
             l2norm_heads: f("l2norm_heads")?,
             gated_delta: f("gated_delta")?,
@@ -766,8 +772,9 @@ impl GpuModel {
         let (e, kvd, nq, kk) = (hp.n_embd, hp.kvd_max(), hp.n_head * hp.head_dim, hp.n_expert_used);
         let n_ctx = n_ctx.next_multiple_of(KV_PAGE);
         let is_delta: Vec<bool> = layers.iter().map(|l| matches!(l.attn, DAttn::Delta { .. })).collect();
-        // gemma4's sliding-window layers (25 of 30) KV-cache only their window: a ring each.
-        let ring_l: Vec<bool> = (0..is_delta.len()).map(|i| hp.gemma.is_some() && hp.window(i) > 0).collect();
+        // gemma4's (25 of 30) and Flint's (35 of 49) sliding-window layers KV-cache only their
+        // window: a ring each.
+        let ring_l: Vec<bool> = (0..is_delta.len()).map(|i| (hp.gemma.is_some() || hp.pattern.is_some()) && hp.window(i) > 0).collect();
         let kind = |i: usize| (is_delta[i], ring_l[i]);
         let slot: Vec<usize> = (0..is_delta.len()).map(|i| (0..i).filter(|&j| kind(j) == kind(i)).count()).collect();
         let n_kv_layers = is_delta.iter().filter(|&&d| !d).count();
@@ -1706,6 +1713,7 @@ impl GpuModel {
                 continue;
             }
             // --- MoE: experts in waves; each wave runs over every ubatch ---
+            let prescale = hp.pattern.is_some() && l.ehad.is_none(); // Flint: DOWN_PRESCALE
             let mut by_expert: Vec<Vec<(usize, f32)>> = vec![vec![]; n_expert]; // (span token, weight)
             for (ti, ts) in sels.iter().flatten().enumerate() {
                 for &(ex, wgt) in ts {
@@ -1802,6 +1810,9 @@ impl GpuModel {
                         fill[r.0] += 1;
                     }
                     let n_ex = 1 + rows.windows(2).filter(|w| w[0].1 != w[1].1).count();
+                    if prescale && rows.len() / n_ex >= GEMM_MIN {
+                        cw.iter_mut().for_each(|w| *w /= DOWN_PRESCALE);
+                    }
                     passes.push((wi, rows.len(), blob.len(), rows.len() / n_ex, (n_ex == 1).then(|| ptr[rows[0].1]), rows[0].0));
                     blob.extend(rows.iter().flat_map(|r| (r.0 as i32).to_le_bytes()));
                     blob.extend(off.iter().flat_map(|v| v.to_le_bytes()));
@@ -1884,6 +1895,10 @@ impl GpuModel {
                         }
                         ehad => {
                             launch!(self, *glu, ((r * ff).div_ceil(256) as u32, 1, 1), 256, [act, gu, ffi, ri]);
+                            if prescale && per_ex >= GEMM_MIN {
+                                let n = (r * ff) as i32;
+                                launch!(self, self.k.scale_inplace, ((r * ff).div_ceil(256) as u32, 1, 1), 256, [act, DOWN_PRESCALE, n]);
+                            }
                             if let Some((_, d)) = ehad {
                                 self.hadamard(d, ff, act, act, r);
                             }
@@ -2092,8 +2107,8 @@ impl Engine for GpuModel {
     /// The sequence's pages of every layer's K and V, page-major per (layer, K|V).
     fn kv_save(&mut self) -> Vec<u8> {
         let pages = self.seqs[self.cur].pages.clone();
-        if !self.rs.is_empty() || self.w.hp.gemma.is_some() {
-            // ponytail: no recurrent state in the image (qwen35), no per-layer K widths (gemma4)
+        if !self.rs.is_empty() || self.ring.is_some() {
+            // ponytail: no recurrent state (qwen35) or ring KV (gemma4, Flint) in the image
             return vec![];
         }
         let (kvd, nl) = (self.w.hp.kvd_max(), self.n_kv_layers);

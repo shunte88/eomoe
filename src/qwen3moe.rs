@@ -2,7 +2,9 @@
 //! (mirrors llama.cpp src/models/qwen3moe.cpp). The CUDA engine also loads gpt-oss through it
 //! (`Hparams::oai`): biases, sinks, sliding window, YaRN rope, see src/gptoss.rs; and
 //! GLM-4.7-Flash (`Hparams::glm`): MLA attention, a dense first layer, sigmoid routing with
-//! exp_probs_b and a shared expert, see src/glm.rs.
+//! exp_probs_b and a shared expert, see src/glm.rs; and Flint 1.1 (`Hparams::pattern`): per-layer
+//! sliding-window RoPE vs global NoPE attention with sinks and QK-norm, two dense leading layers,
+//! sigmoid routing without a selection bias, a shared expert (llama.cpp src/models/flint.cpp).
 
 use crate::gguf::{Gguf, TensorInfo};
 
@@ -109,6 +111,10 @@ pub struct Hparams {
     pub n_rot: usize,
     /// gemma4: per-layer attention shapes (head_dim is then the global layers'), rope, softcap.
     pub gemma: Option<Gemma>,
+    /// Flint: per layer, sliding window `swa` with RoPE (true) or global attention without (false).
+    pub pattern: Option<Vec<bool>>,
+    /// Flint: sigmoid routing with no selection bias, weights renormalised times this scale.
+    pub sigmoid: Option<f32>,
 }
 
 /// gemma-4 (llama.cpp src/models/gemma4.cpp): sliding-window layers with their own head width,
@@ -156,7 +162,10 @@ impl Hparams {
     pub fn window(&self, li: usize) -> usize {
         match &self.gemma {
             Some(g) => if g.swa[li] { g.window } else { 0 },
-            None => if li.is_multiple_of(2) { self.swa } else { 0 },
+            None => match &self.pattern {
+                Some(p) => if p[li] { self.swa } else { 0 },
+                None => if li.is_multiple_of(2) { self.swa } else { 0 },
+            },
         }
     }
     /// Layer li's rope: (base, roped dims, per-pair frequency table or None for base^(-2i/n_rot)).
@@ -164,7 +173,10 @@ impl Hparams {
         match &self.gemma {
             Some(g) if g.swa[li] => (g.base_swa, g.hd_swa, None),
             Some(g) => (self.rope_base, self.head_dim, Some(&g.freq_global)),
-            None => (self.rope_base, self.n_rot, self.rope_yarn.as_ref().map(|y| &y.0[..])),
+            None => {
+                let n_rot = if self.pattern.as_ref().is_some_and(|p| !p[li]) { 0 } else { self.n_rot };
+                (self.rope_base, n_rot, self.rope_yarn.as_ref().map(|y| &y.0[..]))
+            }
         }
     }
     /// This model's FFN activation.
@@ -276,10 +288,11 @@ pub struct Mtp {
 impl Weights {
     pub fn load(g: Gguf) -> Result<Self, String> {
         let arch = g.str("general.architecture").unwrap_or("").to_string();
-        if !["qwen3moe", "gpt-oss", "deepseek2", "qwen35moe", "qwen3next", "qwen35", "gemma4"].contains(&arch.as_str()) {
+        if !["qwen3moe", "gpt-oss", "deepseek2", "qwen35moe", "qwen3next", "qwen35", "gemma4", "flint"].contains(&arch.as_str()) {
             return Err(format!("unsupported architecture {arch:?}"));
         }
         let oai = arch == "gpt-oss";
+        let flint = arch == "flint";
         let u = |k: &str| g.u64(&format!("{arch}.{k}")).map(|v| v as usize).ok_or(format!("missing {arch}.{k}"));
         let glm = if arch == "deepseek2" {
             // ponytail: GLM-4.7-Flash only (sigmoid gating, the llama.cpp default for this shape
@@ -313,7 +326,7 @@ impl Weights {
             None => (0..n_layer).map(|i| qwen35.is_some() && (i + 1) % u("full_attention_interval").unwrap_or(4) != 0).collect(),
         };
         let is_gemma = arch == "gemma4";
-        let n_dense = if glm.is_some() { u("leading_dense_block_count").unwrap_or(0) } else { 0 };
+        let n_dense = if glm.is_some() || flint { u("leading_dense_block_count").unwrap_or(0) } else { 0 };
         let n_embd = u("embedding_length")?;
         let n_head = u("attention.head_count")?;
         let t = |n: String| g.tensor(&n).cloned().ok_or(format!("missing tensor {n}"));
@@ -342,6 +355,20 @@ impl Weights {
         } else {
             None
         };
+        let (pattern, sigmoid) = if flint {
+            // llama.cpp: SWA layers rope, the global ones don't; here both patterns coincide.
+            let bools = |k: &str| g.arr(&format!("flint.attention.{k}")).map(|a| a.iter().map(|v| matches!(v, crate::gguf::Value::Bool(true) | crate::gguf::Value::U64(1..) | crate::gguf::Value::I64(1..))).collect::<Vec<_>>());
+            let (swa, rope) = (bools("sliding_window_pattern"), bools("rope_pattern"));
+            if swa.is_none() || swa != rope || swa.as_ref().is_some_and(|p| p.len() < n_layer) {
+                return Err("flint: sliding_window_pattern and rope_pattern must match, one per layer".into());
+            }
+            if u("expert_gating_func").ok() != Some(2) || g.bool("flint.expert_weights_norm") != Some(true) || g.tensor("blk.2.exp_probs_b.bias").is_some() {
+                return Err("flint: only sigmoid gating with normalised weights and no selection bias is supported".into());
+            }
+            (swa, Some(g.f64("flint.expert_weights_scale").unwrap_or(1.0) as f32))
+        } else {
+            (None, None)
+        };
         let head_dim = glm.as_ref().map_or_else(|| u("attention.key_length").unwrap_or(n_embd / n_head), |m| m.lat + m.rope);
         let hp = Hparams {
             n_layer,
@@ -357,11 +384,13 @@ impl Weights {
             rope_base: g.f64(&format!("{arch}.rope.freq_base")).unwrap_or(10000.0) as f32,
             n_vocab: output.dims[1] as usize,
             oai,
-            swa: if oai { u("attention.sliding_window")? } else { 0 },
+            swa: if oai || flint { u("attention.sliding_window")? } else { 0 },
             rope_yarn: if oai { Some(crate::gptoss::yarn(&g)?) } else { None },
             glm,
             qwen35,
             gemma,
+            pattern,
+            sigmoid,
         };
         // Layer i; i = n_layer is qwen35's MTP block: full attention and a dense FFN.
         let layer = |i: usize| -> Result<Layer, String> {
@@ -399,7 +428,7 @@ impl Weights {
                     } else {
                         None
                     },
-                    sinks: if oai { Some(b("attn_sinks")?) } else { None },
+                    sinks: if oai || flint { Some(b("attn_sinks")?) } else { None },
                     moe: if i < n_dense || mtp {
                         None
                     } else if is_gemma {
@@ -416,7 +445,7 @@ impl Weights {
                             up: b(&format!("ffn_up{x}"))?,
                             down: b(&format!("ffn_down{x}"))?,
                             sel_bias: if is_glm { Some(bias("exp_probs_b")?) } else { None },
-                            shared: if is_glm || (is_q35 && !dense) { Some([b("ffn_gate_shexp")?, b("ffn_up_shexp")?, b("ffn_down_shexp")?]) } else { None },
+                            shared: if is_glm || flint || (is_q35 && !dense) { Some([b("ffn_gate_shexp")?, b("ffn_up_shexp")?, b("ffn_down_shexp")?]) } else { None },
                             shared_gate: if is_q35 && !dense { Some(b("ffn_gate_inp_shexp")?) } else { None },
                         })
                     },
@@ -487,6 +516,7 @@ impl Weights {
         let (n, k) = (self.hp.n_expert, self.hp.n_expert_used);
         match (&self.hp.glm, self.layers[li].moe.as_ref().and_then(|m| m.sel_bias.as_ref())) {
             (Some(glm), Some(b)) => route_sigmoid(logits, self.g.f32s(b), k, glm.w_scale),
+            _ if self.hp.sigmoid.is_some() => route_sigmoid(logits, &vec![0.0; n], k, self.hp.sigmoid.unwrap_or(1.0)),
             _ if self.hp.oai => route_oai(logits, n, k),
             _ => {
                 let mut r = route(logits, n, k);
