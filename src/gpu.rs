@@ -943,7 +943,7 @@ impl GpuModel {
             log::warn!("gpu: expert cache capped at {} MiB of free VRAM (asked {cache_mib})", budget >> 20);
         }
         if free.saturating_sub(budget) < VRAM_RESERVE {
-            log::warn!("gpu: --cache-mib leaves {} MiB of VRAM free, under the {} MiB desktop headroom", (free - budget) >> 20, VRAM_RESERVE >> 20);
+            log::warn!("gpu: the expert cache leaves {} MiB of VRAM free, under the {} MiB desktop headroom", (free - budget) >> 20, VRAM_RESERVE >> 20);
         }
         let frac = (budget as f64 / host_bytes as f64).min(1.0);
         let cap: Vec<usize> = (0..layouts.len()).map(|gi| group_of.iter().filter(|&&x| x == gi).count() * hp.n_expert).collect();
@@ -957,6 +957,15 @@ impl GpuModel {
             .min_by(|&a, &b| (n_slots[a] as f64 / cap[a] as f64).total_cmp(&(n_slots[b] as f64 / cap[b] as f64)))
         {
             n_slots[gi] += 1;
+        }
+        // The floor above can exceed what is free (a long context's KV took it): fail here, not as a
+        // CUDA out-of-memory part way through allocating the banks.
+        if used(&n_slots) > free.saturating_sub(VRAM_FLOOR) {
+            return Err(format!(
+                "gpu: not enough VRAM: {} MiB free after the weights and KV (n_ctx {n_ctx}, {kvt:?} KV), the expert cache needs at least {} MiB. Lower --ctx-size or --parallel, or use --kv-type q8_0 / q4_0.",
+                free >> 20,
+                (used(&n_slots) + VRAM_FLOOR) >> 20
+            ));
         }
         let mut groups = vec![];
         for (lay, &n) in layouts.iter().zip(&n_slots) {

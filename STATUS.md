@@ -2189,7 +2189,7 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
   | q4_0 | 4923 MiB | 71.1 / 75.8 | 4057 MiB | 62.8 / 70.0 |
 
   - The q8 code output is byte-identical to f16 at 32K.
-  - f16 at 64K on Coder-30B fails at startup with CUDA out of memory, after warning that 155 MiB is left. f16 sizing is unchanged by this work. A startup check would fail more clearly (backlog).
+  - f16 at 64K on Coder-30B fails at startup with CUDA out of memory, after warning that 155 MiB is left. f16 sizing is unchanged by this work. Since 2026-12-05 sizing fails at startup instead: `gpu: not enough VRAM: 155 MiB free after the weights and KV (n_ctx 65536, F16 KV), the expert cache needs at least 825 MiB. Lower --ctx-size or --parallel, or use --kv-type q8_0 / q4_0.`
 - nvidia-smi currently reports "Driver/library version mismatch" (the driver was updated without a reboot). CUDA itself still works.
 
 ## Strata idea 3: calibrate (2026-12-05, skipped)
@@ -2234,6 +2234,22 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
   - `split.partial()` re-parses the held call each token: O(n²) in the call's length. At a 10 KB argument that is microseconds against a ~15 ms decode step.
   - `att[kvt as usize]` relies on the enum's order.
   - The five `gpu_q8_kv_matches_oracle` copies could share a helper in `common`.
+
+## Phase 22: Qwen4-35B-A3B (2026-12-05, in progress)
+Released 2026-12-03, llama.cpp arch `qwen4exp`. Spec: docs/research/qwen4-arch.md (cites llama.cpp db7654f).
+It is the qwen35moe skeleton (40 layers, DeltaNet 3:1 with gated attention, 256 experts top-8 plus a shared expert) with four additions:
+- hyper-connections (4 residual copies);
+- an indexer that selects blocks of compressed KV (QSA);
+- a 3-gram engram at layer 1 (PLE, an 11.5 GB IQ4_NL table held in host memory);
+- an MTP head in a separate GGUF.
+
+The pinned oracle e6443bd predates `model: qwen4` (74e7f44). Its oracle is a second worktree, ~/.local/share/eomoe/oracle/llama.cpp-qwen4 at db7654f, built the same way. Model: ggml-org Q4_K_M, 3 shards (30.6 GiB), plus mtp Q8_0.
+
+Plan:
+- P1: tokenizer and template. Pre `qwen4` is qwen35 with ignore_merges. HF goldens come from tokenizer-compat/tokenizer.json, because the main tokenizer is tiktoken plus remote code. Gate: tests/phase22_qwen4.rs.
+- P2: dense engine. HC mix and combine, PLE (hash, IQ4_NL, gate, dilated conv), and the DeltaNet sigmoid gate. Attention stays dense while the pooled keys are kept: this is exact for p+1 <= 2051. Gate: greedy goldens from the db7654f GPU llama-server with `-ctk` set to eomoe's KV type.
+- P3: QSA block selection past 2051 tokens. Tie-breaking in ggml_top_k is unknown, so the long gate needs a tolerance.
+- P4: MTP (8192-wide hnorm, eh_proj per copy, a QSA layer of its own).
 
 ## Known gaps at v0.4.0 (2026-12-03)
 
