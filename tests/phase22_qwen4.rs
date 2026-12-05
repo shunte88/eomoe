@@ -61,6 +61,17 @@ fn cpu_reference_matches_oracle() {
     common::greedy_floor_gate(&mut m, "greedy_qwen4.json", common::QWEN4_TIE, common::QWEN4_FLOOR_MEAN * 1.1);
 }
 
+/// (c) past the QSA limit: greedy_qwen4_long.json (3258 tokens), where each query sees its top 512
+/// indexer-picked blocks of 4 plus the incomplete tail. 1/32 flips (step 1, a flip llama.cpp's
+/// floor run makes too), mean 0.2532 under the floor itself (0.2619), so the bound is 1.0x: dense
+/// attention here (mutation) scores 0.2788, max 3.02 (QSA 2.15), and must fail.
+#[test]
+#[ignore = "needs the Qwen4-35B-A3B model files (CPU, ~10 minutes)"]
+fn cpu_long_matches_oracle() {
+    let mut m = qwen35::CpuModel::new(Gguf::open(path()).unwrap()).unwrap();
+    common::greedy_floor_gate(&mut m, "greedy_qwen4_long.json", common::QWEN4_LONG_TIE, common::QWEN4_LONG_FLOOR_MEAN);
+}
+
 /// (d) GPU engine (prefill, then token-by-token decode) vs the same oracle: 0/109 flips, mean 0.5185
 /// (prefill) / 0.4846 (decode). 1.25x the floor: past ~100 tokens near-tied expert routes flip
 /// with summation order (any GEMM kernel choice moved prefill between 0.49 and 0.56); (e) is the

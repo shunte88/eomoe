@@ -18,7 +18,8 @@
 //!   replaces output_norm;
 //! - a 3-gram engram (PLE) added to the streams before layer 1;
 //! - sigmoid(z) instead of silu(z) on the DeltaNet output, and merged qkv|z, beta|alpha tensors;
-//! - an indexer that sparsifies attention past 2051 tokens (not modelled: dense is exact below).
+//! - QSA on the attention layers: an indexer scores 4-position blocks by a pooled key, and past
+//!   2051 tokens each query sees only its top 512 blocks plus the incomplete tail (dense below).
 
 use crate::cpu::rmsnorm;
 use crate::gguf::{Gguf, TensorInfo, Value};
@@ -53,6 +54,15 @@ struct Attn {
     q_norm: TensorInfo,
     k_norm: TensorInfo,
     wo: TensorInfo,
+    idx: Option<Idx>,
+}
+
+/// QSA indexer projections (qwen4exp full-attention layers).
+struct Idx {
+    q: TensorInfo,
+    k: TensorInfo,
+    q_norm: TensorInfo,
+    k_norm: TensorInfo,
 }
 
 enum Norm1 {
@@ -156,6 +166,9 @@ struct State {
     v: Vec<f32>,
     /// PLE conv input history, (kernel - 1) * ngram rows of 4e.
     ple: Vec<f32>,
+    /// QSA: f16-rounded raw indexer keys per position, pooled keys per complete block.
+    kraw: Vec<f32>,
+    kpool: Vec<f32>,
 }
 
 pub struct CpuModel {
@@ -185,6 +198,11 @@ pub struct CpuModel {
     rope_base: f32,
     state: Vec<State>,
     n_past: usize,
+    /// QSA: indexer heads x width, block size, blocks kept per query.
+    idx_heads: usize,
+    idx_dim: usize,
+    kpool: usize,
+    idx_top: usize,
 }
 
 impl CpuModel {
@@ -257,7 +275,19 @@ impl CpuModel {
                             out: w("ssm_out")?,
                         }))
                     } else {
-                        Mixer::Attn(Box::new(Attn { q: w("attn_q")?, k: w("attn_k")?, v: w("attn_v")?, q_norm: w("attn_q_norm")?, k_norm: w("attn_k_norm")?, wo: w("attn_output")? }))
+                        Mixer::Attn(Box::new(Attn {
+                            q: w("attn_q")?,
+                            k: w("attn_k")?,
+                            v: w("attn_v")?,
+                            q_norm: w("attn_q_norm")?,
+                            k_norm: w("attn_k_norm")?,
+                            wo: w("attn_output")?,
+                            idx: if qwen4 {
+                                Some(Idx { q: w("indexer.q_proj")?, k: w("indexer.k_proj")?, q_norm: w("indexer.q_norm")?, k_norm: w("indexer.k_norm")? })
+                            } else {
+                                None
+                            },
+                        }))
                     },
                     router: w("ffn_gate_inp")?,
                     gate: w("ffn_gate_exps")?,
@@ -268,7 +298,21 @@ impl CpuModel {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        // QSA: every attention layer shares one compress ratio (the block size), top_k cells.
+        let (idx_heads, idx_dim, kpool, idx_top) = if qwen4 {
+            let kpool = u64s("attention.compress_ratios")?.into_iter().max().unwrap_or(0) as usize;
+            if kpool < 2 {
+                return Err(format!("qwen4exp: compress ratio {kpool}"));
+            }
+            (u("attention.indexer.head_count")?, u("attention.indexer.key_length")?, kpool, u("attention.indexer.top_k")? / kpool)
+        } else {
+            (0, 0, 1, usize::MAX)
+        };
         Ok(Self {
+            idx_heads,
+            idx_dim,
+            kpool,
+            idx_top,
             tok_embd: t("token_embd.weight")?,
             head: if qwen4 { Norm1::Hc(Hc { norm: t("output_hc_norm.weight")?, down: t("output_hc_down.weight")?, up: t("output_hc_up.weight")? }) } else { Norm1::Rms(t("output_norm.weight")?) },
             sigmoid_gate: qwen4,
@@ -536,6 +580,7 @@ impl CpuModel {
                 self.rope(kr, pos);
             }
         }
+        let sel = at.idx.as_ref().map(|ix| self.qsa(ix, st, h));
         let f16 = |x: &f32| half::f16::from_f32(*x).to_f32();
         st.k.extend(k.iter().map(f16));
         st.v.extend(v.iter().map(f16));
@@ -549,6 +594,9 @@ impl CpuModel {
             let q = &qg[(ti * nh + hi) * 2 * hd..][..2 * hd];
             let kv = hi / grp;
             let mut sc: Vec<f32> = (0..=n_past + ti).map(|p| dot(&q[..hd], &kc[(p * nkv + kv) * hd..][..hd]) * scale).collect();
+            if let Some(Some(vis)) = sel.as_ref().map(|s| &s[ti]) {
+                sc.iter_mut().zip(vis).filter(|(_, v)| !**v).for_each(|(s, _)| *s = f32::NEG_INFINITY);
+            }
             let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             let mut sum = 0f32;
             for s in &mut sc {
@@ -561,6 +609,52 @@ impl CpuModel {
             out.iter_mut().zip(&q[hd..]).for_each(|(o, gt)| *o /= 1.0 + (-gt).exp());
         });
         self.mm_all(&at.wo, &att)
+    }
+}
+
+impl CpuModel {
+    /// QSA selection (docs/research/qwen4-arch.md 1.9) for the tokens of h: appends their raw
+    /// indexer keys and the newly completed blocks' pooled keys to st, then per token the visible
+    /// positions, or None while every complete block fits in the top idx_top (dense).
+    fn qsa(&self, ix: &Idx, st: &mut State, h: &[f32]) -> Vec<Option<Vec<bool>>> {
+        let (g, d, kp) = (&self.g, self.idx_dim, self.kpool);
+        let t_n = h.len() / self.n_embd;
+        let f16 = |x: f32| half::f16::from_f32(x).to_f32();
+        st.kraw.extend(self.mm_all(&ix.k, h).into_iter().map(f16));
+        // Pooled key of block b: rmsnorm(mean of its raw keys) * k_norm, roped at b's first position.
+        while (st.kpool.len() / d + 1) * kp <= self.n_past + t_n {
+            let b = st.kpool.len() / d;
+            let mut m: Vec<f32> = (0..d).map(|i| (0..kp).map(|j| st.kraw[(b * kp + j) * d + i]).sum::<f32>() / kp as f32).collect();
+            rmsnorm(&mut m, g.f32s(&ix.k_norm), self.eps);
+            self.rope(&mut m, b * kp);
+            st.kpool.extend(m.into_iter().map(f16));
+        }
+        let mut q = self.mm_all(&ix.q, h);
+        for (r, qh) in q.chunks_exact_mut(d).enumerate() {
+            rmsnorm(qh, g.f32s(&ix.q_norm), self.eps);
+            self.rope(qh, self.n_past + r / self.idx_heads);
+        }
+        let (kpool, scale) = (&st.kpool, 1.0 / (d as f32).sqrt());
+        (0..t_n)
+            .into_par_iter()
+            .map(|ti| {
+                let p = self.n_past + ti;
+                let nc = (p + 1) / kp;
+                if nc <= self.idx_top {
+                    return None;
+                }
+                let qt = &q[ti * self.idx_heads * d..][..self.idx_heads * d];
+                let score: Vec<f32> = (0..nc)
+                    .map(|b| qt.chunks_exact(d).map(|qh| dot(qh, &kpool[b * d..][..d]).max(0.0) * scale).sum())
+                    .collect();
+                let mut ids: Vec<usize> = (0..nc).collect();
+                ids.select_nth_unstable_by(self.idx_top - 1, |a, b| score[*b].total_cmp(&score[*a]));
+                let mut vis = vec![false; p + 1];
+                ids[..self.idx_top].iter().for_each(|&b| vis[b * kp..][..kp].fill(true));
+                vis[nc * kp..].fill(true);
+                Some(vis)
+            })
+            .collect()
     }
 }
 

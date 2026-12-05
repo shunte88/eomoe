@@ -2276,7 +2276,11 @@ Plan:
     - This is also the backlog's "MoE long-prefill nondeterminism". It depends on cache state because cache state decides how the rows split into passes; Qwen3.6 shows it too, at 0.02-0.04.
     - The attention bug above moved (d) only from about 0.50 to 0.54, which is why (e) exists.
   - Speed in the gate: prefill up to 209 tok/s (343 tokens), decode ~37 tok/s with a 1000 MiB cache. Not benched against llama.cpp yet.
-- P4: QSA block selection past 2051 tokens. Tie-breaking in ggml_top_k is unknown, so the long gate needs a tolerance.
+- P4: QSA block selection past 2051 tokens.
+  - Floor on greedy_qwen4_long.json (3258-token prompt, 32 steps), llama.cpp `-fa off` vs its own oracle: 2/32 flips (steps 1 and 14, oracle margins 0.43 and 0.55), top-5 set differs on 7, mean 0.2619, max 1.12. `QWEN4_LONG_TIE` = 0.6 from those margins.
+  - (a, done) CPU reference (`CpuModel::qsa`): f16-rounded raw indexer keys per position; a pooled key per completed block of 4 (rmsnorm of the mean, k_norm, rope at the block's first position, f16); indexer q per head (rmsnorm, q_norm, rope). Score = sum over the 4 heads of relu(q . k) / sqrt(128). Past 512 complete blocks, a query sees its top 512 plus the incomplete tail.
+    - Result: 0/32 counted flips (step 1 flips, the same step llama.cpp's own floor run flips), mean 0.2532, under the floor itself, so the gate is 1.0x. Mutation (dense attention): 0.2788 > 0.2619, red; at 1.1x it would have passed, so this long case separates QSA from dense only by ~10%. 250 s on the CPU.
+  - (b) GPU: indexer keys and pooled keys in a per-layer cache, a score + top-512 kernel, and the attention kernels take a block list.
 - P5: MTP (8192-wide hnorm, eh_proj per copy, its own QSA layer).
 
 ## Known gaps at v0.4.0 (2026-12-03)

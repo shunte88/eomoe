@@ -60,6 +60,11 @@ pub const QWEN36_FLOOR_MEAN: f64 = 0.1453;
 /// top-1 flips, top-5 set differs on 53 steps, mean |dlogprob| 0.4531, max 4.18: a noisy model.
 pub const QWEN4_TIE: f32 = 0.1;
 pub const QWEN4_FLOOR_MEAN: f64 = 0.4531;
+/// greedy_qwen4_long.json (3258-token prompt, past QSA's 2051-token dense limit): the same `-fa off`
+/// floor is 2/32 top-1 flips (steps 1 and 14, oracle margins 0.43 and 0.55, so ties up to 0.6),
+/// top-5 set differs on 7 steps, mean 0.2619, max 1.12.
+pub const QWEN4_LONG_TIE: f32 = 0.6;
+pub const QWEN4_LONG_FLOOR_MEAN: f64 = 0.2619;
 
 /// Qwen3-Coder-Next (tests/golden/greedy_coder-next.json, 110 steps): llama.cpp's `-fa off` backend
 /// floor (GPU, `-cmoe -nr`) 0/110 flips, top-5 set differs on 27 steps, mean |dlogprob| 0.2137.
