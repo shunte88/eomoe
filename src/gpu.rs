@@ -344,6 +344,8 @@ struct DLayer {
 }
 
 /// qwen4exp's QSA on the device (kernels/eomoe.cu qsa_*).
+// ponytail: the indexer cache stays f16 under --kv-type q8_0/q4_0, where llama.cpp rounds its keys
+// to the K type, so block picks can differ from llama.cpp's there; round in qsa_store if that shows.
 struct DQsa {
     p: crate::qwen3moe::Qsa,
     /// Per attention layer: n_ctx slots of [raw key | pooled key] (dim f16 each), KV slot addressed.
@@ -987,8 +989,12 @@ impl GpuModel {
         let pt = alloc(MAX_SEQ * (n_ctx / KV_PAGE) * 4)?;
         let qsa_p = hp.qsa;
         if let Some(q) = qsa_p {
-            if q.kpool != 4 || q.dim > 1024 || q.dim % 32 != 0 {
+            if q.kpool != 4 || q.dim > 1024 || q.dim % 32 != 0 || hp.n_rot > q.dim {
                 return Err(format!("qwen4exp: QSA block {} / indexer width {} unsupported (kernels: QSA_KP 4)", q.kpool, q.dim));
+            }
+            // The QSA mask only reaches attention_tc / attention_dec (see forward_span).
+            if !matches!(hp.head_dim, 64 | 128 | 256) || hp.n_head / hp.n_head_kv > 8 {
+                return Err("qwen4exp: QSA needs head_dim 64/128/256 and GQA <= 8".into());
             }
         }
         let ebytes = |l: &crate::qwen3moe::Layer| w.expert(l, 0).iter().map(|b| b.len()).sum::<usize>();

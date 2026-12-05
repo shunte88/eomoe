@@ -555,6 +555,28 @@ impl StopMatcher {
     }
 }
 
+/// chat_template_kwargs plus the OpenAI reasoning effort (`reasoning_effort`, Responses'
+/// `reasoning.effort`) as llama-server passes it: "none"/"off" also sets enable_thinking=false,
+/// and "none" is dropped (templates with an "off" level, Qwen4, keep it).
+// ponytail: llama.cpp drops "off" too for templates without that level (it probes them); add
+// when a template rejects "off".
+fn template_kwargs(b: &Value) -> Value {
+    let mut kw = b["chat_template_kwargs"].clone();
+    let effort = b["reasoning_effort"].as_str().or(b["reasoning"]["effort"].as_str());
+    if let Some(e) = effort.filter(|e| !e.is_empty()) {
+        if kw.is_null() {
+            kw = json!({});
+        }
+        if matches!(e, "none" | "off") {
+            kw["enable_thinking"] = json!(false);
+        }
+        if e != "none" {
+            kw["reasoning_effort"] = json!(e);
+        }
+    }
+    kw
+}
+
 fn sampling(body: &Value) -> Sampling {
     let d = Sampling::default();
     let f = |k: &str, v: f32| body[k].as_f64().map_or(v, |x| x as f32);
@@ -660,7 +682,7 @@ fn anthropic_to_chat(b: &Value) -> Result<Chat, ApiError> {
         max_tokens: b["max_tokens"].as_u64().unwrap_or(4096) as usize,
         sampling: sampling(b),
         stop: b["stop_sequences"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_owned)).collect(),
-        kwargs: b["chat_template_kwargs"].clone(),
+        kwargs: template_kwargs(b),
     })
 }
 
@@ -743,7 +765,7 @@ fn responses_to_chat(b: &Value) -> Result<Chat, ApiError> {
         max_tokens: b["max_output_tokens"].as_u64().map_or(usize::MAX, |n| n as usize),
         sampling: sampling(b),
         stop: vec![],
-        kwargs: b["chat_template_kwargs"].clone(),
+        kwargs: template_kwargs(b),
     })
 }
 
@@ -772,7 +794,7 @@ fn raw_chat(b: &Value) -> Chat {
         max_tokens: max.filter(|&n| n >= 0).map_or(usize::MAX, |n| n as usize),
         sampling: sampling(b),
         stop,
-        kwargs: b["chat_template_kwargs"].clone(),
+        kwargs: template_kwargs(b),
     }
 }
 
@@ -1504,6 +1526,14 @@ pub async fn serve(app: Arc<App>, host: &str, port: u16, keys: Vec<String>, tls:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_effort_reaches_the_template() {
+        assert_eq!(template_kwargs(&json!({})), Value::Null);
+        assert_eq!(template_kwargs(&json!({"reasoning_effort": "low"})), json!({"reasoning_effort": "low"}));
+        assert_eq!(template_kwargs(&json!({"reasoning": {"effort": "off"}})), json!({"enable_thinking": false, "reasoning_effort": "off"}));
+        assert_eq!(template_kwargs(&json!({"reasoning_effort": "none", "chat_template_kwargs": {"x": 1}})), json!({"x": 1, "enable_thinking": false}));
+    }
 
     #[test]
     fn stop_matcher_cuts_at_stop_and_holds_partials() {

@@ -144,7 +144,11 @@ impl Qsa {
         if kpool < 2 {
             return Err(format!("qwen4exp: compress ratio {kpool}"));
         }
-        Ok(Self { heads: u("attention.indexer.head_count")?, dim: u("attention.indexer.key_length")?, kpool, top: u("attention.indexer.top_k")? / kpool })
+        let top_k = u("attention.indexer.top_k")?;
+        if top_k < kpool || top_k % kpool != 0 {
+            return Err(format!("qwen4exp: indexer top_k {top_k} not a multiple of the compress ratio {kpool}"));
+        }
+        Ok(Self { heads: u("attention.indexer.head_count")?, dim: u("attention.indexer.key_length")?, kpool, top: top_k / kpool })
     }
 }
 

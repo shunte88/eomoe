@@ -645,7 +645,8 @@ impl CpuModel {
                     .map(|b| qt.chunks_exact(d).map(|qh| dot(qh, &kpool[b * d..][..d]).max(0.0) * scale).sum())
                     .collect();
                 let mut ids: Vec<usize> = (0..nc).collect();
-                ids.select_nth_unstable_by(self.idx_top - 1, |a, b| score[*b].total_cmp(&score[*a]));
+                // Ties to the lowest block, as qsa_select on the GPU (relu makes zero ties common).
+                ids.select_nth_unstable_by(self.idx_top - 1, |a, b| score[*b].total_cmp(&score[*a]).then(a.cmp(b)));
                 let mut vis = vec![false; p + 1];
                 ids[..self.idx_top].iter().for_each(|&b| vis[b * kp..][..kp].fill(true));
                 vis[nc * kp..].fill(true);

@@ -220,6 +220,10 @@ pub fn install() -> Result<(), String> {
     let hermes = h.join("clients").join(HERMES_SRC);
     if !hermes.join(".venv/bin/hermes").exists() {
         // Its PyPI package is stale and a plain pip install hits its own pin conflicts: the lockfile works.
+        // A clone without its lockfile was interrupted: start it over.
+        if !hermes.join("uv.lock").exists() {
+            std::fs::remove_dir_all(&hermes).ok();
+        }
         let ok = (hermes.exists() || Proc::new("git").args(["clone", "--quiet", "--depth", "1", "--branch", HERMES_TAG, "https://github.com/NousResearch/hermes-agent"]).arg(&hermes).status().is_ok_and(|s| s.success()))
             && Proc::new("uv").args(["sync", "--frozen", "--quiet"]).current_dir(&hermes).status().is_ok_and(|s| s.success());
         if !ok {
@@ -385,7 +389,8 @@ pub fn openclaw(a: &ClientArgs) -> Result<(), String> {
     let path = dir.join("openclaw.json");
     let user = match std::fs::read_to_string(&path) {
         Ok(t) => serde_json::from_str(&t).map_err(|e| format!("{}: {e} (eomoe rewrites this file and reads plain JSON only)", path.display()))?,
-        Err(_) => serde_json::Value::Null,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let cfg = openclaw_config(user, &a.base(), a.api_key.as_deref(), a.ctx());
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -418,7 +423,8 @@ pub fn hermes(a: &ClientArgs) -> Result<(), String> {
     let path = dir.join("config.yaml");
     let user = match std::fs::read_to_string(&path) {
         Ok(t) => serde_yaml::from_str(&t).map_err(|e| format!("{}: {e}", path.display()))?,
-        Err(_) => serde_yaml::Value::Null,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_yaml::Value::Null,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // Private: it can hold the API key.

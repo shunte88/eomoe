@@ -117,7 +117,8 @@ pub struct ThinkSplit {
     calls: Splitter,
 }
 
-const THINK_END: [&str; 1] = ["</think>"];
+/// A tool call ends reasoning too (llama.cpp's qwen4 and auto parsers) and stays in the output.
+const THINK_END: [&str; 2] = ["</think>", "<tool_call>"];
 const GEMMA_THINK: &str = "<|channel>thought";
 /// The tool call ends gemma4's reasoning and stays in the output.
 const GEMMA_THINK_END: [&str; 2] = ["<channel|>", "<|tool_call>"];
@@ -151,7 +152,7 @@ impl ThinkSplit {
         h.push_str(delta);
         let ends: &[&str] = if gemma { &GEMMA_THINK_END } else { &THINK_END };
         if let Some((p, m)) = ends.iter().filter_map(|m| h.find(m).map(|p| (p, *m))).min_by_key(|x| x.0) {
-            let cut = if m == GEMMA_THINK_END[1] { p } else { p + m.len() };
+            let cut = if m == GEMMA_THINK_END[1] || m == THINK_END[1] { p } else { p + m.len() };
             let (r, rest) = (h[..p].to_owned(), h[cut..].to_owned());
             self.think = None;
             return (r, self.calls.push(&rest));
@@ -482,6 +483,13 @@ mod tests {
         let (r2, rest, calls) = g.finish(&tools());
         assert_eq!((r.as_str(), c.as_str(), r2.as_str(), rest.as_str()), ("Check.\n", "", "", ""));
         assert_eq!(calls, vec![ToolCall { name: "shell".into(), arguments: r#"{"command":["ls"]}"#.into() }]);
+        // Qwen4: a tool call ends reasoning without </think>.
+        let mut g = ThinkSplit::new(true, true, Dialect::Qwen);
+        let (r, c) = g.push("Check.<tool_ca");
+        assert_eq!((r.as_str(), c.as_str()), ("Check.", ""));
+        let (r, _) = g.push("ll>\n<function=shell>\n</function>\n</tool_call>");
+        let (_, _, calls) = g.finish(&tools());
+        assert_eq!((r.as_str(), calls), ("", vec![ToolCall { name: "shell".into(), arguments: "{}".into() }]));
     }
     #[test]
     fn gemma_streams_thought_channel_then_calls() {

@@ -2235,7 +2235,7 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
   - `att[kvt as usize]` relies on the enum's order.
   - The five `gpu_q8_kv_matches_oracle` copies could share a helper in `common`.
 
-## Phase 22: Qwen4-35B-A3B (2026-12-05, in progress)
+## Phase 22: Qwen4-35B-A3B (2026-12-05)
 Released 2026-12-03, llama.cpp arch `qwen4exp`. Spec: docs/research/qwen4-arch.md (cites llama.cpp db7654f).
 It is the qwen35moe skeleton (40 layers, DeltaNet 3:1 with gated attention, 256 experts top-8 plus a shared expert) with four additions:
 - hyper-connections (4 residual copies);
@@ -2295,6 +2295,13 @@ Plan:
   - Evidence it does not pay on this box (2026-12-05): the llama.cpp fork with `-md mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-mtp` (otherwise the best config) decodes 32.0 tok/s vs 33.4 without. Draft acceptance is ~48% (2.4 tokens per verify).
   - With experts on the CPU, verifying 3 drafts touches ~3x the distinct experts, which eats the saving.
   - Revisit if the expert cache holds most of a step's experts (more VRAM, or a smaller quant).
+- Pre-release review (513ca25..HEAD, standards + spec), fixed:
+  - Serving: `<tool_call>` now ends Qwen reasoning (as llama.cpp's qwen4 parser), so a call made before `</think>` is parsed rather than swallowed.
+  - `reasoning_effort` (and Responses' `reasoning.effort`) reaches the template: "none"/"off" also set enable_thinking=false; "none" is dropped.
+  - CPU QSA top-k breaks ties to the lowest block, as `qsa_select` (it was arbitrary).
+  - Load-time checks: top_k a multiple of kpool, indexer rope width, head_dim / GQA the QSA attention kernels take (was a mid-request assert).
+  - Launchers: only a missing client config counts as empty (other read errors no longer overwrite it); an interrupted Hermes clone is re-cloned.
+  - Left: the indexer cache stays f16 under q8/q4 KV (llama.cpp rounds to the K type; `ponytail:` in gpu.rs); fold_system still merges system turns, which the Qwen4 template would accept separately; no PLE table bounds check at load (malformed GGUF only).
 
 ## Known gaps at v0.4.0 (2026-12-03)
 
