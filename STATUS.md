@@ -2203,10 +2203,23 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
   - Anthropic: `content_block_start` tool_use, then `input_json_delta`.
   - Responses: `output_item.added`, then `function_call_arguments.delta`.
   - Chat Completions: `tool_calls` deltas with `index`.
-  - Harmony (gpt-oss) still sends each call whole, when it ends.
+  - Only Qwen-style `<function=...>` calls stream. Harmony (gpt-oss), GLM `<arg_key>`, gemma4 and Qwen's JSON `<tool_call>{...}` form still send each call whole, when it ends.
 - **Invariant:** every partial is a prefix of the next partial and of the final call. The unit test `partial_calls_are_prefixes_of_the_final_calls` feeds three outputs one character at a time. A string streams up to the next `<parameter=`; numbers and objects stream only once they are complete.
 - **Gates:** the phase5 API shapes match the oracle on all three APIs.
 - **phase5 Coder chat_tool:** this case failed with text before the tool call. The cause is the known expert-cache near-tie: it also fails at b0ca0c9, before lookup drafting, and it fails with f16 KV. 2500 and 3000 MiB tip it; the pin is now `--cache-mib 3500`.
+
+## v0.5.0 (2026-12-05)
+
+- Pre-release review (two-axis since v0.4.0):
+  - `eomoe install` now installs the clients when any of the four is missing (it used to check only codex/claude, so an upgrade never got opencode/openclaw).
+  - Launchers say so when they can't read the server's context, instead of silently assuming 32768.
+  - Two misplaced doc comments (`check_key`, `LOOKUP_DRAFTS`) fixed.
+  - README: q8 accuracy is "within 1.2x of the f16 floor", not "same". Lookup drafting runs only while a single reply is decoding.
+  - STATUS: only Qwen-style `<function=>` calls stream.
+- Deferred:
+  - `split.partial()` re-parses the held call each token: O(n²) in the call's length. At a 10 KB argument that is microseconds against a ~15 ms decode step.
+  - `att[kvt as usize]` relies on the enum's order.
+  - The five `gpu_q8_kv_matches_oracle` copies could share a helper in `common`.
 
 ## Known gaps at v0.4.0 (2026-12-03)
 

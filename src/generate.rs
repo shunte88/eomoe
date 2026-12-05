@@ -68,7 +68,6 @@ pub struct Request {
 
 /// Draft tokens per speculative step (llama.cpp's draft-mtp default n_max).
 const SPEC_DRAFTS: usize = 3;
-/// Prompt lookup matches this many trailing tokens (the sampled one and the n - 1 before it).
 /// Prompt-lookup drafts per step: a code rewrite (2443 tokens on Coder-30B) decodes 37.4 -> 66.0
 /// tok/s, prose (few 4-gram repeats) is unchanged; both byte-identical to lookup off.
 pub const LOOKUP_DRAFTS: usize = 7;

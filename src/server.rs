@@ -1404,8 +1404,6 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
     }))
 }
 
-/// llama-server's `middleware_validate_api_key`: with keys set, every path but the health checks
-/// and the page at `/` needs one, as `Authorization: [Bearer ]KEY` or else `X-Api-Key: KEY`.
 /// Server state for `eomoe top`; answered off the model thread, so it responds mid-generation.
 async fn stats(State(app): State<Arc<App>>) -> Json<Value> {
     let l = app.stats.log.lock().unwrap();
@@ -1431,6 +1429,8 @@ async fn props(State(app): State<Arc<App>>) -> Json<Value> {
     Json(json!({"default_generation_settings": {"n_ctx": app.n_ctx}, "total_slots": app.n_seq, "model_alias": app.alias, "build_info": concat!("eomoe v", env!("CARGO_PKG_VERSION"))}))
 }
 
+/// llama-server's `middleware_validate_api_key`: with keys set, every path but the health checks
+/// and the page at `/` needs one, as `Authorization: [Bearer ]KEY` or else `X-Api-Key: KEY`.
 async fn check_key(State(keys): State<Arc<Vec<String>>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let ok = {
         let open = keys.is_empty() || matches!(req.uri().path(), "/health" | "/v1/health" | "/") || req.method() == axum::http::Method::OPTIONS;

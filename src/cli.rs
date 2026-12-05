@@ -131,7 +131,11 @@ impl ClientArgs {
 
     /// --ctx-size, else the running server's n_ctx, else the serve default.
     fn ctx(&self) -> usize {
-        self.ctx_size.or_else(|| server_ctx(&self.base(), self.api_key.as_deref())).unwrap_or(crate::config::DEFAULT_CTX)
+        self.ctx_size.or_else(|| server_ctx(&self.base(), self.api_key.as_deref())).unwrap_or_else(|| {
+            let d = crate::config::DEFAULT_CTX;
+            eprintln!("eomoe: couldn't read the context size from {} (not up, or wrong --api-key); assuming {d}. Pass --ctx-size to set it.", self.base());
+            d
+        })
     }
 }
 
@@ -204,7 +208,7 @@ pub fn install() -> Result<(), String> {
         }
         std::fs::rename(&part, &model).map_err(|e| e.to_string())?;
     }
-    if client("codex").is_err() || client("claude").is_err() {
+    if ["codex", "claude", "opencode", "openclaw"].iter().any(|c| client(c).is_err()) {
         run(Proc::new("npm").args(["install", "--prefix"]).arg(h.join("clients")).args(["--no-audit", "--no-fund", "@openai/codex", "@anthropic-ai/claude-code", "@opencode/cli", "openclaw"]))?;
     }
     println!("model: {}\nStart the server with `eomoe serve`, then run check, codex or claude from another terminal.", model.display());

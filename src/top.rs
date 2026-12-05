@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn render_shows_state_totals_and_recent() {
         let s = serde_json::json!({
-            "model": "local-code", "version": "0.4.0", "ctx": 65536, "slots": 1, "busy": 1, "live_tokens": 312, "uptime_s": 3725,
+            "model": "local-code", "version": "0.5.0", "ctx": 65536, "slots": 1, "busy": 1, "live_tokens": 312, "uptime_s": 3725,
             "totals": {"requests": 3, "prompt_tokens": 20000, "cached_tokens": 15000, "completion_tokens": 1500},
             "recent": [
                 {"at": 0, "prompt_tokens": 13179, "cached_tokens": 13162, "completion_tokens": 85, "prefill_ms": 200.0, "decode_ms": 1768.0, "finish": "Stop"},
