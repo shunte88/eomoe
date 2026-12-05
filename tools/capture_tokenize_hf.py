@@ -5,14 +5,19 @@ splits added tokens).
 
 Usage: uv run --with tokenizers python tools/capture_tokenize_hf.py openai/gpt-oss-20b gpt-oss
        (also zai-org/GLM-4.7-Flash glm, Qwen/Qwen3.6-35B-A3B qwen36,
-       google/gemma-4-26B-A4B-it gemma4, nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB bolt)
+       google/gemma-4-26B-A4B-it gemma4, Qwen/Qwen4-35B-A3B qwen4, nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB bolt)
 """
 import json, sys
 from pathlib import Path
 from tokenizers import Tokenizer
 
 repo, name = sys.argv[1], sys.argv[2]
-tok = Tokenizer.from_pretrained(repo)
+# Qwen4 keeps tokenizer.json under tokenizer-compat/ (its main tokenizer is tiktoken + remote code)
+if name == "qwen4":
+    from huggingface_hub import hf_hub_download
+    tok = Tokenizer.from_file(hf_hub_download(repo, "tokenizer-compat/tokenizer.json"))
+else:
+    tok = Tokenizer.from_pretrained(repo)
 root = Path(__file__).resolve().parent.parent / "tests" / "golden"
 texts = [c["text"] for c in json.load(open(root / "tokenize.json"))]
 texts += [
@@ -27,6 +32,9 @@ texts += [
     "नमस्ते दुनिया ক্ষমা தமிழ் ภาษาไทย",  # \p{M} combining marks (qwen35 pre-tokenizer)
     "<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=f>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call><|im_end|>",
 ]
+if name == "qwen4":  # n-gram PLE ids depend on exact token ids: code, numbers and tool markup
+    texts += ["<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>describe<|im_end|>",
+              "def f(x):\n    return [i**2 for i in range(x) if i % 3 == 0]  # 0xFF 1e-6 3.14\n"]
 if name == "gemma4":  # SPM-style BPE: byte fallback, newline runs, its own turn tokens
     texts += ["<bos><|turn>user\nHi there<turn|>\n<|turn>model\n<|channel>thought\n<channel|>Hello<turn|>",
               "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n x", "\x01\x7f\u0378 rare \U0001fae9 bytes",

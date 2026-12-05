@@ -33,6 +33,8 @@ pub enum GgmlType {
     IQ2_XXS,
     /// 64 per block: four UE4M3 scales (one per 16) + 32 bytes of E2M1 nibbles.
     NVFP4,
+    /// 32 per block: f16 d + 16 bytes of nibbles indexing a fixed non-linear 16-value table.
+    IQ4_NL,
 }
 
 impl GgmlType {
@@ -50,6 +52,7 @@ impl GgmlType {
             39 => Self::MXFP4,
             16 => Self::IQ2_XXS,
             40 => Self::NVFP4,
+            20 => Self::IQ4_NL,
             _ => return None,
         })
     }
@@ -58,7 +61,7 @@ impl GgmlType {
         match self {
             Self::F32 => (1, 4),
             Self::F16 | Self::BF16 => (1, 2),
-            Self::Q4_0 => (32, 18),
+            Self::Q4_0 | Self::IQ4_NL => (32, 18),
             Self::Q2_0 => (64, 18),
             Self::Q8_0 => (32, 34),
             Self::Q4_K => (256, 144),

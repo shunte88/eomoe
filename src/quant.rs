@@ -66,6 +66,17 @@ pub fn dequant_row(ty: GgmlType, x: &[u8], y: &mut [f32]) {
                 }
             }
         }
+        // IQ4_NL: d f16, then nibbles (low: elements 0..16, high: 16..32) into kvalues_iq4nl.
+        GgmlType::IQ4_NL => {
+            const KV: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+            for (yb, b) in y.as_chunks_mut::<32>().0.iter_mut().zip(x.as_chunks::<18>().0) {
+                let d = h(b, 0);
+                for j in 0..16 {
+                    yb[j] = d * KV[(b[2 + j] & 15) as usize] as f32;
+                    yb[j + 16] = d * KV[(b[2 + j] >> 4) as usize] as f32;
+                }
+            }
+        }
         // MXFP4: e8m0 scale byte, then 16 bytes of e2m1 nibbles (low: elements 0..16, high: 16..32).
         GgmlType::MXFP4 => {
             const KV: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]; // doubled e2m1
@@ -268,6 +279,17 @@ mod tests {
         assert_eq!(y[15], 3.5); // (15 - 8) * 0.5
         assert_eq!(y[16], 3.5); // high nibble of qs[0] = 15
         assert_eq!(y[31], -4.0);
+    }
+
+    #[test]
+    fn iq4_nl_nibbles_index_the_nonlinear_table() {
+        // d = 0.5; qs[j] = low j, high 15 - j. Table ends: -127, 113 (ggml kvalues_iq4nl).
+        let mut b = vec![0x00, 0x38];
+        b.extend((0..16u8).map(|j| j | (15 - j) << 4));
+        let mut y = [0f32; 32];
+        dequant_row(GgmlType::IQ4_NL, &b, &mut y);
+        assert_eq!((y[0], y[8], y[15]), (-63.5, 0.5, 56.5));
+        assert_eq!((y[16], y[31]), (56.5, -63.5));
     }
 
     #[test]

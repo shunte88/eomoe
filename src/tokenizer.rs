@@ -87,12 +87,13 @@ impl Tokenizer {
         let (pre_re, ignore_merges) = match (model, pre) {
             ("gpt2", "qwen2") => (&[QWEN2_PRE][..], false),
             ("gpt2", "qwen35") => (&[QWEN35_PRE][..], false),
+            ("gpt2", "qwen4") => (&[QWEN35_PRE][..], true),
             ("gpt2", "gpt-4o") => (&[GPT4O_PRE][..], false),
             ("gpt2", "glm4") => (&[GLM4_PRE][..], true),
             ("gpt2", "tekken" | "pixtral") => (&[TEKKEN_PRE][..], true),
             ("gpt2", "flint") => (&FLINT_PRE[..], false),
             ("gemma4", _) => (&[GEMMA4_PRE][..], false),
-            _ => return Err(format!("unsupported tokenizer {model}/{pre} (gpt2 with qwen2, qwen35, gpt-4o, glm4, tekken or flint; gemma4)")),
+            _ => return Err(format!("unsupported tokenizer {model}/{pre} (gpt2 with qwen2, qwen35, qwen4, gpt-4o, glm4, tekken or flint; gemma4)")),
         };
         let strs = |k: &str| -> Result<Vec<String>, String> {
             g.arr(k)
