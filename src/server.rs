@@ -123,6 +123,7 @@ impl App {
                         let mut b = Batcher::new(e, eog_t);
                         b.ram_cache = ram_cache;
                         b.token_bytes = token_bytes;
+                        b.lookup = crate::generate::LOOKUP_DRAFTS;
                         b
                     }
                     Err(e) => return drop(ready_tx.send(Err(e))),

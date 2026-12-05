@@ -82,3 +82,12 @@ fn gpu_long_matches_oracle() {
     // admission is timing dependent): gated 5% over.
     common::greedy_floor_gate(&mut common::Decode(m), "greedy_gemma4_long.json", common::GEMMA4_LONG_TIE, common::GEMMA4_LONG_FLOOR_MEAN * 1.05);
 }
+
+/// Prompt-lookup drafting: verify of 8 rows (a server step) / accept(2) matches plain decode;
+/// no expert slots, so every run takes the same CPU expert path.
+#[test]
+#[ignore = "needs the gemma-4-26B-A4B model file and a CUDA GPU"]
+fn gpu_accept_matches_plain_decode() {
+    let mut m = GpuModel::with_cache(Gguf::open(path()).unwrap(), 4096, 0).unwrap();
+    common::accept_matches_plain(&mut m, "greedy_gemma4.json", 6, 0.01);
+}

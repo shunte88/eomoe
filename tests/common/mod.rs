@@ -103,6 +103,54 @@ pub fn log_softmax(l: &[f32]) -> Vec<f32> {
     l.iter().map(|x| x - lse).collect()
 }
 
+/// verify([a, b, x...]) / accept(2) leaves the sequence as if a and b were decoded one by one:
+/// the verify row of b and the decode step after the accept both match a plain run (top-5
+/// |dlogprob| <= `tol`). `drafts` wrong tokens follow a and b (a server step verifies up to
+/// SPEC_ROWS = 8). Long prompts' prefill is not bit-reproducible on the expert hybrid (plain
+/// decode differs from itself by up to 0.4 there), so only cases where a second plain run
+/// reproduces the first within 0.005 are judged; at least one must be.
+pub fn accept_matches_plain(m: &mut impl Engine, file: &str, drafts: usize, tol: f32) {
+    let nv = m.n_vocab();
+    let top = |l: &[f32]| (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as u32;
+    let dtop5 = |want: &[f32], got: &[f32]| {
+        let (w, g) = (log_softmax(want), log_softmax(got));
+        let mut ids: Vec<usize> = (0..w.len()).collect();
+        ids.sort_by(|&a, &b| w[b].total_cmp(&w[a]));
+        ids[..5].iter().map(|&i| (w[i] - g[i]).abs()).fold(0.0f32, f32::max)
+    };
+    let (mut worst, mut judged) = (0.0f32, 0);
+    for case in golden(file).as_array().unwrap() {
+        let prompt: Vec<u32> = serde_json::from_value(case["prompt_tokens"].clone()).unwrap();
+        // Plain: decode a, b, c one at a time.
+        m.reset();
+        let a = top(&m.forward_last(&prompt));
+        let b = top(&m.forward_last(&[a]));
+        let after_b = m.forward_last(&[b]);
+        let c = top(&after_b);
+        let after_c = m.forward_last(&[c]);
+        // Spec: verify [a, b, wrong...], accept a and b, decode c.
+        m.reset();
+        m.forward_last(&prompt);
+        let mut toks = vec![a, b];
+        toks.extend((1..=drafts as u32).map(|i| (c + i) % nv as u32));
+        let lg = m.verify(&toks);
+        m.accept(2);
+        let d = dtop5(&after_b, &lg[nv..2 * nv]).max(dtop5(&after_c, &m.forward_last(&[c])));
+        // Plain again: how far this case reproduces at all.
+        m.reset();
+        m.forward_last(&prompt);
+        m.forward_last(&[a]);
+        let noise = dtop5(&after_b, &m.forward_last(&[b])).max(dtop5(&after_c, &m.forward_last(&[c])));
+        eprintln!("accept: prompt {:5}  spec {d:.5}  plain again {noise:.5}", prompt.len());
+        if noise <= 0.005 {
+            worst = worst.max(d);
+            judged += 1;
+        }
+    }
+    assert!(judged > 0, "no case reproduces under plain decode");
+    assert!(worst <= tol, "accept vs plain decode: top-5 |dlogprob| {worst} > {tol}");
+}
+
 /// Teacher-forced: feed prompt + the oracle's own greedy tokens in one pass and compare
 /// every step with the oracle (so one divergence can't derail the rest).
 /// Gate: top-1 equal on every non-tie step; mean |dlogprob| <= llama.cpp's backend floor.

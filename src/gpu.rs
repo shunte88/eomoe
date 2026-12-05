@@ -807,9 +807,9 @@ impl GpuModel {
         // Recurrent state for n_seq sequences, taken before the expert cache claims the rest of
         // VRAM (a 27B's is 157 MiB per sequence). More allocate in set_n_seq and may not fit.
         let rs = if n_delta > 0 { (0..n_seq).map(|_| alloc(n_delta * rs_layer * F)).collect::<Result<_, _>>()? } else { vec![] };
-        // MTP verify: every DeltaNet layer's projection rows, replayed by `accept`.
+        // Verify (MTP or lookup drafts): every DeltaNet layer's projection rows, replayed by `accept`.
         let stash = match &hp.qwen35 {
-            Some(q) if w.mtp.is_some() && n_delta > 0 => alloc(n_delta * SPEC_ROWS * dn_width(q) * F)?,
+            Some(q) if n_delta > 0 => alloc(n_delta * SPEC_ROWS * dn_width(q) * F)?,
             _ => 0,
         };
         let n_pool = (0..is_delta.len()).filter(|&i| kind(i) == (false, false)).count();
@@ -2237,6 +2237,10 @@ impl Engine for GpuModel {
         d
     }
 
+    fn verifies(&self) -> bool {
+        true
+    }
+
     fn verify(&mut self, toks: &[u32]) -> Vec<f32> {
         let sq = self.cur;
         assert!(toks.len() <= SPEC_ROWS && self.seqs[sq].n_past + toks.len() <= self.n_ctx);
@@ -2260,7 +2264,9 @@ impl Engine for GpuModel {
         let q = &mut self.seqs[sq];
         q.n_past = p + n;
         q.mtp_past = q.mtp_past.min(p + n - 1);
-        q.pend_h = Some(self.spec_h[(n - 1) * e..n * e].to_vec());
+        if self.mtp.is_some() {
+            q.pend_h = Some(self.spec_h[(n - 1) * e..n * e].to_vec());
+        }
         q.ckpt.retain(|c| c.0 <= p + n);
         let keep = q.n_past.div_ceil(KV_PAGE);
         self.free_pages.extend(q.pages.drain(keep..));

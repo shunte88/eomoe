@@ -66,6 +66,10 @@ pub trait Engine {
     fn draft(&mut self, _tok: u32, _k: usize) -> Vec<u32> {
         vec![]
     }
+    /// Whether `verify` / `accept` work for drafts from elsewhere (prompt lookup), not only `draft`'s.
+    fn verifies(&self) -> bool {
+        false
+    }
     /// Forward `toks` (a sampled token, then its drafts) for verification: every row's logits.
     /// Commit with `accept` before anything else runs on the engine.
     fn verify(&mut self, _toks: &[u32]) -> Vec<f32> {

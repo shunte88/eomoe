@@ -147,3 +147,12 @@ fn gpu_long_prefill_matches_cpu_reference() {
     // band; the oracle gates above judge precision, this one catches long-context bugs.
     assert!(p50 <= 0.015 && p99 <= 1.0 && mean <= 0.07, "p50 {p50}, p99 {p99}, mean {mean}");
 }
+
+/// Prompt-lookup drafting: verify of 8 rows (a server step) / accept(2) matches plain decode;
+/// no expert slots, so every run takes the same CPU expert path.
+#[test]
+#[ignore = "needs the GLM-4.7-Flash model file and a CUDA GPU"]
+fn gpu_accept_matches_plain_decode() {
+    let mut m = GpuModel::with_cache(Gguf::open(glm_path()).unwrap(), 4096, 0).unwrap();
+    common::accept_matches_plain(&mut m, "greedy_glm.json", 6, 0.01);
+}

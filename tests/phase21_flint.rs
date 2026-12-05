@@ -78,3 +78,12 @@ fn gpu_long_matches_oracle() {
     common::greedy_floor_gate(&mut m, "greedy_flint_long.json", common::FLINT_TIE, common::FLINT_LONG_FLOOR_MEAN);
     common::greedy_floor_gate(&mut common::Decode(m), "greedy_flint_long.json", common::FLINT_TIE, common::FLINT_LONG_FLOOR_MEAN * 1.10);
 }
+
+/// Prompt-lookup drafting: verify of 8 rows (a server step) / accept(2) matches plain decode;
+/// no expert slots, so every run takes the same CPU expert path.
+#[test]
+#[ignore = "needs the Flint 1.1 model file and a CUDA GPU"]
+fn gpu_accept_matches_plain_decode() {
+    let mut m = GpuModel::with_cache(Gguf::open(path()).unwrap(), 4096, 0).unwrap();
+    common::accept_matches_plain(&mut m, "greedy_flint.json", 6, 0.01);
+}

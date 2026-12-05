@@ -210,3 +210,12 @@ fn gpu_full_cache_fits_four_sequences() {
     m.select(3);
     answers(&mut m);
 }
+
+/// Prompt-lookup drafting: verify of 8 rows (a server step) / accept(2) matches plain decode;
+/// no expert slots, so every run takes the same CPU expert path.
+#[test]
+#[ignore = "needs the Qwen3.6-35B-A3B model file and a CUDA GPU"]
+fn gpu_accept_matches_plain_decode() {
+    let mut m = GpuModel::with_cache(Gguf::open(qwen36_path()).unwrap(), 4096, 0).unwrap();
+    common::accept_matches_plain(&mut m, "greedy_qwen36.json", 6, 0.01);
+}

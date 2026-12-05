@@ -151,3 +151,12 @@ fn gpu_hybrid_batched_decode_matches_cpu_reference() {
     assert!(p50 <= P50_TOL && worst <= MAX_TOL, "hybrid decode diverges: p50 {p50} max {worst}");
     assert!(top1 * 100 >= steps * cases.len() * 95, "hybrid top-1 agreement {top1}/{}", steps * cases.len());
 }
+
+/// Prompt-lookup drafting: verify of 8 rows (a server step) / accept(2) matches plain decode;
+/// no expert slots, so every run takes the same CPU expert path.
+#[test]
+#[ignore = "needs model file + GPU"]
+fn gpu_accept_matches_plain_decode() {
+    let mut m = GpuModel::with_cache(Gguf::open(model_path()).unwrap(), 4096, 0).unwrap();
+    common::accept_matches_plain(&mut m, "greedy.json", 6, 0.01);
+}

@@ -22,6 +22,8 @@ Experts live in RAM. The ones in use are cached in VRAM, and misses are streamed
 | Ternary-Bonsai-2.5-27B (dense, Q2_0) | **811 / 23.6** | 793 / 23.3 | not tested |
 | Qwen3.8-27B (dense, MTP drafts on both) | **371** / 6.2 | 306 / **7.3** | not tested |
 
+Models without an MTP head draft from the conversation itself (prompt lookup, as llama.cpp's n-gram drafts): when the last four tokens appeared earlier, the seven after them are verified in one step. Code rewrites decode up to 1.8x faster (Coder-30B 37 → 66 tok/s), with output identical to plain decoding; prose is unchanged.
+
 Default context is 32K tokens (f16 KV). A Claude Code fix-a-bug session on Qwen3.6 (19K-token prompt) takes 29 s. Claude Code needs 64K+ context to avoid constant compaction: tuned setups per model are in [examples/claude-code](examples/claude-code/README.md).
 
 ## Quick start

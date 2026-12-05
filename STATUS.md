@@ -2126,6 +2126,33 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
   - Claude Code: **56 s**. First turn was 18.4K tokens at 1296 tok/s; decode 36-40 tok/s.
   - codex: **23 s**. First turn was 6.5K tokens at 1598 tok/s.
 
+## Strata idea 1: prompt-lookup drafting (2026-12-05)
+
+- Hermes is on hold (user, 2026-12-05). The Strata ideas run in order: prompt lookup, q8/q4 KV, calibrate, streamed tool-call args.
+- How it works:
+  - When the engine has no drafter (no MTP head) but `verifies()` (GpuModel: every model but Bolt), each decode step searches the history for the last 3 tokens plus the new one (`LOOKUP_N` = 4).
+  - The 7 tokens after the latest match (`LOOKUP_DRAFTS`, SPEC_ROWS - 1) go through the existing verify / accept (`generate.rs` `lookup`).
+- Engine changes: the DeltaNet stash is allocated for every qwen35 model, not only MTP ones; `accept` saves `pend_h` only with MTP.
+- With `LOOKUP_N` = 3, prose drafts were mostly rejected (6 of 133 kept) and decode fell 7%. At 4, prose is unchanged.
+- **Speed** (`eomoe serve`, temperature 0, decode tok/s, lookup off → on):
+
+  | Model | Code rewrite (top.rs, rename a fn) | Prose (600-word story) |
+  |---|---|---|
+  | Coder-30B | 37.4 → **66.0** (81% of drafts kept, 6.6 tokens per step) | 72.4 → 73.1 |
+  | Qwen3.6 (thinking ate all 2500 tokens) | 54.9 → **68.7** | 65.6 → **77.7** |
+  | gpt-oss-20b (analysis ate all 2500) | 42.0 → **56.6** | 49.6 → 49.3 |
+
+  - Coder-30B output is byte-identical to lookup off for both prompts.
+  - With N=3 (not kept), prose diverged at a near-tie ("—a" vs "."): batched-verify numerics, the same as MTP.
+- **Gate** `common::accept_matches_plain`, in phase3/13/14/15/16/21 (8-row verify, accept 2) and phase18 (Qwen3.8, 4 rows, 0.002):
+  - The check: the verify row and the next decode step must match plain decode, top-5 |dlogprob| ≤ 0.01.
+  - Measured: ≤ 0.0045 on every MoE model, ≤ 0.0002 on Qwen3.8.
+  - It runs with no expert slots and judges only cases where a second plain run reproduces the first within 0.005.
+- **Finding: MoE long-prompt prefill is not reproducible run to run.**
+  - Plain decode after a 230-312 token prompt differs from itself by 0.04-1.4 top-5 |dlogprob|: GLM, Qwen3.6, gemma4, Flint, even with no expert slots. No .cu kernel uses atomics, so host-side scheduling is the suspect.
+  - Dense Qwen3.8 is bit-stable, and short prompts are stable on every model.
+  - The oracle floor gates pass regardless. To diagnose later.
+
 ## Known gaps at v0.4.0 (2026-12-03)
 
 - Bolt prefill runs `mamba_scan` token by token (~1.0 s of a 5120-token prefill); the chunked SSD form is next.
