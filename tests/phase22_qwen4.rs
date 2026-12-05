@@ -8,11 +8,12 @@
 //! (c) CPU reference (qwen35::CpuModel with hyper-connections, the engram and the sigmoid DeltaNet
 //!     gate) teacher-forced vs llama.cpp's greedy oracle (tests/golden/greedy_qwen4.json: db7654f
 //!     llama-server, GPU, experts on the CPU; `tools/capture_greedy_gptoss.py URL qwen4`).
+//! (d) GPU engine vs the same oracle; (e) GPU vs the CPU reference on the short cases.
 //! `cargo test --release --test phase22_qwen4 -- --include-ignored --test-threads=1`
 
 mod common;
 use common::golden;
-use eomoe::{gguf::Gguf, qwen35, template::ChatTemplate, tokenizer::Tokenizer};
+use eomoe::{gguf::Gguf, gpu::GpuModel, qwen35, template::ChatTemplate, tokenizer::Tokenizer};
 
 fn path() -> String {
     std::env::var("EOMOE_TEST_QWEN4").unwrap_or_else(|_| {
@@ -58,4 +59,74 @@ fn template_matches_jinja() {
 fn cpu_reference_matches_oracle() {
     let mut m = qwen35::CpuModel::new(Gguf::open(path()).unwrap()).unwrap();
     common::greedy_floor_gate(&mut m, "greedy_qwen4.json", common::QWEN4_TIE, common::QWEN4_FLOOR_MEAN * 1.1);
+}
+
+/// (d) GPU engine (prefill, then token-by-token decode) vs the same oracle: 0/109 flips, mean 0.5185
+/// (prefill) / 0.4846 (decode). 1.25x the floor: past ~100 tokens near-tied expert routes flip
+/// with summation order (any GEMM kernel choice moved prefill between 0.49 and 0.56); (e) is the
+/// tight check. Dense attention only: exact while the prompt stays under the QSA limit (2051).
+#[test]
+#[ignore = "needs the Qwen4-35B-A3B model files and a GPU"]
+fn gpu_matches_oracle() {
+    let mut m = GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
+    common::greedy_floor_gate(&mut m, "greedy_qwen4.json", common::QWEN4_TIE, common::QWEN4_FLOOR_MEAN * 1.25);
+}
+
+#[test]
+#[ignore = "needs the Qwen4-35B-A3B model files and a GPU"]
+fn gpu_decode_matches_oracle() {
+    let m = GpuModel::with_cache(Gguf::open(path()).unwrap(), 4096, 1000).unwrap();
+    common::greedy_floor_gate(&mut common::Decode(m), "greedy_qwen4.json", common::QWEN4_TIE, common::QWEN4_FLOOR_MEAN * 1.25);
+}
+
+
+/// (e) GPU vs the f32 CPU reference, prefill and decode, top-20 |dlogprob| per position. Tighter
+/// than (d): plain-f16 Q in the prefill attention cost 0.12 here (1e-4 fixed) but moved (d)'s mean
+/// only 0.50 -> 0.54. Short cases only: past ~100 tokens a near-tied expert route flips with
+/// summation order (an f32 router GEMM vs GEMV moves case 4 by 0.1; case 2, 261 tokens, sits at
+/// 0.03 even in decode), so long rows are (d)'s job. Cases 0, 1, 3: <= 7e-4.
+#[test]
+#[ignore = "needs the Qwen4-35B-A3B model files and a GPU (CPU reference, minutes)"]
+fn gpu_matches_cpu_reference() {
+    use eomoe::qwen3moe::Engine;
+    let cases = golden("greedy_qwen4.json");
+    let seqs: Vec<Vec<u32>> = [0, 1, 3]
+        .iter()
+        .map(|&i| {
+            let c = &cases[i];
+            let mut s: Vec<u32> = serde_json::from_value(c["prompt_tokens"].clone()).unwrap();
+            let g: Vec<u32> = serde_json::from_value(c["tokens"].clone()).unwrap();
+            s.extend_from_slice(&g[..g.len() - 1]);
+            s
+        })
+        .collect();
+    let mut cpu = qwen35::CpuModel::new(Gguf::open(path()).unwrap()).unwrap();
+    let want: Vec<Vec<f32>> = seqs.iter().map(|s| { cpu.reset(); cpu.forward(s) }).collect();
+    drop(cpu);
+    let mut g = GpuModel::with_cache(Gguf::open(path()).unwrap(), 4096, 1000).unwrap();
+    let nv = g.n_vocab();
+    let mut worst_mean = 0f64;
+    for (i, s) in seqs.iter().enumerate() {
+        g.reset();
+        let pre = g.forward(s);
+        g.reset();
+        let dec: Vec<f32> = s.iter().flat_map(|&t| g.forward_last(&[t])).collect();
+        for (name, got) in [("prefill", &pre), ("decode", &dec)] {
+            let (mut sum, mut n) = (0f64, 0);
+            for p in 0..s.len() {
+                let a = common::log_softmax(&want[i][p * nv..][..nv]);
+                let b = common::log_softmax(&got[p * nv..][..nv]);
+                let mut ids: Vec<usize> = (0..nv).collect();
+                ids.select_nth_unstable_by(19, |x, y| a[*y].total_cmp(&a[*x]));
+                for &id in &ids[..20] {
+                    sum += (a[id] - b[id]).abs() as f64;
+                    n += 1;
+                }
+            }
+            let mean = sum / n as f64;
+            eprintln!("row {i} ({} tokens) {name}: mean top-20 |dlogprob| {mean:.4}", s.len());
+            worst_mean = worst_mean.max(mean);
+        }
+    }
+    assert!(worst_mean < 0.01, "GPU drifts from the CPU reference: {worst_mean:.4}");
 }

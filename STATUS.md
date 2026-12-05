@@ -2258,7 +2258,24 @@ Plan:
   - Result: 0/109 flips, mean 0.4924. That is 1.09x the floor, and the gate allows 1.1x because the floor is llama.cpp against itself while this is f32. Rounding activations to BF16 the way ggml does made no difference (0.4986).
   - The gate has teeth: with the engram skipped it fails with 21 flips and mean 2.45.
   - Qwen3.6's CPU gate is unchanged (0/109, mean 0.1336).
-- P3: GPU engine with dense attention, which is exact for p+1 <= 2051; the pooled indexer keys are still kept. HC mixes run as GEMVs and the engram table stays in host memory (16 rows of 72 B per token).
+- P3 (done): GPU engine with dense attention, which is exact for p+1 <= 2051 (no indexer yet).
+  - Hyper-connections: a 4e-wide residual and three new kernels (`rmsnorm_hc` with per-stream gamma, `hc_lo`, `hc_gate`, `hc_combine`). The shared expert and the routed experts, including the hybrid CPU ones, sum into s.mo, which is combined into the streams once the experts finish.
+  - BF16 mixes and ssm_beta_alpha use `mm_bf16` / `gemm_bf16`, read in place with no f32 copy. The DeltaNet output gate is a `sig` flag on `gated_rmsnorm`.
+  - Engram: table rows are gathered and dequantized on the host per token, from `SeqKv.toks`. The key/query gate and conv run as kernels (`ple_gate`, `ple_conv`, `ple_conv_state`). The 9-row conv history sits at the end of each sequence's recurrent state, so checkpoint, rewind and truncate already cover it.
+  - MTP/lookup verify (`verifies()`) and next-layer expert prediction are off for these models.
+  - Bug found: prefill attention at head_dim 256 fed Q as plain f16, as llama.cpp's FA does. Against the CPU reference that cost Qwen4 a top-20 |dlogprob| of 0.12 on every row of a 36-token case; decode was 1e-4. Bisected by chunk size (exact at <= 4 rows, the decode kernel), then the kernel.
+    - Fix: Q as f16 hi + lo at 256 too (`attention_tc256_hl*`, picked for hyper-connection layers), as already at 64/128. No slower: Qwen3.8's 4096-token prefill 375-381 tok/s plain, 374-377 hi + lo.
+    - Hi + lo for every 256 model failed gates54: gemma4 long 0.1979 vs floor 0.1902, gemma4 accept 0.79 on one case, Qwen3.6 q8 KV. Not a kernel bug: a standalone harness (random Q/K/V, scale 1, G 2/8, window 1024) puts tc256 hi + lo within 1.2e-4 of an f64 reference, like the decode kernel. Those models sit at their llama.cpp floor, and llama.cpp rounds Q to f16, so plain Q tracks the oracle closer (gemma4 long 0.1855). Gemma4 and qwen35 keep plain Q.
+    - gates55 then failed Bonsai (0.0202 vs floor 0.0197; HEAD 0.0171). Bisected to the kernel file: the new sigmoid switch in `gated_rmsnorm` had re-associated the silu product, (v sc w)(z / (1 + e)) instead of (v sc w z) / (1 + e). One ulp per element was enough to move the gate by 0.003. Restoring the old expression makes Bonsai 0.0171 again, bit-identical to HEAD.
+  - Gates, tests/phase22_qwen4.rs:
+    - (d) vs the oracle: prefill 0/109 flips, mean 0.5185; decode 0/109, mean 0.4846. The bound is 1.25x the floor.
+    - (e) new, GPU vs the CPU reference on cases 0, 1 and 3 (<= 65 tokens), prefill and decode: <= 7e-4, bound 0.01.
+  - Why (d) is loose: past ~100 tokens a near-tied expert route flips with summation order.
+    - An f32 router GEMM instead of a GEMV alone moved case 4 from 0.022 to 0.11 against the CPU. A bf16 GEMM alone gave the same 0.11, with the same worst row.
+    - Every GEMM kernel choice moved the prefill oracle mean somewhere between 0.49 and 0.56.
+    - This is also the backlog's "MoE long-prefill nondeterminism". It depends on cache state because cache state decides how the rows split into passes; Qwen3.6 shows it too, at 0.02-0.04.
+    - The attention bug above moved (d) only from about 0.50 to 0.54, which is why (e) exists.
+  - Speed in the gate: prefill up to 209 tok/s (343 tokens), decode ~37 tok/s with a 1000 MiB cache. Not benched against llama.cpp yet.
 - P4: QSA block selection past 2051 tokens. Tie-breaking in ggml_top_k is unknown, so the long gate needs a tolerance.
 - P5: MTP (8192-wide hnorm, eh_proj per copy, its own QSA layer).
 

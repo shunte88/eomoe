@@ -118,11 +118,12 @@ pub struct CacheStats {
     pub bytes: u64,
 }
 
-/// One KV format's attention kernels: generic, then decode and tensor-core by head dim 64/128/256.
+/// One KV format's attention kernels: generic, then decode and tensor-core by head dim 64/128/256
+/// (tc[3]: 256 with hi + lo Q, for hyper-connection models; kernels/eomoe.cu attention_tc_impl).
 struct AttK {
     gen: CudaFunction,
     dec: [CudaFunction; 3],
-    tc: [CudaFunction; 3],
+    tc: [CudaFunction; 4],
 }
 
 impl AttK {
@@ -131,7 +132,7 @@ impl AttK {
         Ok(Self {
             gen: g("attention")?,
             dec: [g("attention_dec64")?, g("attention_dec")?, g("attention_dec256")?],
-            tc: [g("attention_tc64")?, g("attention_tc")?, g("attention_tc256")?],
+            tc: [g("attention_tc64")?, g("attention_tc")?, g("attention_tc256")?, g("attention_tc256_hl")?],
         })
     }
 }
@@ -259,6 +260,15 @@ struct Kernels {
     split_qgate: CudaFunction,
     mul_sigmoid: CudaFunction,
     sigmoid_dot_scale: CudaFunction,
+    mm_bf16: CudaFunction,
+    gemm_bf16: CudaFunction,
+    rmsnorm_hc: CudaFunction,
+    hc_lo: CudaFunction,
+    hc_gate: CudaFunction,
+    hc_combine: CudaFunction,
+    ple_gate: CudaFunction,
+    ple_conv: CudaFunction,
+    ple_conv_state: CudaFunction,
 }
 
 /// A quantized matrix in VRAM: n_rows rows of k elements.
@@ -322,6 +332,24 @@ struct DLayer {
     /// The router input's norm weight (0: the FFN input h).
     router_norm: Ptr,
     gemma: Option<GemmaD>,
+    /// qwen4exp: the hyper-connection mixes' [down | inject] and up, attention's then the FFN's
+    /// (gammas in attn_norm, ffn_norm).
+    hc: Option<[Mat; 4]>,
+}
+
+/// qwen4exp's engram on the device (`Weights::ple` keeps the table and the hash on the host).
+struct DPle {
+    layer: usize,
+    key: Mat,
+    value: Mat,
+    norm_key: Ptr,
+    norm_query: Ptr,
+    norm_conv: Ptr,
+    conv: Ptr,
+    /// Conv taps, dilation (= n-gram size), gathered row width.
+    kern: usize,
+    dil: usize,
+    dh: usize,
 }
 
 /// qwen35 MTP head: x = eh_proj([rms(emb) * enorm | rms(h) * hnorm]), the layer, then
@@ -364,9 +392,22 @@ struct Scratch {
     dn: Ptr,
     /// Per layer routing, see `forward_span` and `meta_bytes`.
     meta: Ptr,
-    /// gemma4 (else 0): span-wide MoE output and dense MLP output.
+    /// gemma4, qwen4exp (else 0): span-wide MoE output; gemma4: dense MLP output.
     mo: Ptr,
     ml: Ptr,
+    /// qwen4exp (else 0): the mixes' normed streams, [down | inject] rows, silu(down), up rows
+    /// (b rows each), attention's inject (b x 4), the FFN's (span x 4); the engram's gathered
+    /// table rows, key, gated value and value.
+    hc_xn: Ptr,
+    hc_li: Ptr,
+    hc_lo: Ptr,
+    hc_g: Ptr,
+    inj_a: Ptr,
+    inj_f: Ptr,
+    ple_emb: Ptr,
+    ple_k: Ptr,
+    ple_gt: Ptr,
+    ple_v: Ptr,
 }
 
 pub struct GpuModel {
@@ -391,6 +432,9 @@ pub struct GpuModel {
     spec_p: usize,
     spec_h: Vec<f32>,
     out_norm: Ptr,
+    /// qwen4exp: the head mix's down and up (gamma in out_norm).
+    out_hc: Option<[Mat; 2]>,
+    ple: Option<DPle>,
     output: Mat,
     /// YaRN cos/sin scale.
     rope_mscale: f32,
@@ -412,6 +456,8 @@ pub struct GpuModel {
     /// qwen35: per sequence, every DeltaNet layer's conv then ssm state (`rs_layer` floats each).
     rs: Vec<Ptr>,
     rs_layer: usize,
+    /// qwen4exp: bytes of the engram's conv history after the DeltaNet states in `rs`.
+    rs_ple: usize,
     /// Page tables, MAX_SEQ rows of n_ctx / KV_PAGE i32 (device copy of `seqs[i].pages`).
     pt: Ptr,
     seqs: Vec<SeqKv>,
@@ -497,6 +543,8 @@ struct SeqKv {
     /// MTP: rows in the MTP layer's KV (row k pairs target row k's h with token k + 1).
     mtp_past: usize,
     pages: Vec<i32>,
+    /// qwen4exp: every token so far (the engram hashes each token's predecessors).
+    toks: Vec<u32>,
     /// Recurrent models: (position, state) saved by `checkpoint`, oldest first, at most CKPTS.
     // ponytail: pageable host copy (~tens of MB, sync); pinned + async if the copy shows up.
     /// (position, state, MTP pending h) per checkpoint.
@@ -513,6 +561,8 @@ const CKPTS: usize = 4;
 /// gate: top-2 24.3, 4 25.3, 5 25.4, 6 25.3, 8 24.0 tok/s).
 const PREFETCH_TOP: usize = 5;
 const H: usize = 2; // f16
+/// qwen4exp: hyper-connection streams per token.
+const HC: usize = 4;
 
 /// qwen35: floats per token of the DeltaNet projection [qkv | z | beta | alpha].
 fn dn_width(q: &crate::qwen3moe::Qwen35) -> usize {
@@ -641,6 +691,15 @@ impl GpuModel {
             split_qgate: f("split_qgate")?,
             mul_sigmoid: f("mul_sigmoid")?,
             sigmoid_dot_scale: f("sigmoid_dot_scale")?,
+            mm_bf16: f("mm_bf16")?,
+            gemm_bf16: f("gemm_bf16")?,
+            rmsnorm_hc: f("rmsnorm_hc")?,
+            hc_lo: f("hc_lo")?,
+            hc_gate: f("hc_gate")?,
+            hc_combine: f("hc_combine")?,
+            ple_gate: f("ple_gate")?,
+            ple_conv: f("ple_conv")?,
+            ple_conv_state: f("ple_conv_state")?,
         };
         // Past the 48 KB static default: the int8 GEMMs' double-buffered tiles.
         for (f, nt, ty, l1) in [(&k.gemm8_q2_0, GEMM_T, GgmlType::Q2_0, false), (&k.gemm8_q2_0_l1, GEMM_T, GgmlType::Q2_0, true), (&k.gemm8_q2_0_ids, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_mxfp4, GEMM_T, GgmlType::MXFP4, false), (&k.gemm8_mxfp4_ids, GEMM_TI, GgmlType::MXFP4, false)] {
@@ -775,7 +834,12 @@ impl GpuModel {
                 },
                 None => None,
             };
+            let hc = match &l.hc {
+                Some([a, b, c, d]) => Some([up(&[a])?, up(&[b])?, up(&[c])?, up(&[d])?]),
+                None => None,
+            };
             layers.push(DLayer {
+                hc,
                 ehad,
                 hd,
                 nkv,
@@ -814,6 +878,18 @@ impl GpuModel {
             None => None,
         };
         let out_norm = up(&[&w.out_norm])?.p;
+        let out_hc = match &w.out_hc {
+            Some([a, b]) => Some([up(&[a])?, up(&[b])?]),
+            None => None,
+        };
+        let ple = match &w.ple {
+            Some(p) => {
+                let n = |t: &TensorInfo| up(&[t]).map(|m| m.p);
+                let kern = p.conv.len() / (HC * w.hp.n_embd);
+                Some(DPle { layer: p.layer, key: up(&[&p.key])?, value: up(&[&p.value])?, norm_key: n(&p.norm_key)?, norm_query: n(&p.norm_query)?, norm_conv: n(&p.norm_conv)?, conv: upf(&p.conv)?, kern, dil: p.hash.mult.len(), dh: p.table.dims[0] as usize })
+            }
+            None => None,
+        };
         let output = up(&[&w.output])?;
         let dense = vram.get();
 
@@ -867,7 +943,8 @@ impl GpuModel {
         }
         // Recurrent state for n_seq sequences, taken before the expert cache claims the rest of
         // VRAM (a 27B's is 157 MiB per sequence). More allocate in set_n_seq and may not fit.
-        let rs = if n_delta > 0 { (0..n_seq).map(|_| alloc(n_delta * rs_layer * F)).collect::<Result<_, _>>()? } else { vec![] };
+        let rs_ple = ple.as_ref().map_or(0, |p| (p.kern - 1) * p.dil * HC * e * F);
+        let rs = if n_delta > 0 { (0..n_seq).map(|_| alloc(n_delta * rs_layer * F + rs_ple)).collect::<Result<_, _>>()? } else { vec![] };
         // Verify (MTP or lookup drafts): every DeltaNet layer's projection rows, replayed by `accept`.
         let stash = match &hp.qwen35 {
             Some(q) if n_delta > 0 => alloc(n_delta * SPEC_ROWS * dn_width(q) * F)?,
@@ -904,8 +981,12 @@ impl GpuModel {
         // Per token FFN widths: the routed experts' or the widest dense / shared FFN.
         let ff_tok = layers.iter().filter_map(|l| l.ffn.map(|f| f.0.n_rows / 2)).fold(kk * hp.n_ff_exp, usize::max);
         let gu_len = b * 2 * ff_tok;
+        let hc = out_hc.is_some();
+        let hcb = |n: usize| if hc { alloc(n * F) } else { Ok(0) };
+        let hc_rows = layers.iter().filter_map(|l| l.hc.map(|h| h[0].n_rows.max(h[2].n_rows))).max().unwrap_or(0);
+        let ple_w = ple.as_ref().map_or(0, |p| p.key.k);
         let s = Scratch {
-            x: alloc(span * e * F)?,
+            x: alloc(span * e * if hc { HC } else { 1 } * F)?,
             h: alloc(span * e * F)?,
             q: alloc(b * nq * F)?,
             attn: alloc(b * nq * F)?,
@@ -918,7 +999,17 @@ impl GpuModel {
             db: alloc(b * kk * e * F)?,
             logits: alloc(logit_rows(hp).min(b) * hp.n_vocab * F)?,
             meta: alloc(meta_bytes(span, b, kk, hp.n_expert, half))?,
-            mo: if hp.gemma.is_some() { alloc(span * e * F)? } else { 0 },
+            mo: if hp.gemma.is_some() || hc { alloc(span * e * F)? } else { 0 },
+            hc_xn: hcb(b * HC * e)?,
+            hc_li: hcb(b * hc_rows)?,
+            hc_lo: hcb(b * out_hc.as_ref().map_or(0, |h| h[1].k))?,
+            hc_g: hcb(b * HC * e)?,
+            inj_a: hcb(b * HC)?,
+            inj_f: hcb(span * HC)?,
+            ple_emb: if ple_w > 0 { alloc(b * ple_w * F)? } else { 0 },
+            ple_k: if ple_w > 0 { alloc(b * HC * e * F)? } else { 0 },
+            ple_gt: if ple_w > 0 { alloc(b * HC * e * F)? } else { 0 },
+            ple_v: if ple_w > 0 { alloc(b * e * F)? } else { 0 },
             ml: if hp.gemma.is_some() { alloc(span * e * F)? } else { 0 },
             dn: match &hp.qwen35 {
                 // [b rows of [qkv | z | beta | alpha] (gated attention: q|gate, gate)][b conv rows]
@@ -998,6 +1089,8 @@ impl GpuModel {
             spec_p: 0,
             spec_h: vec![],
             out_norm,
+            out_hc,
+            ple,
             output,
             rope_mscale: w.hp.rope_yarn.as_ref().map_or(1.0, |y| y.1),
             bias_off,
@@ -1009,6 +1102,7 @@ impl GpuModel {
             n_kv_layers,
             rs,
             rs_layer,
+            rs_ple,
             pt,
             seqs: vec![SeqKv::default()],
             free_pages: (0..(n_ctx / KV_PAGE) as i32).rev().collect(),
@@ -1131,6 +1225,12 @@ impl GpuModel {
         }
         if m.ty == GgmlType::F32 {
             return launch!(self, self.k.mm_f32, (m.n_rows as u32, ntok as u32, 1), 256, [p, rb, k, x, y, n]);
+        }
+        if m.ty == GgmlType::BF16 && ntok >= GEMM_MIN && m.k.is_multiple_of(16) {
+            return launch!(self, self.k.gemm_bf16, (m.n_rows.div_ceil(64) as u32, ntok.div_ceil(64) as u32, 1), 256, [p, rb, k, x, y, n, ti]);
+        }
+        if m.ty == GgmlType::BF16 {
+            return launch!(self, self.k.mm_bf16, (m.n_rows as u32, ntok as u32, 1), 256, [p, rb, k, x, y, n]);
         }
         // Q4_K: int8 tensor cores with per-32 x sums for the mins. The dense FFN takes x at one
         // level (as llama.cpp's MMQ); elsewhere that is too coarse (GLM long prefill p50 0.008 ->
@@ -1363,13 +1463,14 @@ impl GpuModel {
         out.fill(0.0);
         crate::cpu_moe::moe(&jobs, h, e, hp.n_ff_exp, hp.glu(), out);
         // gemma4 norms the MoE output on its own before adding it in.
-        let (x, o, n) = (if hp.gemma.is_some() { self.s.mo } else { self.s.x }, self.s.o, (t * e) as i32);
+        // gemma4 and qwen4exp: into the MoE output (normed / combined into the streams after).
+        let (x, o, n) = (if self.s.mo != 0 { self.s.mo } else { self.s.x }, self.s.o, (t * e) as i32);
         unsafe { result::memcpy_htod_async(o, &*out, self.stream.cu_stream()) }.expect("htod async");
         launch!(self, self.k.add_inplace, ((t * e).div_ceil(256) as u32, 1, 1), 256, [x, o, n]);
     }
 
     fn rs_bytes(&self) -> usize {
-        (self.slot.len() - self.n_kv_layers) * self.rs_layer * F
+        (self.slot.len() - self.n_kv_layers) * self.rs_layer * F + self.rs_ple
     }
 
     /// qwen35 Gated DeltaNet over one ubatch of `tc` rows of h (pieces as in forward_span), each
@@ -1447,11 +1548,57 @@ impl GpuModel {
             let (dnr, out) = (s.dn + (r0 * wd * F) as u64, s.attn + (r0 * vd * F) as u64);
             self.delta_scan(a, di, sq, dnr, r0, n, out, !self.verifying);
         }
-        let (wdi, dk, eps, nvi) = (wd as i32, q.dk as i32, hp.eps, q.nv as i32);
+        let (wdi, dk, eps, nvi, sig) = (wd as i32, q.dk as i32, hp.eps, q.nv as i32, q.sigmoid_gate as i32);
         let norm = *norm;
         let (attn, z) = (s.attn, s.dn + (ch * F) as u64);
-        launch!(self, self.k.gated_rmsnorm, ((tc * q.nv) as u32, 1, 1), q.dk as u32, [attn, z, wdi, norm, nvi, dk, eps]);
+        launch!(self, self.k.gated_rmsnorm, ((tc * q.nv) as u32, 1, 1), q.dk as u32, [attn, z, wdi, norm, nvi, dk, eps, sig]);
         s.attn
+    }
+
+    /// qwen4exp hyper-connection mix of `tc` tokens' streams at x (gamma `norm`): the block input
+    /// to h and, unless `inj` is 0 (the head mix has none), the inject weights (tc x HC) to inj.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix(&self, norm: Ptr, down: &Mat, up: &Mat, x: Ptr, h: Ptr, inj: Ptr, tc: usize) {
+        let (e, s) = (self.w.hp.n_embd, self.s);
+        let (xn, li, lo, g, ei, eps) = (s.hc_xn, s.hc_li, s.hc_lo, s.hc_g, e as i32, self.w.hp.eps);
+        launch!(self, self.k.rmsnorm_hc, ((tc * HC) as u32, 1, 1), 256, [xn, x, norm, ei, eps]);
+        self.mm(down, xn, li, tc);
+        let (ld, low) = (down.n_rows as i32, up.k as i32);
+        launch!(self, self.k.hc_lo, (tc as u32, 1, 1), 256, [lo, inj, li, ld, low]);
+        self.mm(up, lo, g, tc);
+        launch!(self, self.k.hc_gate, (e.div_ceil(256) as u32, tc as u32, 1), 256, [h, xn, g, ei]);
+    }
+
+    /// x[t][s] += 2 sigmoid(inj[t][s]) o[t] over `tc` tokens' streams.
+    fn hc_combine(&self, x: Ptr, o: Ptr, inj: Ptr, tc: usize) {
+        let e = self.w.hp.n_embd;
+        let ei = e as i32;
+        launch!(self, self.k.hc_combine, (e.div_ceil(256) as u32, (tc * HC) as u32, 1), 256, [x, o, inj, ei]);
+    }
+
+    /// The engram on one ubatch's streams at x, `emb` its gathered table rows on the host
+    /// (tc x key.k); conv history per piece's sequence, at the end of its `rs`.
+    fn ple(&self, p: &DPle, x: Ptr, emb: &[f32], tc: usize, ps: &[(usize, usize, usize, usize)]) {
+        let (e, s) = (self.w.hp.n_embd, self.s);
+        let (ei, eps, ch) = (e as i32, self.w.hp.eps, HC * e);
+        let rows = ((tc * HC) as u32, 1, 1);
+        self.htod(s.ple_emb, emb);
+        let (k, q, v, gt, nrm) = (s.ple_k, s.hc_xn, s.ple_v, s.ple_gt, s.hc_g);
+        self.mm(&p.key, s.ple_emb, k, tc);
+        let (nk, nq, nc) = (p.norm_key, p.norm_query, p.norm_conv);
+        launch!(self, self.k.rmsnorm_hc, rows, 256, [k, k, nk, ei, eps]);
+        launch!(self, self.k.rmsnorm_hc, rows, 256, [q, x, nq, ei, eps]);
+        self.mm(&p.value, s.ple_emb, v, tc);
+        launch!(self, self.k.ple_gate, rows, 256, [gt, k, q, v, ei]);
+        launch!(self, self.k.rmsnorm_hc, rows, 256, [nrm, gt, nc, ei, eps]);
+        let (chi, kern, dil, hist) = (ch as i32, p.kern as i32, p.dil as i32, ((p.kern - 1) * p.dil) as i32);
+        let conv = p.conv;
+        for &(sq, r0, n, _) in ps {
+            let st = self.rs[sq] + (self.rs_bytes() - self.rs_ple) as u64;
+            let (xr, gr, nr, ni) = (x + (r0 * ch * F) as u64, gt + (r0 * ch * F) as u64, nrm + (r0 * ch * F) as u64, n as i32);
+            launch!(self, self.k.ple_conv, (ch.div_ceil(256) as u32, n as u32, 1), 256, [xr, gr, nr, st, conv, chi, kern, dil]);
+            launch!(self, self.k.ple_conv_state, (ch.div_ceil(256) as u32, 1, 1), 256, [st, nr, chi, ni, hist]);
+        }
     }
 
     /// Serve up to `n` sequences at once (`Engine::n_seq`); drops every cached sequence.
@@ -1568,9 +1715,33 @@ impl GpuModel {
             launch!(self, self.k.rmsnorm_strided, (t as u32, 1, 1), 256, [g, g, en, ei, e2, eps]);
             launch!(self, self.k.rmsnorm_strided, (t as u32, 1, 1), 256, [gh, gh, hn, ei, e2, eps]);
             self.mm(&m.eh, s.gu, s.x, t);
+        } else if self.out_hc.is_some() {
+            // qwen4exp: HC streams per token, each starting as the embedding.
+            let xs: Vec<f32> = xe.chunks_exact(e).flat_map(|r| r.repeat(HC)).collect();
+            self.htod(s.x, &xs);
         } else {
             self.htod(s.x, &xe);
         }
+        // qwen4exp: the residual row width; the engram's table rows of every token, gathered on
+        // the host (n-grams over each sequence's earlier tokens).
+        let xw = if self.out_hc.is_some() { HC * e } else { e };
+        let ple_emb: Vec<f32> = match (&self.w.ple, &self.ple) {
+            (Some(wp), Some(dp)) => {
+                let mut v = Vec::with_capacity(t * dp.key.k);
+                let mut row = vec![0f32; dp.dh];
+                for &(sq, toks) in segs {
+                    let all = [&self.seqs[sq].toks[..], toks].concat();
+                    for p in all.len() - toks.len()..all.len() {
+                        for r in wp.hash.rows(&all, p) {
+                            dequant_row(wp.table.ty, self.w.g.row(&wp.table, r), &mut row);
+                            v.extend_from_slice(&row);
+                        }
+                    }
+                }
+                v
+            }
+            _ => vec![],
+        };
 
         let gated = hp.qwen35.is_some();
         let pt_row = |sq: usize| self.pt + (sq * (self.n_ctx / KV_PAGE) * 4) as u64;
@@ -1583,6 +1754,11 @@ impl GpuModel {
             let scale = if l.gemma.is_some() { 1.0 } else { 1.0 / (hd as f32).sqrt() };
             let kc = self.kv + (self.slot[li] * kv_arrays(hp) * self.n_ctx * self.kvt.row_bytes(kvm)) as u64;
             let vc = kc + (self.n_ctx * self.kvt.row_bytes(kvm)) as u64;
+            if l.hc.is_some() {
+                // The shared expert (per ubatch) and the experts sum into s.mo, combined into the
+                // streams after the experts.
+                unsafe { result::memset_d8_async(s.mo, 0, t * e * F, self.stream.cu_stream()) }.expect("memset");
+            }
             // --- attention, per ubatch; leaves each ubatch's normed FFN input in s.h ---
             let mut sels = vec![];
             let mut pred: Vec<usize> = vec![];
@@ -1602,11 +1778,17 @@ impl GpuModel {
             };
             let mut pending = None;
             for (ui, (&(c0, tc), ps)) in chunks.iter().zip(&pieces).enumerate() {
-                let (x, h, o) = (at(s.x, c0, e), at(s.h, c0, e), s.o);
+                let (x, h, o) = (at(s.x, c0, xw), at(s.h, c0, e), s.o);
                 let tn = tc as u32;
                 let (ks, vs) = (s.kvs, s.kvs + (tc * kvd * F) as u64);
+                if let Some(p) = self.ple.as_ref().filter(|p| p.layer == li) {
+                    self.ple(p, x, &ple_emb[c0 * p.key.k..(c0 + tc) * p.key.k], tc, ps);
+                }
                 let wn = l.attn_norm;
-                launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [h, x, wn, ei, eps]);
+                match &l.hc {
+                    Some([d, u, ..]) => self.hc_mix(wn, d, u, x, h, s.inj_a, tc),
+                    None => launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [h, x, wn, ei, eps]),
+                }
                 let wo_in = if let DAttn::Delta { .. } = &l.attn {
                     self.delta_net(&l.attn, self.slot[li], h, tc, ps)
                 } else if let DAttn::Gqa { wq, wk, wv } = &l.attn {
@@ -1681,7 +1863,8 @@ impl GpuModel {
                         128 => 1,
                         _ => 2,
                     };
-                    let (tcf, decf) = (&ak.tc[hi], &ak.dec[hi]);
+                    let tci = if hi == 2 && l.hc.is_some() { 3 } else { hi };
+                    let (tcf, decf) = (&ak.tc[tci], &ak.dec[hi]);
                     // A block holds 8 (64) / gq whole tokens; leftover rows idle when gq doesn't divide.
                     let (f, gy, bs) = if small { (decf, tc.div_ceil(8 / gq), 256) }
                         else { (tcf, tc.div_ceil(64 / gq), 128) };
@@ -1717,9 +1900,17 @@ impl GpuModel {
                     launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [o, o, wn, ei, eps]);
                 }
                 let n = (tc * e) as i32;
-                launch!(self, self.k.add_inplace, ((tc * e).div_ceil(256) as u32, 1, 1), 256, [x, o, n]);
                 let wn = l.ffn_norm;
-                launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [h, x, wn, ei, eps]);
+                match &l.hc {
+                    Some([_, _, d, u]) => {
+                        self.hc_combine(x, o, s.inj_a, tc);
+                        self.hc_mix(wn, d, u, x, h, at(s.inj_f, c0, HC), tc);
+                    }
+                    None => {
+                        launch!(self, self.k.add_inplace, ((tc * e).div_ceil(256) as u32, 1, 1), 256, [x, o, n]);
+                        launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [h, x, wn, ei, eps]);
+                    }
+                }
                 if let (Some(g), Some((gu, down))) = (&l.gemma, &l.ffn) {
                     // gemma4's dense MLP runs beside the MoE on its own norm; both are normed and
                     // summed after the experts (end of the layer).
@@ -1741,7 +1932,8 @@ impl GpuModel {
                         let (sg, h) = (l.shared_gate, h);
                         launch!(self, self.k.sigmoid_dot_scale, (tn, 1, 1), 256, [o, h, sg, ei]);
                     }
-                    launch!(self, self.k.add_inplace, ((tc * e).div_ceil(256) as u32, 1, 1), 256, [x, o, n]);
+                    let dst = if l.hc.is_some() { at(s.mo, c0, e) } else { x };
+                    launch!(self, self.k.add_inplace, ((tc * e).div_ceil(256) as u32, 1, 1), 256, [dst, o, n]);
                 }
                 let Some(router) = &l.router else { continue };
                 if n_expert == 1 {
@@ -1758,7 +1950,8 @@ impl GpuModel {
                 // Decode: also predict layer li+1's experts, its router on this post-attention x
                 // (top-8 recall ~84%). Read back with the router logits; prefetched below.
                 let next = self.layers.get(li + 1).and_then(|n| n.router.as_ref().map(|r| (n, r)));
-                let predict = t == 1 && next.is_some();
+                // ponytail: not for hyper-connections (the next mix, not one norm, makes its input).
+                let predict = t == 1 && next.is_some() && l.hc.is_none();
                 if let (true, Some((nl, nr))) = (predict, next) {
                     let wn = if nl.router_norm != 0 { nl.router_norm } else { nl.ffn_norm };
                     let (o, rl2) = (s.o, s.rl + (n_expert * F) as u64);
@@ -1914,7 +2107,7 @@ impl GpuModel {
             let down_off = (self.w.expert(wl, 0)[0].len() * 2) as u64;
             let (xg, gu, act, dbuf) = (s.xg, s.gu, s.act, s.db);
             // gemma4: the experts sum into s.mo, normed on its own at the end of the layer.
-            let moe_out = if l.gemma.is_some() { s.mo } else { s.x };
+            let moe_out = if l.gemma.is_some() || l.hc.is_some() { s.mo } else { s.x };
             if l.gemma.is_some() {
                 unsafe { result::memset_d8_async(s.mo, 0, t * e * F, self.stream.cu_stream()) }.expect("memset");
             }
@@ -2005,6 +2198,9 @@ impl GpuModel {
             if !cpu_ex.is_empty() {
                 self.cpu_experts(li, &cpu_ex, &by_expert, &hrows);
             }
+            if l.hc.is_some() {
+                self.hc_combine(s.x, s.mo, s.inj_f, t);
+            }
             if let Some(g) = &l.gemma {
                 // x = (x + post_ffw(post_mlp(mlp) + post_moe(moe))) * layer_output_scale
                 let (x, mo, ml, tn, n) = (s.x, s.mo, s.ml, t as u32, (t * e) as i32);
@@ -2019,6 +2215,9 @@ impl GpuModel {
         for &(sq, toks) in segs {
             let q = &mut self.seqs[sq];
             *(if mtp.is_some() { &mut q.mtp_past } else { &mut q.n_past }) += toks.len();
+            if self.ple.is_some() {
+                q.toks.extend_from_slice(toks);
+            }
         }
 
         if mtp.is_some() && !all_logits {
@@ -2046,8 +2245,11 @@ impl GpuModel {
             self.h_rows.clear(); // all_logits callers clear once and gather every span's rows
         }
         for (r0, nr) in rows {
-            let (x, h, nrn) = (at(s.x, r0, e), s.h, nr as u32);
-            launch!(self, self.k.rmsnorm, (nrn, 1, 1), 256, [h, x, wn, ei, eps]);
+            let (x, h, nrn) = (at(s.x, r0, xw), s.h, nr as u32);
+            match &self.out_hc {
+                Some([d, u]) => self.hc_mix(wn, d, u, x, h, 0, nr),
+                None => launch!(self, self.k.rmsnorm, (nrn, 1, 1), 256, [h, x, wn, ei, eps]),
+            }
             if self.mtp.is_some() {
                 let hr = self.dtoh(h, nr * e);
                 self.h_rows.extend(hr);
@@ -2164,7 +2366,7 @@ fn pin_experts(ctx: &Arc<CudaContext>, w: &Weights, total: usize) -> Option<Host
 
 fn check_ty(t: &TensorInfo) -> Result<(), String> {
     match t.ty {
-        GgmlType::F32 | GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4 => Ok(()),
+        GgmlType::F32 | GgmlType::BF16 | GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4 => Ok(()),
         ty => Err(format!("{}: {ty:?} has no CUDA matmul kernel yet", t.name)),
     }
 }
@@ -2271,6 +2473,7 @@ impl Engine for GpuModel {
         }
         let sq = &mut self.seqs[self.cur];
         sq.n_past = sq.n_past.min(n_past);
+        sq.toks.truncate(sq.n_past);
         sq.mtp_past = sq.mtp_past.min(sq.n_past.saturating_sub(1));
         if sq.n_past == 0 {
             sq.pend_h = None;
@@ -2320,7 +2523,8 @@ impl Engine for GpuModel {
     }
 
     fn verifies(&self) -> bool {
-        true
+        // ponytail: the engram's conv history isn't stashed and replayed by `accept`.
+        self.ple.is_none()
     }
 
     fn verify(&mut self, toks: &[u32]) -> Vec<f32> {

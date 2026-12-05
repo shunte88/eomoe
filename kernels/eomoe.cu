@@ -73,6 +73,57 @@ extern "C" __global__ void __launch_bounds__(256) gemm_f32(const uint8_t* w, uns
             if (r0 + tr + i < n_rows && t0 + tt + j < T) y[(size_t)(t0 + tt + j) * n_rows + r0 + tr + i] = acc[i][j];
 }
 
+__device__ __forceinline__ float ld_bf16(const uint16_t* p, size_t i) {
+    return __uint_as_float((unsigned)p[i] << 16);
+}
+
+// mm_f32 for bf16 W (qwen4exp's hyper-connection mixes and ssm_beta_alpha).
+extern "C" __global__ void mm_bf16(const uint8_t* w, unsigned long long row_bytes, int k,
+                                   const float* x, float* y, int n_rows) {
+    const int r = blockIdx.x, t = blockIdx.y;
+    const uint16_t* row = (const uint16_t*)(w + (size_t)r * row_bytes);
+    const float* xt = x + (size_t)t * k;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < k; i += blockDim.x) acc += ld_bf16(row, i) * xt[i];
+    acc = block_sum(acc);
+    if (threadIdx.x == 0) y[(size_t)t * n_rows + r] = acc;
+}
+
+// gemm_f32 for bf16 W: the same tiles, 4 weights per thread from one 8-byte load.
+extern "C" __global__ void __launch_bounds__(256) gemm_bf16(const uint8_t* w, unsigned long long row_bytes, int k,
+                                                            const float* x, float* y, int n_rows, int T) {
+    __shared__ float ws[16][68], xs[16][68];
+    const int r0 = blockIdx.x * 64, t0 = blockIdx.y * 64, tid = threadIdx.x;
+    const int tr = (tid & 15) * 4, tt = (tid >> 4) * 4, lr = tid >> 2, kq = (tid & 3) * 4;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < k; k0 += 16) {
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f), u = v;
+        if (r0 + lr < n_rows) {
+            const uint2 q = *(const uint2*)((const uint16_t*)(w + (size_t)(r0 + lr) * row_bytes) + k0 + kq);
+            v = make_float4(__uint_as_float(q.x << 16), __uint_as_float(q.x & 0xffff0000u), __uint_as_float(q.y << 16), __uint_as_float(q.y & 0xffff0000u));
+        }
+        if (t0 + lr < T) u = *(const float4*)(x + (size_t)(t0 + lr) * k + k0 + kq);
+        __syncthreads();
+        ws[kq][lr] = v.x; ws[kq + 1][lr] = v.y; ws[kq + 2][lr] = v.z; ws[kq + 3][lr] = v.w;
+        xs[kq][lr] = u.x; xs[kq + 1][lr] = u.y; xs[kq + 2][lr] = u.z; xs[kq + 3][lr] = u.w;
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 16; kk++) {
+            const float4 a = *(const float4*)&ws[kk][tr], b = *(const float4*)&xs[kk][tt];
+            const float av[4] = {a.x, a.y, a.z, a.w}, bv[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+#pragma unroll
+                for (int j = 0; j < 4; j++) acc[i][j] += av[i] * bv[j];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            if (r0 + tr + i < n_rows && t0 + tt + j < T) y[(size_t)(t0 + tt + j) * n_rows + r0 + tr + i] = acc[i][j];
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
     return v;
@@ -2062,9 +2113,11 @@ ATT_DEC(attention_dec_q4, 128, 4) ATT_DEC(attention_dec256_q4, 256, 4) ATT_DEC(a
 // warp w owns rows 16w..16w+15. K and V tiles of KT positions come into shared memory by cp.async
 // (V row-major; its B fragments via ldmatrix.trans). The online softmax runs on the accumulator
 // registers: thread (g = lane/4, tq = lane%4) holds rows g and g+8, columns 8n + 2tq + {0,1}.
-// Q and P are fed as f16 hi + lo pairs (two mmas each): ~f32 accuracy; K and V are exact f16.
-// HD 128: Q as f16 hi + lo, K tiles of 64. HD 256 (qwen35): Q plain f16 (as llama.cpp's FA) and K
-// tiles of 32, so Q, the output and the scores fit in registers. HD 64 (gpt-oss): as 128.
+// P is fed as f16 hi + lo (two mmas): ~f32 accuracy; K and V are exact f16. Q: hi + lo when LO
+// (HD 64, 128 and the _hl 256 variants), else plain f16 as llama.cpp's FA. Plain Q costs Qwen4 a
+// top-20 |dlogprob| of 0.12 vs its f32 reference (hi + lo: 1e-4, no slower), so it takes _hl; the
+// other HD 256 models (gemma4, qwen35) track their llama.cpp oracle closer with plain Q, and their
+// gates sit at its floor. K tiles of 64 (HD 64, 128) or 32 (HD 256).
 // G <= 64: a block holds 64 / G tokens, rows past (64 / G) * G are padding. window > 0: position p is visible from t only if p > t - window (tiles
 // wholly before the block's first visible position are skipped). sinks (may be null): per-head
 // logit added to the softmax denominator, folded into split 0's state.
@@ -2075,11 +2128,10 @@ __device__ __forceinline__ void ldsm2t(uint32_t* r, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
                  : "=r"(r[0]), "=r"(r[1]) : "r"((unsigned)__cvta_generic_to_shared(p)));
 }
-template <int HD, int KT, int KQ>
+template <int HD, int KT, int KQ, bool LO>
 __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc, const char* vc, const int* pt, float* out,
                                                   int nh, int nkv, int n_past, int T, float scale, float* part,
                                                   const float* sinks, int window) {
-    constexpr bool LO = HD <= 128;
     constexpr int NK = HD / 16, NO = HD / 8, NS = KT / 8;
     __shared__ __align__(16) __half sk[KT][HD + 8];
     __shared__ __align__(16) __half sv[KT][HD + 8];
@@ -2213,15 +2265,16 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc
             *(float2*)(out + row * HD + 8 * n + 2 * tq) = make_float2(o[n][2 * i] / l[i], o[n][2 * i + 1] / l[i]);
     }
 }
-#define ATT_TC(NAME, HD, KT, KQ)                                                                                   \
+#define ATT_TC(NAME, HD, KT, KQ, LO)                                                                                 \
     extern "C" __global__ void __launch_bounds__(128) NAME(const float* q, const char* kc, const char* vc, const int* pt,  \
                                                            float* out, int nh, int nkv, int n_past, int T, float scale,    \
                                                            float* part, const float* sinks, int window) {                  \
-        attention_tc_impl<HD, KT, KQ>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);               \
+        attention_tc_impl<HD, KT, KQ, LO>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);               \
     }
-ATT_TC(attention_tc, 128, 64, 16) ATT_TC(attention_tc64, 64, 64, 16) ATT_TC(attention_tc256, 256, 32, 16)
-ATT_TC(attention_tc_q8, 128, 64, 8) ATT_TC(attention_tc64_q8, 64, 64, 8) ATT_TC(attention_tc256_q8, 256, 32, 8)
-ATT_TC(attention_tc_q4, 128, 64, 4) ATT_TC(attention_tc64_q4, 64, 64, 4) ATT_TC(attention_tc256_q4, 256, 32, 4)
+ATT_TC(attention_tc, 128, 64, 16, true) ATT_TC(attention_tc64, 64, 64, 16, true) ATT_TC(attention_tc256, 256, 32, 16, false)
+ATT_TC(attention_tc_q8, 128, 64, 8, true) ATT_TC(attention_tc64_q8, 64, 64, 8, true) ATT_TC(attention_tc256_q8, 256, 32, 8, false)
+ATT_TC(attention_tc_q4, 128, 64, 4, true) ATT_TC(attention_tc64_q4, 64, 64, 4, true) ATT_TC(attention_tc256_q4, 256, 32, 4, false)
+ATT_TC(attention_tc256_hl, 256, 32, 16, true) ATT_TC(attention_tc256_hl_q8, 256, 32, 8, true) ATT_TC(attention_tc256_hl_q4, 256, 32, 4, true)
 #define ATT_GEN(NAME, KQ)                                                                                          \
     extern "C" __global__ void NAME(const float* q, const char* kc, const char* vc, const int* pt, float* out, int nh, \
                                     int nkv, int hd, int n_past, float scale, const float* sinks, int window) {        \
@@ -2808,15 +2861,16 @@ extern "C" __global__ void __launch_bounds__(128) gated_delta_t(const float* c, 
     }
 }
 
-// x (rows of heads x d) = rmsnorm(x, w) * silu(z) per d-wide head; z rows `z_stride` apart.
-// grid n * heads, block d.
+// x (rows of heads x d) = rmsnorm(x, w) * silu(z) (sig: sigmoid(z), qwen4exp) per d-wide head;
+// z rows `z_stride` apart. grid n * heads, block d.
 extern "C" __global__ void gated_rmsnorm(float* x, const float* z, int z_stride, const float* w,
-                                         int heads, int d, float eps) {
+                                         int heads, int d, float eps, int sig) {
     float* r = x + (size_t)blockIdx.x * d;
     const float zv = z[(size_t)(blockIdx.x / heads) * z_stride + (blockIdx.x % heads) * d + threadIdx.x];
     const float v = r[threadIdx.x];
     const float sc = 1.0f / sqrtf(block_sum(v * v) / d + eps);
-    r[threadIdx.x] = v * sc * w[threadIdx.x] * zv / (1.0f + expf(-zv));
+    // silu keeps its original association: qwen35 gates sit at their floor.
+    r[threadIdx.x] = sig ? v * sc * w[threadIdx.x] / (1.0f + expf(-zv)) : v * sc * w[threadIdx.x] * zv / (1.0f + expf(-zv));
 }
 
 // src rows of heads x [q (hd) | gate (hd)] -> q and gate, each heads x hd. grid n * heads, block hd.
@@ -2930,4 +2984,82 @@ extern "C" __global__ void mamba_gate_norm(float* y, const float* z, int z_strid
     }
     const float r = rsqrtf(block_sum(ss) / gs + eps);
     for (int i = threadIdx.x; i < gs; i += blockDim.x) yr[i] = yr[i] * r * w[o + i];
+}
+
+// ---- qwen4exp (Qwen4): 4 hyper-connection streams per token, the PLE engram ----
+
+// Per-stream RMS norm: row r of the T x 4 rows of n takes gamma w[(r % 4) * n ..]. grid T * 4.
+extern "C" __global__ void rmsnorm_hc(float* y, const float* x, const float* w, int n, float eps) {
+    const size_t r = blockIdx.x;
+    rmsnorm_row(y + r * n, x + r * n, w + (r & 3) * n, n, eps);
+}
+
+// Mix rows li (T x ld, ld = low [+ 4 inject]), all / 4: lo = silu(li[..low]), inj = li[low..].
+// grid T, block 256.
+extern "C" __global__ void hc_lo(float* lo, float* inj, const float* li, int ld, int low) {
+    const size_t t = blockIdx.x;
+    for (int i = threadIdx.x; i < ld; i += blockDim.x) {
+        const float v = li[t * ld + i] / 4.0f;
+        if (i < low) lo[t * low + i] = v / (1.0f + expf(-v));
+        else inj[t * 4 + i - low] = v;
+    }
+}
+
+// Block input h[t] = sum_s xn[t][s] * sigmoid(g[t][s]) / 4. grid (ceil(n / 256), T), block 256.
+extern "C" __global__ void hc_gate(float* h, const float* xn, const float* g, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const size_t t = blockIdx.y;
+    float acc = 0.0f;
+    for (int s = 0; s < 4; s++) {
+        const size_t j = (t * 4 + s) * n + i;
+        acc += xn[j] / (1.0f + expf(-g[j])) / 4.0f;
+    }
+    h[t * n + i] = acc;
+}
+
+// x[t][s] += 2 sigmoid(inj[t][s]) o[t]. grid (ceil(n / 256), T * 4), block 256.
+extern "C" __global__ void hc_combine(float* x, const float* o, const float* inj, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const size_t r = blockIdx.y;
+    x[r * n + i] += 2.0f / (1.0f + expf(-inj[r])) * o[(r >> 2) * n + i];
+}
+
+// Engram gate per (token, stream) row r: s = key[r] . query[r] / sqrt(n),
+// out[r] = value[r / 4] * sigmoid(sign(s) sqrt(max(|s|, 1e-6))). grid T * 4, block 256.
+extern "C" __global__ void ple_gate(float* out, const float* key, const float* query, const float* value, int n) {
+    const size_t r = blockIdx.x;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) acc += key[r * n + i] * query[r * n + i];
+    const float s = block_sum(acc) / sqrtf((float)n);
+    const float sg = s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f);
+    const float g = 1.0f / (1.0f + expf(-sg * sqrtf(fmaxf(fabsf(s), 1e-6f))));
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[r * n + i] = value[(r >> 2) * n + i] * g;
+}
+
+// Engram conv over buf = [state (hist = (kern - 1) * dil rows) | nrm (rows)], ch channels:
+// x[t][c] += gated[t][c] + silu(sum_k w[c * kern + k] * buf[t + k * dil][c]). grid (ceil(ch / 256), rows).
+extern "C" __global__ void ple_conv(float* x, const float* gated, const float* nrm, const float* state,
+                                    const float* w, int ch, int kern, int dil) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    const int t = blockIdx.y, hist = (kern - 1) * dil;
+    float v = 0.0f;
+    for (int k = 0; k < kern; k++) {
+        const int j = t + k * dil;
+        v += w[c * kern + k] * (j < hist ? state[(size_t)j * ch + c] : nrm[(size_t)(j - hist) * ch + c]);
+    }
+    const size_t o = (size_t)t * ch + c;
+    x[o] += gated[o] + v / (1.0f + expf(-v));
+}
+
+// state = the last hist rows of [state | nrm (rows)], in place. grid ceil(ch / 256), block 256.
+extern "C" __global__ void ple_conv_state(float* state, const float* nrm, int ch, int rows, int hist) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    for (int j = 0; j < hist; j++) {
+        const int src = j + rows;
+        state[(size_t)j * ch + c] = src < hist ? state[(size_t)src * ch + c] : nrm[(size_t)(src - hist) * ch + c];
+    }
 }

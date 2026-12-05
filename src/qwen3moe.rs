@@ -198,6 +198,8 @@ pub struct Qwen35 {
     pub d_conv: usize,
     /// qwen3next (Qwen3-Coder-Next): v head h reads k head h / (nv / nk); qwen35moe: h % nk.
     pub grouped: bool,
+    /// qwen4exp: the output gate is sigmoid(z) (qwen35: silu(z)).
+    pub sigmoid_gate: bool,
 }
 
 /// MLA widths and the routed experts' weight scale of GLM-4.7-Flash.
@@ -234,14 +236,17 @@ pub struct Moe {
 }
 
 pub struct Layer {
+    /// qwen4exp: the attention hyper-connection mix's per-stream gamma {e, 4} (see `hc`).
     pub attn_norm: TensorInfo,
     pub attn: Attn,
     pub wo: TensorInfo,
     /// qwen3moe only.
     pub q_norm: Option<TensorInfo>,
     pub k_norm: Option<TensorInfo>,
-    /// The MoE input norm (gpt-oss: post_attention_norm).
+    /// The MoE input norm (gpt-oss: post_attention_norm; qwen4exp: the FFN mix's gamma).
     pub ffn_norm: TensorInfo,
+    /// qwen4exp: the hyper-connection mixes' [down | inject] and up, attention's then the FFN's.
+    pub hc: Option<[TensorInfo; 4]>,
     /// gpt-oss only: biases of q, k, v, o, router, gate/up/down experts; attention sinks.
     pub bias: Option<[TensorInfo; 8]>,
     pub sinks: Option<TensorInfo>,
@@ -270,12 +275,30 @@ pub struct Weights {
     pub hp: Hparams,
     pub layers: Vec<Layer>,
     pub tok_embd: TensorInfo,
+    /// qwen4exp: the head mix's gamma {e, 4}, its down and up in `out_hc`.
     pub out_norm: TensorInfo,
+    pub out_hc: Option<[TensorInfo; 2]>,
     pub output: TensorInfo,
+    /// qwen4exp: the n-gram engram, before layer `Ple::layer`'s attention mix.
+    pub ple: Option<Ple>,
     /// Bonsai 2.5 (prism.hadamard): Hadamard-folded weights, their activation transforms.
     pub had: Option<crate::hadamard::Hadamard>,
     /// qwen35's MTP (nextn) block, a draft head for speculative decoding.
     pub mtp: Option<Mtp>,
+}
+
+/// qwen4exp's engram (src/qwen35.rs `CpuModel::ple`): key {e, 4e}, value {e, e} and the per-stream
+/// norms over 16 gathered IQ4_NL table rows per token, a dilated depthwise conv (taps dequantized).
+pub struct Ple {
+    pub layer: usize,
+    pub key: TensorInfo,
+    pub value: TensorInfo,
+    pub norm_key: TensorInfo,
+    pub norm_query: TensorInfo,
+    pub norm_conv: TensorInfo,
+    pub conv: Vec<f32>,
+    pub table: TensorInfo,
+    pub hash: crate::qwen35::PleHash,
 }
 
 /// The MTP block: x = eh_proj([rms(emb(tok)) enorm | rms(h) hnorm]) through `layer` (full
@@ -292,7 +315,7 @@ pub struct Mtp {
 impl Weights {
     pub fn load(g: Gguf) -> Result<Self, String> {
         let arch = g.str("general.architecture").unwrap_or("").to_string();
-        if !["qwen3moe", "gpt-oss", "deepseek2", "qwen35moe", "qwen3next", "qwen35", "gemma4", "flint"].contains(&arch.as_str()) {
+        if !["qwen3moe", "gpt-oss", "deepseek2", "qwen35moe", "qwen3next", "qwen35", "qwen4exp", "gemma4", "flint"].contains(&arch.as_str()) {
             return Err(format!("unsupported architecture {arch:?}"));
         }
         let oai = arch == "gpt-oss";
@@ -315,8 +338,9 @@ impl Weights {
         } else {
             None
         };
-        let qwen35 = if arch.starts_with("qwen35") || arch == "qwen3next" {
-            Some(Qwen35 { nk: u("ssm.group_count")?, nv: u("ssm.time_step_rank")?, dk: u("ssm.state_size")?, d_conv: u("ssm.conv_kernel")?, grouped: arch == "qwen3next" })
+        let qwen4 = arch == "qwen4exp";
+        let qwen35 = if arch.starts_with("qwen35") || arch == "qwen3next" || qwen4 {
+            Some(Qwen35 { nk: u("ssm.group_count")?, nv: u("ssm.time_step_rank")?, dk: u("ssm.state_size")?, d_conv: u("ssm.conv_kernel")?, grouped: arch == "qwen3next", sigmoid_gate: qwen4 })
         } else {
             None
         };
@@ -404,11 +428,13 @@ impl Weights {
                 let (is_glm, is_q35, delta) = (hp.glm.is_some(), hp.qwen35.is_some(), recurrent.get(i).copied().unwrap_or(false));
                 let qwen = |s: &str| if oai || is_glm || delta { Ok(None) } else { b(s).map(Some) };
                 Ok(Layer {
-                    attn_norm: b("attn_norm")?,
+                    attn_norm: b(if qwen4 { "hc_attn_norm" } else { "attn_norm" })?,
                     attn: if delta {
                         Attn::Delta {
                             proj: match &hp.qwen35 {
                                 Some(q) if q.grouped => unfuse(&b("ssm_in")?, &b("ssm_ba")?, q),
+                                // Merged: [qkv | z] and [beta | alpha].
+                                _ if qwen4 => vec![b("attn_qkv_gate")?, b("ssm_beta_alpha")?],
                                 _ => vec![b("attn_qkv")?, b("attn_gate")?, b("ssm_beta")?, b("ssm_alpha")?],
                             },
                             dt_bias: bias("ssm_dt")?,
@@ -425,7 +451,16 @@ impl Weights {
                     wo: b(if delta { "ssm_out" } else { "attn_output" })?,
                     q_norm: qwen("attn_q_norm")?,
                     k_norm: qwen("attn_k_norm")?,
-                    ffn_norm: b(if oai || is_q35 { "post_attention_norm" } else if is_gemma { "pre_ffw_norm_2" } else { "ffn_norm" })?,
+                    ffn_norm: b(if qwen4 {
+                        "hc_ffn_norm"
+                    } else if oai || is_q35 {
+                        "post_attention_norm"
+                    } else if is_gemma {
+                        "pre_ffw_norm_2"
+                    } else {
+                        "ffn_norm"
+                    })?,
+                    hc: if qwen4 { Some([b("hc_attn_down_inject")?, b("hc_attn_up")?, b("hc_ffn_down_inject")?, b("hc_ffn_up")?]) } else { None },
                     bias: if oai {
                         let n = ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate_inp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];
                         Some(n.map(bias).into_iter().collect::<Result<Vec<_>, _>>()?.try_into().unwrap())
@@ -477,13 +512,27 @@ impl Weights {
         } else {
             None
         };
+        let ple = match g.arr(&format!("{arch}.ple.layers")) {
+            Some([v @ (crate::gguf::Value::U64(_) | crate::gguf::Value::I64(_))]) if qwen4 => {
+                let l = match v { crate::gguf::Value::U64(l) => *l as usize, crate::gguf::Value::I64(l) => *l as usize, _ => unreachable!() };
+                let b = |s: &str| t(format!("blk.{l}.{s}.weight"));
+                let conv_t = b("ple_conv1d")?;
+                let mut conv = vec![0f32; conv_t.dims.iter().product::<u64>() as usize];
+                crate::quant::dequant_row(conv_t.ty, g.data(&conv_t), &mut conv);
+                Some(Ple { layer: l, key: b("ple_key")?, value: b("ple_value")?, norm_key: b("ple_norm_key")?, norm_query: b("ple_norm_query")?, norm_conv: b("ple_norm_conv")?, conv, table: t("per_layer_token_embd.weight".into())?, hash: crate::qwen35::PleHash::from_gguf(&g, &arch)? })
+            }
+            Some(_) if qwen4 => return Err("qwen4exp: exactly one PLE layer is supported".into()),
+            _ => None,
+        };
         let gdn = hp.qwen35.as_ref().map(|q| (q.nv, q.nk));
         let had = crate::hadamard::Hadamard::load(&g, |n| g.tensor(n).map(|t| t.dims[0] as usize), gdn)?;
         Ok(Self {
             mtp,
             had,
             tok_embd: t("token_embd.weight".into())?,
-            out_norm: t("output_norm.weight".into())?,
+            out_norm: t(if qwen4 { "output_hc_norm.weight" } else { "output_norm.weight" }.into())?,
+            out_hc: if qwen4 { Some([t("output_hc_down.weight".into())?, t("output_hc_up.weight".into())?]) } else { None },
+            ple,
             output,
             g,
             hp,
@@ -638,7 +687,7 @@ mod tests {
         // 2 k heads, 4 v heads, width 1: ssm_in per k head is [q | k | v v | z z], ssm_ba [b b | a a].
         use crate::gguf::{GgmlType, TensorInfo};
         let t = |rows: u64| TensorInfo { name: String::new(), dims: vec![1, rows], ty: GgmlType::F32, offset: 0, file: 0, size: rows as usize * 4 };
-        let q = super::Qwen35 { nk: 2, nv: 4, dk: 1, d_conv: 4, grouped: true };
+        let q = super::Qwen35 { nk: 2, nv: 4, dk: 1, d_conv: 4, grouped: true, sigmoid_gate: false };
         let rows = |v: &[TensorInfo]| v.iter().flat_map(|p| p.offset / 4..(p.offset + p.size) / 4).collect::<Vec<_>>();
         let v = super::unfuse(&t(12), &t(8), &q);
         // 4 pieces per k head from ssm_in, then 2 from ssm_ba.

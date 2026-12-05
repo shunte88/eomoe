@@ -96,6 +96,16 @@ pub struct PleHash {
 }
 
 impl PleHash {
+    pub fn from_gguf(g: &Gguf, arch: &str) -> Result<Self, String> {
+        let k = |k: &str| format!("{arch}.ple.{k}");
+        let u64s = |n: &str| -> Result<Vec<u64>, String> {
+            let a = g.arr(&k(n)).ok_or(format!("missing {}", k(n)))?;
+            a.iter().map(|v| match v { Value::U64(x) => Ok(*x), Value::I64(x) => Ok(*x as u64), _ => Err(format!("{}: not an integer", k(n))) }).collect()
+        };
+        let u = |n: &str| g.u64(&k(n)).ok_or(format!("missing {}", k(n)));
+        Ok(Self { mult: u64s("layer_multipliers")?, offsets: u64s("head_offsets")?, vocab: u64s("head_vocab_sizes")?, per_gram: u("heads_per_ngram")? as usize, eos: u("eos_token_id")? as u32 })
+    }
+
     /// Table rows for the token at position p of `toks` (n-gram = toks[p], toks[p-1], ...).
     /// A missing or <|endoftext|> predecessor cuts the context: it and every older one read as eos.
     pub fn rows(&self, toks: &[u32], p: usize) -> Vec<usize> {
@@ -225,7 +235,7 @@ impl CpuModel {
                         norm_conv: w("ple_norm_conv")?,
                         conv,
                         table: t("per_layer_token_embd.weight")?,
-                        hash: PleHash { mult: u64s("ple.layer_multipliers")?, offsets: u64s("ple.head_offsets")?, vocab: u64s("ple.head_vocab_sizes")?, per_gram: u("ple.heads_per_ngram")?, eos: u("ple.eos_token_id")? as u32 },
+                        hash: PleHash::from_gguf(&g, &arch)?,
                     }))
                 } else {
                     None
