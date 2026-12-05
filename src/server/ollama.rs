@@ -322,7 +322,7 @@ impl Format for Ollama {
     fn on(&mut self, out: &Out) -> Vec<String> {
         self.a.on(out);
         match out {
-            Out::Start { .. } => vec![],
+            Out::Start { .. } | Out::Call { .. } => vec![],
             Out::Text(t) => vec![format!("{}\n", self.line(t, false))],
             Out::Reasoning(t) => vec![format!("{}\n", self.line_thinking("", t, false))],
             Out::End { .. } => {

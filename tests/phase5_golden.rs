@@ -105,8 +105,9 @@ fn keys(v: &Value) -> Vec<String> {
 fn api_matches_oracle() {
     // Fixed expert cache: the default (all free VRAM) moved with the kernel file size, and at
     // 561-562 slots per group a CPU-run expert tips a near-tie token in chat_tool (text before
-    // the tool call) where 563 and this 550 match the oracle.
-    gate("api.json", &["--cache-mib", "3000"]);
+    // the tool call) where 563 and 550 matched the oracle. Later kernels moved the tie again: 2500
+    // and 3000 MiB both put text before the call (also at b0ca0c9, before lookup drafting); 3500 matches.
+    gate("api.json", &["--cache-mib", "3500"]);
 }
 
 #[test]

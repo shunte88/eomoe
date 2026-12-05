@@ -238,6 +238,9 @@ enum Out {
     Start { n_prompt: usize, n_cached: usize },
     Text(String),
     Reasoning(String),
+    /// Tool call `index` as it is written: `name` non-empty starts it, then `args` extend its arguments.
+    /// Every call arrives this way before `End`, whose `calls` are the same calls whole.
+    Call { index: usize, name: String, args: String },
     End { calls: Vec<ToolCall>, finish: Finish, n_out: usize, stop_word: Option<String>, timings: Timings },
     /// Generation failed after the response started.
     Error(Value),
@@ -381,6 +384,7 @@ impl App {
             let mut finish = None;
             let (mut t0, mut t1) = (std::time::Instant::now(), None);
             let mut started = false;
+            let mut streamed = CallStream::default();
             loop {
                 let g = match deadline {
                     Some(d) => match tokio::time::timeout_at(d, grx.recv()).await {
@@ -417,6 +421,9 @@ impl App {
                         if !text.is_empty() {
                             otx.send(Out::Text(text)).ok();
                         }
+                        for o in streamed.diff(&split.partial(&chat.tools)) {
+                            otx.send(o).ok();
+                        }
                         if hit {
                             finish = Some(Finish::Stop);
                             break;
@@ -439,11 +446,42 @@ impl App {
             if !text.is_empty() {
                 otx.send(Out::Text(text)).ok();
             }
+            for o in streamed.diff(&calls) {
+                otx.send(o).ok();
+            }
             let t1 = t1.unwrap_or_else(std::time::Instant::now);
             let timings = Timings { prompt_ms: (t1 - t0).as_secs_f64() * 1e3, predicted_ms: t1.elapsed().as_secs_f64() * 1e3 };
             otx.send(Out::End { calls, finish, n_out, stop_word: stops.hit, timings }).ok();
         });
         Ok(orx)
+    }
+}
+
+/// The tool-call arguments sent so far, per call.
+#[derive(Default)]
+struct CallStream(Vec<String>);
+
+impl CallStream {
+    /// `Out::Call`s that bring the client up to `calls`, whose arguments extend what was sent.
+    fn diff(&mut self, calls: &[ToolCall]) -> Vec<Out> {
+        let mut v = vec![];
+        for (index, c) in calls.iter().enumerate() {
+            match self.0.get(index) {
+                None => {
+                    v.push(Out::Call { index, name: c.name.clone(), args: c.arguments.clone() });
+                    self.0.push(c.arguments.clone());
+                }
+                Some(sent) => match c.arguments.strip_prefix(sent.as_str()) {
+                    Some("") => {}
+                    Some(d) => {
+                        v.push(Out::Call { index, name: String::new(), args: d.to_owned() });
+                        self.0[index] = c.arguments.clone();
+                    }
+                    None => log::warn!("tool call {index}: streamed arguments {sent:?} are not a prefix of {:?}", c.arguments),
+                },
+            }
+        }
+        v
     }
 }
 
@@ -461,6 +499,14 @@ impl Split {
             Split::Qwen(s) => (String::new(), s.push(t)),
             Split::Harmony(h) => h.push(t),
             Split::Think(g) => g.push(t),
+        }
+    }
+    /// The tool calls so far, arguments possibly cut short (see `Splitter::partial`).
+    fn partial(&self, tools: &Value) -> Vec<ToolCall> {
+        match self {
+            Split::Qwen(s) => s.partial(tools),
+            Split::Think(g) => g.partial(tools),
+            Split::Harmony(_) => vec![],
         }
     }
     fn finish(self, tools: &Value) -> (String, String, Vec<ToolCall>) {
@@ -775,8 +821,13 @@ impl Acc {
             Out::Start { n_prompt, n_cached } => (self.n_prompt, self.n_cached) = (*n_prompt, *n_cached),
             Out::Text(t) => self.text += t,
             Out::Reasoning(t) => self.reasoning += t,
+            Out::Call { index, name, args } => match self.calls.get_mut(*index) {
+                Some(c) => c.1.arguments += args,
+                None => self.calls.push((rand_id(), ToolCall { name: name.clone(), arguments: args.clone() })),
+            },
             Out::End { calls, finish, n_out, stop_word, timings } => {
-                self.calls = calls.iter().map(|c| (rand_id(), c.clone())).collect();
+                // The streamed calls keep their ids; the whole calls are the reference.
+                self.calls = calls.iter().enumerate().map(|(i, c)| (self.calls.get(i).map_or_else(rand_id, |s| s.0.clone()), c.clone())).collect();
                 (self.finish, self.n_out, self.stop_word, self.timings) = (Some(*finish), *n_out, stop_word.clone(), *timings);
             }
             Out::Error(_) => {}
@@ -851,13 +902,20 @@ impl Format for Anthropic {
                 v.push(sse(json!({"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": t}})));
                 v
             }
+            Out::Call { index, name, args } => {
+                // Text and reasoning are over once a call starts, so the block index is fixed.
+                let (i, mut v) = (self.think_open as usize + self.text_open as usize + index, vec![]);
+                if !name.is_empty() {
+                    v.push(sse(json!({"type": "content_block_start", "index": i, "content_block": {"type": "tool_use", "id": self.a.calls[*index].0, "name": name}})));
+                }
+                if !args.is_empty() {
+                    v.push(sse(json!({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": args}})));
+                }
+                v
+            }
             Out::End { .. } => {
                 let base = self.think_open as usize + self.text_open as usize;
                 let mut v = vec![];
-                for (k, (id, c)) in self.a.calls.iter().enumerate() {
-                    v.push(sse(json!({"type": "content_block_start", "index": base + k, "content_block": {"type": "tool_use", "id": id, "name": c.name}})));
-                    v.push(sse(json!({"type": "content_block_delta", "index": base + k, "delta": {"type": "input_json_delta", "partial_json": c.arguments}})));
-                }
                 if self.think_open {
                     // An empty signature: no cryptographic verification for local models.
                     v.push(sse(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": ""}})));
@@ -969,14 +1027,20 @@ impl Format for Responses {
                 v.push(with(ix(self), "response.output_text.delta", json!({"delta": t})));
                 v
             }
+            Out::Call { index, name, args } => {
+                let (k, mut v) = (self.think_open as usize + self.text_open as usize + index, vec![]);
+                let fc = format!("fc_{}", self.a.calls[*index].0);
+                if !name.is_empty() {
+                    v.push(sse(json!({"type": "response.output_item.added", "output_index": k, "item": {"id": fc, "arguments": "", "call_id": format!("call_{}", self.a.calls[*index].0), "name": name, "type": "function_call", "status": "in_progress"}})));
+                }
+                if !args.is_empty() {
+                    v.push(sse(json!({"type": "response.function_call_arguments.delta", "delta": args, "item_id": fc, "output_index": k})));
+                }
+                v
+            }
             Out::End { .. } => {
                 let base = self.think_open as usize + self.text_open as usize;
                 let mut v = vec![];
-                for (k, (id, c)) in self.a.calls.iter().enumerate() {
-                    let fc = format!("fc_{id}");
-                    v.push(sse(json!({"type": "response.output_item.added", "output_index": base + k, "item": {"id": fc, "arguments": "", "call_id": format!("call_{id}"), "name": c.name, "type": "function_call", "status": "in_progress"}})));
-                    v.push(sse(json!({"type": "response.function_call_arguments.delta", "delta": c.arguments, "item_id": fc, "output_index": base + k})));
-                }
                 if self.think_open {
                     v.push(sse(json!({"type": "response.output_item.done", "output_index": 0, "item": self.rs_item(false)})));
                 }
@@ -1028,10 +1092,12 @@ impl Format for ChatCmpl {
             Out::Start { .. } => vec![self.delta(json!({"role": "assistant", "content": null}))],
             Out::Text(t) => vec![self.delta(json!({"content": t}))],
             Out::Reasoning(t) => vec![self.delta(json!({"reasoning_content": t}))],
+            Out::Call { index, name, args } if !name.is_empty() => {
+                vec![self.delta(json!({"tool_calls": [{"index": index, "id": self.a.calls[*index].0, "type": "function", "function": {"name": name, "arguments": args}}]}))]
+            }
+            Out::Call { index, args, .. } => vec![self.delta(json!({"tool_calls": [{"index": index, "function": {"arguments": args}}]}))],
             Out::End { .. } => {
-                let mut v: Vec<String> = self.a.calls.iter().enumerate().map(|(k, (id, c))| {
-                    self.delta(json!({"tool_calls": [{"index": k, "id": id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}]}))
-                }).collect();
+                let mut v = vec![];
                 let mut tail = vec![self.chunk(json!([{"finish_reason": self.a.oai_finish(), "index": 0, "delta": {}}]))];
                 if self.include_usage {
                     let mut u = self.chunk(json!([]));
@@ -1141,7 +1207,7 @@ impl Format for TextCmpl {
     fn on(&mut self, out: &Out) -> Vec<String> {
         self.a.on(out);
         match out {
-            Out::Start { .. } | Out::Reasoning(_) => vec![],
+            Out::Start { .. } | Out::Reasoning(_) | Out::Call { .. } => vec![],
             Out::Text(t) => vec![format!("data: {}\n\n", self.chunk(t, Value::Null))],
             Out::End { .. } => {
                 let mut v = vec![];
@@ -1179,7 +1245,7 @@ impl Format for Native {
     fn on(&mut self, out: &Out) -> Vec<String> {
         self.a.on(out);
         match out {
-            Out::Start { .. } | Out::Reasoning(_) => vec![],
+            Out::Start { .. } | Out::Reasoning(_) | Out::Call { .. } => vec![],
             Out::Text(t) => {
                 self.n_text += 1;
                 let c = json!({"index": 0, "content": t, "tokens": [], "stop": false, "id_slot": -1, "tokens_predicted": self.n_text, "tokens_evaluated": self.a.n_prompt});

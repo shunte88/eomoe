@@ -81,6 +81,15 @@ impl Splitter {
         text
     }
 
+    /// The calls so far, for streaming: each `arguments` is a prefix of what `finish` will return
+    /// (Qwen `<function=…>` calls only; other dialects' calls arrive whole at `finish`).
+    pub fn partial(&self, tools: &serde_json::Value) -> Vec<ToolCall> {
+        match (self.in_calls, self.dialect) {
+            (true, Dialect::Qwen) => calls(&self.held, tools, true),
+            _ => vec![],
+        }
+    }
+
     /// End of generation: (remaining content, tool calls). Text after the calls is dropped.
     pub fn finish(self, tools: &serde_json::Value) -> (String, Vec<ToolCall>) {
         if self.in_calls {
@@ -150,6 +159,11 @@ impl ThinkSplit {
         let keep = ends.iter().flat_map(|m| (1..m.len()).filter(|&n| h.ends_with(&m[..n]))).max().unwrap_or(0);
         let r: String = h.drain(..h.len() - keep).collect();
         (r, String::new())
+    }
+
+    /// The tool calls so far (`Splitter::partial`).
+    pub fn partial(&self, tools: &serde_json::Value) -> Vec<ToolCall> {
+        self.calls.partial(tools)
     }
 
     /// End of generation: (reasoning, content) still held, and the tool calls.
@@ -287,6 +301,15 @@ fn strip_nl(s: &str) -> &str {
 
 /// Every complete `<function=…>` block, in order.
 pub fn parse(s: &str, tools: &serde_json::Value) -> Vec<ToolCall> {
+    calls(s, tools, false)
+}
+
+/// Ends of a parameter's value; a held-back suffix of the value may grow into one.
+const VALUE_ENDS: [&str; 3] = ["</parameter>", "<parameter=", "</function>"];
+
+/// `parse`; `partial`: `s` is still being written, so the last open call's arguments stop at what
+/// is final: closed parameters, then a string parameter's value so far (no closing quote or brace).
+fn calls(s: &str, tools: &serde_json::Value, partial: bool) -> Vec<ToolCall> {
     let mut calls = vec![];
     let mut rest = s;
     while let Some(p) = rest.find("<function=") {
@@ -294,7 +317,9 @@ pub fn parse(s: &str, tools: &serde_json::Value) -> Vec<ToolCall> {
         let Some(gt) = rest.find('>') else { break };
         let name = rest[..gt].trim().to_owned();
         rest = &rest[gt + 1..];
-        let end = rest.find("</function>").unwrap_or(rest.len());
+        let close = rest.find("</function>");
+        let open = partial && close.is_none();
+        let end = close.unwrap_or(rest.len());
         let body = &rest[..end];
         rest = &rest[end..];
         let schema = schema_props(tools, &name);
@@ -305,12 +330,30 @@ pub fn parse(s: &str, tools: &serde_json::Value) -> Vec<ToolCall> {
             let Some(gt) = b.find('>') else { break };
             let key = b[..gt].trim();
             b = &b[gt + 1..];
-            let end = b.find("</parameter>").or_else(|| b.find("<parameter=")).unwrap_or(b.len());
+            let ty = schema.and_then(|s| s[key]["type"].as_str());
+            let close = b.find("</parameter>");
+            if open && close.is_none() {
+                // Still being written: a string's text so far, short of what may yet end it (a next
+                // `<parameter=` ends it only if no `</parameter>` follows, so stop there either way).
+                if ty == Some("string") {
+                    let v = &b[..b.find("<parameter=").unwrap_or(b.len())];
+                    let keep = VALUE_ENDS.iter().flat_map(|m| (1..m.len()).filter(|&n| v.ends_with(&m[..n]))).max().unwrap_or(0);
+                    let v = &v[..v.len() - keep];
+                    let v = v.strip_suffix('\n').unwrap_or(v);
+                    let v = json_str(v.strip_prefix('\n').unwrap_or(v));
+                    args.push(format!("{}:{}", json_str(key), &v[..v.len() - 1]));
+                }
+                break;
+            }
+            let end = close.or_else(|| b.find("<parameter=")).unwrap_or(b.len());
             let v = b[..end].strip_prefix('\n').unwrap_or(&b[..end]);
             let v = v.strip_suffix('\n').unwrap_or(v);
             b = &b[end..];
-            let ty = schema.and_then(|s| s[key]["type"].as_str());
             args.push(format!("{}:{}", json_str(key), typed(v, ty)));
+        }
+        if open {
+            calls.push(ToolCall { name, arguments: format!("{{{}", args.join(",")) });
+            break;
         }
         calls.push(ToolCall { name, arguments: format!("{{{}}}", args.join(",")) });
     }
@@ -369,6 +412,42 @@ mod tests {
         assert_eq!(s.push("ok\n<function=shell>\n</function>"), "ok");
         assert_eq!(s.finish(&tools()).1, vec![ToolCall { name: "shell".into(), arguments: "{}".into() }]);
     }
+    /// Fed a character at a time, every partial call is a prefix of the next and of the final call,
+    /// and string arguments stream while they are written.
+    #[test]
+    fn partial_calls_are_prefixes_of_the_final_calls() {
+        let outs = [
+            "Ok.\n<tool_call>\n<function=shell>\n<parameter=n>\n3\n</parameter>\n<parameter=note>\nline \"1\"\n\nλ <b>\\ </param\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=shell>\n<parameter=note>\n\n</parameter>\n</function>\n</tool_call>",
+            // A value that runs into the next parameter with no </parameter>; an unknown tool; cut short.
+            "<function=shell>\n<parameter=note>\nab\n<parameter=n>\n4\n</parameter>\n</function>\n<function=other>\n<parameter=x>\ny\n</parameter>\n</function>",
+            "<tool_call>\n<function=shell>\n<parameter=note>\nhalf a fi",
+        ];
+        for out in outs {
+            let mut s = Splitter::new(true);
+            let mut prev: Vec<ToolCall> = vec![];
+            let mut streamed = 0;
+            for ch in out.chars() {
+                s.push(&ch.to_string());
+                let p = s.partial(&tools());
+                for (i, c) in prev.iter().enumerate() {
+                    assert!(p[i].name == c.name && p[i].arguments.starts_with(&c.arguments), "{out:?}: {p:?} after {prev:?}");
+                }
+                streamed = streamed.max(p.first().map_or(0, |c| c.arguments.len()));
+                prev = p;
+            }
+            let fin = s.finish(&tools()).1;
+            assert_eq!(fin.len(), prev.len(), "{out:?}");
+            for (p, f) in prev.iter().zip(&fin) {
+                assert!(p.name == f.name && f.arguments.starts_with(&p.arguments), "{out:?}: {p:?} vs {f:?}");
+            }
+            assert!(streamed > r#"{"note":""#.len(), "{out:?}: no string streamed");
+        }
+        // Mid-string: the text so far, held back where `</parameter>` may be starting.
+        let mut s = Splitter::new(true);
+        s.push("<function=shell>\n<parameter=n>\n3\n</parameter>\n<parameter=note>\nsay \"hi\"\n</para");
+        assert_eq!(s.partial(&tools())[0].arguments, r#"{"n":3,"note":"say \"hi\""#);
+    }
+
     #[test]
     fn glm_streams_reasoning_then_content_and_calls() {
         let mut g = ThinkSplit::new(true, true, Dialect::Glm);

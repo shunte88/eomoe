@@ -2192,6 +2192,22 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
   - f16 at 64K on Coder-30B fails at startup with CUDA out of memory, after warning that 155 MiB is left. f16 sizing is unchanged by this work. A startup check would fail more clearly (backlog).
 - nvidia-smi currently reports "Driver/library version mismatch" (the driver was updated without a reboot). CUDA itself still works.
 
+## Strata idea 3: calibrate (2026-12-05, skipped)
+
+- Strata's `calibrate` searches launch knobs for each GPU. eomoe already sizes the expert cache and KV from free VRAM at startup, and none of the knobs left has a measured gain on one GPU worth searching over. Revisit if one turns up.
+
+## Strata idea 4: streamed tool-call arguments (2026-12-05)
+
+- **Before:** the splitter held back the whole tool-call block until generation ended, so a client saw a long silent pause and then the full call at once.
+- **Now:** `toolcall::calls(.., partial)` parses the unfinished block. The server streams each call's name as soon as it is known, then the arguments as JSON fragments while the model writes them:
+  - Anthropic: `content_block_start` tool_use, then `input_json_delta`.
+  - Responses: `output_item.added`, then `function_call_arguments.delta`.
+  - Chat Completions: `tool_calls` deltas with `index`.
+  - Harmony (gpt-oss) still sends each call whole, when it ends.
+- **Invariant:** every partial is a prefix of the next partial and of the final call. The unit test `partial_calls_are_prefixes_of_the_final_calls` feeds three outputs one character at a time. A string streams up to the next `<parameter=`; numbers and objects stream only once they are complete.
+- **Gates:** the phase5 API shapes match the oracle on all three APIs.
+- **phase5 Coder chat_tool:** this case failed with text before the tool call. The cause is the known expert-cache near-tie: it also fails at b0ca0c9, before lookup drafting, and it fails with f16 KV. 2500 and 3000 MiB tip it; the pin is now `--cache-mib 3500`.
+
 ## Known gaps at v0.4.0 (2026-12-03)
 
 - Bolt prefill runs `mamba_scan` token by token (~1.0 s of a 5120-token prefill); the chunked SSD form is next.
