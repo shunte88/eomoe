@@ -2291,7 +2291,10 @@ Plan:
   - llama.cpp db7654f: `-ot exps=CPU,per_layer_token_embd=CPU` 294.5 / 31.3; `-ncmoe 36 -ot per_layer_token_embd=CPU` 316.7 / 33.4 (best).
   - RustingStrata v1.4.2: does not load ("unsupported pre-tokenizer 'qwen4'").
   - So eomoe is 3.2x the best llama.cpp prefill and 1.5x its decode.
-- P5: MTP (8192-wide hnorm, eh_proj per copy, its own QSA layer).
+- P5 (deferred): MTP (8192-wide hnorm, eh_proj per copy, its own QSA layer, and an MoE FFN; eomoe's MTP path is dense-FFN only today).
+  - Evidence it does not pay on this box (2026-12-05): the llama.cpp fork with `-md mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-mtp` (otherwise the best config) decodes 32.0 tok/s vs 33.4 without. Draft acceptance is ~48% (2.4 tokens per verify).
+  - With experts on the CPU, verifying 3 drafts touches ~3x the distinct experts, which eats the saving.
+  - Revisit if the expert cache holds most of a step's experts (more VRAM, or a smaller quant).
 
 ## Known gaps at v0.4.0 (2026-12-03)
 
