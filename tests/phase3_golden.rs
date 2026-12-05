@@ -5,7 +5,7 @@ mod common;
 use common::{golden, model_path};
 use eomoe::cpu::CpuModel;
 use eomoe::gguf::Gguf;
-use eomoe::gpu::GpuModel;
+use eomoe::gpu::{GpuModel, KvType};
 use eomoe::qwen3moe::Engine;
 
 fn gpu() -> GpuModel {
@@ -159,4 +159,18 @@ fn gpu_hybrid_batched_decode_matches_cpu_reference() {
 fn gpu_accept_matches_plain_decode() {
     let mut m = GpuModel::with_cache(Gguf::open(model_path()).unwrap(), 4096, 0).unwrap();
     common::accept_matches_plain(&mut m, "greedy.json", 6, 0.01);
+}
+
+/// `--kv-type q8_0`: prefill and decode against the oracle, mean within 1.2x of the f16 floor.
+#[test]
+#[ignore = "needs model file + GPU"]
+fn gpu_q8_kv_matches_oracle() {
+    // Case 0 step 28 is a GPU near-tie: the CPU oracle has 279 by 1.07, but llama.cpp's own GPU f16 run
+    // has it by 0.06 (and its q4_0 KV flips it); q8 flips it here. Tie margin 1.1 covers that one step.
+    let kv = KvType::Q8;
+    let m = || GpuModel::with_kv(Gguf::open(model_path()).unwrap(), 4096, usize::MAX >> 20, 1, kv).unwrap();
+    eprintln!("kv {kv:?} prefill");
+    common::greedy_floor_gate(&mut m(), "greedy.json", 1.1, common::FLOOR_MEAN * 1.2);
+    eprintln!("kv {kv:?} decode");
+    common::greedy_floor_gate(&mut common::Decode(m()), "greedy.json", 1.1, common::FLOOR_MEAN * 1.2);
 }

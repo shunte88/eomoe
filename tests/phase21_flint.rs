@@ -13,7 +13,7 @@
 
 mod common;
 use common::golden;
-use eomoe::{gguf::Gguf, gpu::GpuModel, template::ChatTemplate, tokenizer::Tokenizer};
+use eomoe::{gguf::Gguf, gpu::{GpuModel, KvType}, template::ChatTemplate, tokenizer::Tokenizer};
 
 fn path() -> String {
     std::env::var("EOMOE_TEST_FLINT").unwrap_or_else(|_| format!("{}/.local/share/eomoe/models/Flint-v1.1-Q4_K_M.gguf", std::env::var("HOME").unwrap()))
@@ -86,4 +86,16 @@ fn gpu_long_matches_oracle() {
 fn gpu_accept_matches_plain_decode() {
     let mut m = GpuModel::with_cache(Gguf::open(path()).unwrap(), 4096, 0).unwrap();
     common::accept_matches_plain(&mut m, "greedy_flint.json", 6, 0.01);
+}
+
+/// `--kv-type q8_0`: prefill and decode against the oracle, mean within 1.2x of the f16 floor.
+#[test]
+#[ignore = "needs the Flint 1.1 model file and a CUDA GPU"]
+fn gpu_q8_kv_matches_oracle() {
+    let kv = KvType::Q8;
+    let m = || GpuModel::with_kv(Gguf::open(path()).unwrap(), 4096, usize::MAX >> 20, 1, kv).unwrap();
+    eprintln!("kv {kv:?} prefill");
+    common::greedy_floor_gate(&mut m(), "greedy_flint_long.json", common::FLINT_TIE, common::FLINT_LONG_FLOOR_MEAN * 1.2);
+    eprintln!("kv {kv:?} decode");
+    common::greedy_floor_gate(&mut common::Decode(m()), "greedy_flint_long.json", common::FLINT_TIE, common::FLINT_LONG_FLOOR_MEAN * 1.2);
 }

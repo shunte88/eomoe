@@ -2153,6 +2153,45 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
   - Dense Qwen3.8 is bit-stable, and short prompts are stable on every model.
   - The oracle floor gates pass regardless. To diagnose later.
 
+## Strata idea 2: q8_0 / q4_0 KV cache (2026-12-05)
+
+- `--kv-type f16|q8_0|q4_0` (config `model.kv_type`), default **q8_0**.
+- Row layouts (`kernels/eomoe.cu` `kv_row_bytes`):
+  - q8: kvd int8, then kvd/32 f16 scales.
+  - q4: kvd/2 nibble bytes (q+8, low nibble first), then kvd/32 f16 scales.
+  - Scale = amax/127 (q8) or amax/7 (q4), one warp per 32-value block (`store_kq`).
+- All three attention kernels (generic, decode, tensor-core prefill) are templated on the format:
+  - Decode dequantizes 8 values per load (`kv_load8`).
+  - Prefill dequantizes into shared memory in place of the f16 cp.async.
+- The paged pool, rings (gemma4/Flint), and `kv_save`/`kv_restore` size rows by `KvType::row_bytes`.
+- f16 stays in use when the format can't apply:
+  - GLM's MLA latent cache.
+  - Any attention row that isn't a multiple of 128 values (warning).
+  - Bolt ignores the flag.
+- **Accuracy** (teacher-forced vs the oracle, mean top-5 |dlogprob|, prefill / decode; f16 floor in brackets):
+
+  | Model | q8_0 | q4_0 |
+  |---|---|---|
+  | Coder-30B | 0.229 (0.241), 1 flip (see below) | not run |
+  | gpt-oss-20b | 0.252 / 0.256 (0.259) | 2.41, 20/160 flips |
+  | Qwen3.6 | 0.144 / 0.137 (0.145) | 0.291 / 0.283, 0 flips |
+  | gemma4 (long) | 0.214 / 0.214 (0.190) | 0.678, 2/32 flips |
+  | Flint (long) | 0.153 / 0.137 (0.148) | 0.646, 1/32 flips |
+
+  - The Coder-30B flip is case 0 step 28. The CPU oracle picks 279 by 1.07, but llama.cpp's own GPU run picks it by only 0.06 with f16 KV, and llama's q4_0 KV flips it too. So it is a backend near-tie, not a kernel bug.
+- **Gates** `gpu_q8_kv_matches_oracle` in phase3/13/15/16/21: q8 mean ≤ 1.2x the f16 floor in prefill and decode. Qwen3.6 also gates q4 at ≤ 2.5x as the q4 sentinel.
+- **Speed and VRAM** (`eomoe serve`, Coder-30B, decode tok/s, code rewrite / prose):
+
+  | KV | 32K: expert cache | 32K: tok/s | 64K: expert cache | 64K: tok/s |
+  |---|---|---|---|---|
+  | f16 | 2713 MiB | 54.3 / 54.6 | out of VRAM (155 MiB left) | - |
+  | q8_0 | 4155 MiB | **65.1 / 69.6** | 2522 MiB | 51.2 / 51.3 |
+  | q4_0 | 4923 MiB | 71.1 / 75.8 | 4057 MiB | 62.8 / 70.0 |
+
+  - The q8 code output is byte-identical to f16 at 32K.
+  - f16 at 64K on Coder-30B fails at startup with CUDA out of memory, after warning that 155 MiB is left. f16 sizing is unchanged by this work. A startup check would fail more clearly (backlog).
+- nvidia-smi currently reports "Driver/library version mismatch" (the driver was updated without a reboot). CUDA itself still works.
+
 ## Known gaps at v0.4.0 (2026-12-03)
 
 - Bolt prefill runs `mamba_scan` token by token (~1.0 s of a 5120-token prefill); the chunked SSD form is next.

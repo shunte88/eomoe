@@ -24,7 +24,9 @@ Experts live in RAM. The ones in use are cached in VRAM, and misses are streamed
 
 Models without an MTP head draft from the conversation itself (prompt lookup, as llama.cpp's n-gram drafts): when the last four tokens appeared earlier, the seven after them are verified in one step. Code rewrites decode up to 1.8x faster (Coder-30B 37 → 66 tok/s), with output identical to plain decoding; prose is unchanged.
 
-Default context is 32K tokens (f16 KV). A Claude Code fix-a-bug session on Qwen3.6 (19K-token prompt) takes 29 s. Claude Code needs 64K+ context to avoid constant compaction: tuned setups per model are in [examples/claude-code](examples/claude-code/README.md).
+The KV cache is q8_0 by default (`--kv-type`): half the VRAM of f16 at the same oracle accuracy, and the freed VRAM goes to the expert cache (Coder-30B at 32K: 54 → 65 tok/s decode, same output). It also makes 64K context fit on Coder-30B, where f16 runs out of VRAM. `q4_0` is lossier and opt-in.
+
+Default context is 32K tokens. A Claude Code fix-a-bug session on Qwen3.6 (19K-token prompt) takes 29 s. Claude Code needs 64K+ context to avoid constant compaction: tuned setups per model are in [examples/claude-code](examples/claude-code/README.md).
 
 ## Quick start
 
@@ -80,6 +82,7 @@ Settings come from flags, environment variables, or a YAML file (`--config`, or 
 | `--port` | `PORT` | 8080 |
 | `--ctx-size` | `CTX_SIZE` | 32768 |
 | `--cache-mib` | `MOE_CACHE_MIB` | all free VRAM but 512 MiB of desktop headroom (an explicit size may use all but 128 MiB) |
+| `--kv-type` | `KV_TYPE` | `q8_0`: `f16`, `q8_0` or `q4_0` (lossier: fine on Qwen3.6, visibly off on gemma4, Flint and gpt-oss). GLM's MLA cache stays f16; Bolt ignores it |
 | `--moeexperts` | `MOE_EXPERTS` | the model's (Qwen3-Coder 8, gpt-oss and GLM 4): fewer experts per token is faster at some quality cost (Qwen3-Coder at 4: ~1.6x decode, 80% of greedy choices kept, one gate run) |
 | `--parallel` | `PARALLEL` | 4 (requests served at once; they share the KV pool, 1..=16) |
 | `--queue-limit` | `QUEUE_LIMIT` | no limit (requests that may wait beyond `--parallel`; more get 503 "server busy") |

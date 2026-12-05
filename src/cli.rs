@@ -44,7 +44,7 @@ pub enum Command {
     About,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct ServeArgs {
     /// Model GGUF [config: model.path, default: <home>/models/<Qwen3-Coder Q4_K_M>]
     #[clap(long, env = "MODEL_FILE")]
@@ -64,6 +64,9 @@ pub struct ServeArgs {
     /// Experts per token, fewer than the model's for speed at some quality cost [config: model.moe_experts, default: the model's]
     #[clap(long = "moeexperts", env = "MOE_EXPERTS")]
     pub moe_experts: Option<usize>,
+    /// KV cache format: f16, q8_0 (half the KV VRAM, f16-floor quality) or q4_0 (about a third, lossier) [config: model.kv_type, default: q8_0]
+    #[clap(long, env = "KV_TYPE")]
+    pub kv_type: Option<String>,
     /// Requests served at once; they share the context's KV pool [config: server.parallel, default: 4]
     #[clap(long, env = "PARALLEL")]
     pub parallel: Option<usize>,

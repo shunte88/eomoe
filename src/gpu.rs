@@ -118,6 +118,59 @@ pub struct CacheStats {
     pub bytes: u64,
 }
 
+/// One KV format's attention kernels: generic, then decode and tensor-core by head dim 64/128/256.
+struct AttK {
+    gen: CudaFunction,
+    dec: [CudaFunction; 3],
+    tc: [CudaFunction; 3],
+}
+
+impl AttK {
+    fn load(f: &impl Fn(&str) -> Result<CudaFunction, String>, sfx: &str) -> Result<Self, String> {
+        let g = |n: &str| f(&format!("{n}{sfx}"));
+        Ok(Self {
+            gen: g("attention")?,
+            dec: [g("attention_dec64")?, g("attention_dec")?, g("attention_dec256")?],
+            tc: [g("attention_tc64")?, g("attention_tc")?, g("attention_tc256")?],
+        })
+    }
+}
+
+/// KV cache format (`--kv-type`); kernels/eomoe.cu `kv_row_bytes` has the row layouts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvType {
+    F16,
+    /// int8 per value, an f16 scale per 32 (llama.cpp q8_0). Serve's default: at the f16 oracle floor on every
+    /// gated model, and the VRAM it frees goes to the expert cache (Coder-30B 32K: +20% decode).
+    #[default]
+    Q8,
+    /// 4 bits per value, an f16 scale per 32 (as q4_0).
+    Q4,
+}
+
+impl KvType {
+    /// Bytes of one position's row of `kvd` values.
+    pub fn row_bytes(self, kvd: usize) -> usize {
+        match self {
+            KvType::F16 => kvd * H,
+            KvType::Q8 => kvd + kvd / 16,
+            KvType::Q4 => kvd / 2 + kvd / 16,
+        }
+    }
+}
+
+impl std::str::FromStr for KvType {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "f16" => Ok(KvType::F16),
+            "q8_0" | "q8" => Ok(KvType::Q8),
+            "q4_0" | "q4" => Ok(KvType::Q4),
+            _ => Err(format!("--kv-type {s}: f16, q8_0 or q4_0")),
+        }
+    }
+}
+
 struct Kernels {
     mm_f32: CudaFunction,
     mm_q4_k: CudaFunction,
@@ -171,13 +224,8 @@ struct Kernels {
     quant_x8: CudaFunction,
     rmsnorm: CudaFunction,
     qk_norm_rope: CudaFunction,
-    attention: CudaFunction,
-    attention_dec: CudaFunction,
-    attention_dec256: CudaFunction,
-    attention_tc: CudaFunction,
-    attention_tc256: CudaFunction,
-    attention_tc64: CudaFunction,
-    attention_dec64: CudaFunction,
+    /// Per KvType: the GQA attention kernels.
+    att: [AttK; 3],
     attn_merge: CudaFunction,
     attention_mla: CudaFunction,
     attention_mla_tc: CudaFunction,
@@ -190,6 +238,8 @@ struct Kernels {
     mm_heads_q8_0: CudaFunction,
     gemm_heads_q8_0: CudaFunction,
     store_f16: CudaFunction,
+    store_q8: CudaFunction,
+    store_q4: CudaFunction,
     add_inplace: CudaFunction,
     gather_rows: CudaFunction,
     copy_cols: CudaFunction,
@@ -349,8 +399,10 @@ pub struct GpuModel {
     /// Per layer: K then V, each n_ctx x (n_head_kv * head_dim) f16, in KV_PAGE pages that the
     /// sequences' page tables map their positions to.
     kv: Ptr,
-    /// Widest K (or V) row of the layers in `kv`.
+    /// Widest K (or V) row of the layers in `kv`, values.
     kv_row: usize,
+    /// Format of `kv` and the rings (MLA's latent cache stays f16).
+    kvt: KvType,
     /// Per layer: its index among the layers of its kind (attention: KV pool, ring, DeltaNet: state).
     slot: Vec<usize>,
     /// gemma4: the sliding-window layers' KV rings.
@@ -417,8 +469,8 @@ struct Ring {
     n_layers: usize,
     /// KV pages per ring.
     pages: usize,
-    /// Widest ring layer K (or V) row.
-    kvd: usize,
+    /// Widest ring layer K (or V) row, bytes.
+    row: usize,
     /// The widest sliding window.
     window: usize,
     /// One page-table row, shared by every sequence.
@@ -427,7 +479,7 @@ struct Ring {
 
 impl Ring {
     fn layer_bytes(&self) -> usize {
-        self.pages * KV_PAGE * self.kvd * H
+        self.pages * KV_PAGE * self.row
     }
     fn seq_bytes(&self) -> usize {
         self.n_layers * 2 * self.layer_bytes()
@@ -492,6 +544,11 @@ impl GpuModel {
     /// `with_cache` with per-sequence state (DeltaNet recurrent state, SWA KV rings) for `n_seq`
     /// sequences taken before the expert cache claims the rest of VRAM (`serve --parallel`).
     pub fn with_seqs(g: Gguf, n_ctx: usize, cache_mib: usize, n_seq: usize) -> Result<Self, String> {
+        Self::with_kv(g, n_ctx, cache_mib, n_seq, KvType::F16)
+    }
+
+    /// `with_seqs` with the KV cache in format `kvt` (GLM's MLA cache stays f16).
+    pub fn with_kv(g: Gguf, n_ctx: usize, cache_mib: usize, n_seq: usize, kvt: KvType) -> Result<Self, String> {
         let w = Weights::load(g)?;
         let ctx = CudaContext::new(0).map_err(err)?;
         let stream = ctx.default_stream();
@@ -550,13 +607,7 @@ impl GpuModel {
             quant_x8: f("quant_x8")?,
             rmsnorm: f("rmsnorm")?,
             qk_norm_rope: f("qk_norm_rope")?,
-            attention: f("attention")?,
-            attention_dec: f("attention_dec")?,
-            attention_dec256: f("attention_dec256")?,
-            attention_tc: f("attention_tc")?,
-            attention_tc256: f("attention_tc256")?,
-            attention_tc64: f("attention_tc64")?,
-            attention_dec64: f("attention_dec64")?,
+            att: [AttK::load(&f, "")?, AttK::load(&f, "_q8")?, AttK::load(&f, "_q4")?],
             attn_merge: f("attn_merge")?,
             attention_mla: f("attention_mla")?,
             attention_mla_tc: f("attention_mla_tc")?,
@@ -569,6 +620,8 @@ impl GpuModel {
             mm_heads_q8_0: f("mm_heads_q8_0")?,
             gemm_heads_q8_0: f("gemm_heads_q8_0")?,
             store_f16: f("store_f16")?,
+            store_q8: f("store_q8")?,
+            store_q4: f("store_q4")?,
             add_inplace: f("add_inplace")?,
             gather_rows: f("gather_rows")?,
             copy_cols: f("copy_cols")?,
@@ -780,6 +833,14 @@ impl GpuModel {
         let n_kv_layers = is_delta.iter().filter(|&&d| !d).count();
         let row_of = |ring: bool| (0..is_delta.len()).filter(|&i| kind(i) == (false, ring)).map(|i| hp.attn_shape(i).0 * hp.attn_shape(i).1).max().unwrap_or(0);
         let kv_row = if hp.gemma.is_some() { row_of(false) } else { kvd };
+        // GLM's MLA latent cache and rows the quantized kernels can't tile (not a multiple of 128) stay f16.
+        let odd_rows = (0..is_delta.len()).any(|i| !is_delta[i] && hp.attn_shape(i).0 * hp.attn_shape(i).1 % 128 != 0);
+        let kvt = if kvt != KvType::F16 && (hp.glm.is_some() || odd_rows) {
+            log::warn!("gpu: --kv-type {kvt:?} unsupported for this model's attention; using f16");
+            KvType::F16
+        } else {
+            kvt
+        };
         let ring = if ring_l.contains(&true) {
             let n_ring = ring_l.iter().filter(|&&r| r).count();
             let window = (0..is_delta.len()).map(|i| hp.window(i)).max().unwrap_or(0);
@@ -787,7 +848,7 @@ impl GpuModel {
             let row: Vec<i32> = (0..n_ctx / KV_PAGE).map(|j| (j % pages) as i32).collect();
             let pt = alloc(row.len() * 4)?;
             unsafe { result::memcpy_htod_sync(pt, &row) }.map_err(err)?;
-            let mut r = Ring { bufs: vec![], layer: ring_l.clone(), n_layers: n_ring, pages, kvd: row_of(true), window, pt };
+            let mut r = Ring { bufs: vec![], layer: ring_l.clone(), n_layers: n_ring, pages, row: kvt.row_bytes(row_of(true)), window, pt };
             // `serve`'s default 4 sequences, before the expert cache claims the rest (as `rs`).
             r.bufs = (0..n_seq).map(|_| alloc(r.seq_bytes())).collect::<Result<_, _>>()?;
             Some(r)
@@ -813,7 +874,7 @@ impl GpuModel {
             _ => 0,
         };
         let n_pool = (0..is_delta.len()).filter(|&i| kind(i) == (false, false)).count();
-        let kv = alloc(n_pool * kv_arrays(hp) * n_ctx * kv_row * H)?;
+        let kv = alloc(n_pool * kv_arrays(hp) * n_ctx * kvt.row_bytes(kv_row))?;
         let pt = alloc(MAX_SEQ * (n_ctx / KV_PAGE) * 4)?;
         let ebytes = |l: &crate::qwen3moe::Layer| w.expert(l, 0).iter().map(|b| b.len()).sum::<usize>();
         let layout = |m: &crate::qwen3moe::Moe, l| (m.gate.ty, m.up.ty, m.down.ty, ebytes(l));
@@ -933,6 +994,7 @@ impl GpuModel {
             bias_off,
             kv,
             kv_row,
+            kvt,
             slot,
             ring,
             n_kv_layers,
@@ -1510,8 +1572,8 @@ impl GpuModel {
             let (nhi, nkvi, hdi) = (nh as i32, nkv as i32, hd as i32);
             let (base, fr, nrot) = l.rope;
             let scale = if l.gemma.is_some() { 1.0 } else { 1.0 / (hd as f32).sqrt() };
-            let kc = self.kv + (self.slot[li] * kv_arrays(hp) * self.n_ctx * kvm * H) as u64;
-            let vc = kc + (self.n_ctx * kvm * H) as u64;
+            let kc = self.kv + (self.slot[li] * kv_arrays(hp) * self.n_ctx * self.kvt.row_bytes(kvm)) as u64;
+            let vc = kc + (self.n_ctx * self.kvt.row_bytes(kvm)) as u64;
             // --- attention, per ubatch; leaves each ubatch's normed FFN input in s.h ---
             let mut sels = vec![];
             let mut pred: Vec<usize> = vec![];
@@ -1577,12 +1639,20 @@ impl GpuModel {
                       let n = (KV_PAGE - p % KV_PAGE).min(pos + tc - p);
                       let page = if ring > 0 { p / KV_PAGE % ring } else { pages[p / KV_PAGE] as usize };
                       let slot = page * KV_PAGE + p % KV_PAGE;
-                      let (kd, vd) = (kc + (slot * kvd * H) as u64, vc + (slot * kvd * H) as u64);
+                      let rb = self.kvt.row_bytes(kvd);
+                      let (kd, vd) = (kc + (slot * rb) as u64, vc + (slot * rb) as u64);
                       let (ksp, vsp) = (at(ks, p - pos, kvd), at(vs, p - pos, kvd));
-                      let nkv_t = (n * kvd) as i32;
                       let g = ((n * kvd).div_ceil(256) as u32, 1, 1);
-                      launch!(self, self.k.store_f16, g, 256, [kd, ksp, nkv_t]);
-                      launch!(self, self.k.store_f16, g, 256, [vd, vsp, nkv_t]);
+                      if self.kvt == KvType::F16 {
+                          let nkv_t = (n * kvd) as i32;
+                          launch!(self, self.k.store_f16, g, 256, [kd, ksp, nkv_t]);
+                          launch!(self, self.k.store_f16, g, 256, [vd, vsp, nkv_t]);
+                      } else {
+                          let f = if self.kvt == KvType::Q8 { &self.k.store_q8 } else { &self.k.store_q4 };
+                          let (ni, kvdi) = (n as i32, kvd as i32);
+                          launch!(self, *f, g, 256, [kd, ksp, ni, kvdi]);
+                          launch!(self, *f, g, 256, [vd, vsp, ni, kvdi]);
+                      }
                       p += n;
                   }
                   let gq = nh / nkv;
@@ -1596,11 +1666,13 @@ impl GpuModel {
                     // attention_tc. Both split the positions when blocks are few, partials in s.gu
                     // (idle during attention).
                     let cap = self.gu_len / (tc * nh * (hd + 2));
-                    let (tcf, decf) = match hd {
-                        64 => (&self.k.attention_tc64, &self.k.attention_dec64),
-                        128 => (&self.k.attention_tc, &self.k.attention_dec),
-                        _ => (&self.k.attention_tc256, &self.k.attention_dec256),
+                    let ak = &self.k.att[self.kvt as usize];
+                    let hi = match hd {
+                        64 => 0,
+                        128 => 1,
+                        _ => 2,
                     };
+                    let (tcf, decf) = (&ak.tc[hi], &ak.dec[hi]);
                     // A block holds 8 (64) / gq whole tokens; leftover rows idle when gq doesn't divide.
                     let (f, gy, bs) = if small { (decf, tc.div_ceil(8 / gq), 256) }
                         else { (tcf, tc.div_ceil(64 / gq), 128) };
@@ -1617,7 +1689,8 @@ impl GpuModel {
                     }
                   } else {
                     let (sinks, win) = (l.sinks, l.window);
-                    launch!(self, self.k.attention, (nh as u32, tn, 1), 32 * 8, [q, kc, vc, pt, attn, nhi, nkvi, hdi, pos0, scale, sinks, win]);
+                    let f = &self.k.att[self.kvt as usize].gen;
+                    launch!(self, *f, (nh as u32, tn, 1), 32 * 8, [q, kc, vc, pt, attn, nhi, nkvi, hdi, pos0, scale, sinks, win]);
                   }
                 }
                 if gated {
@@ -2111,12 +2184,12 @@ impl Engine for GpuModel {
             // ponytail: no recurrent state (qwen35) or ring KV (gemma4, Flint) in the image
             return vec![];
         }
-        let (kvd, nl) = (self.w.hp.kvd_max(), self.n_kv_layers);
-        let pb = KV_PAGE * kvd * H;
+        let (rb, nl) = (self.kvt.row_bytes(self.kv_row), self.n_kv_layers);
+        let pb = KV_PAGE * rb;
         self.stream.synchronize().expect("sync");
         let mut out = vec![0u8; nl * kv_arrays(&self.w.hp) * pages.len() * pb];
         for (i, dst) in out.chunks_mut(pb).enumerate() {
-            let src = self.kv + ((i / pages.len()) * self.n_ctx * kvd * H + pages[i % pages.len()] as usize * pb) as u64;
+            let src = self.kv + ((i / pages.len()) * self.n_ctx * rb + pages[i % pages.len()] as usize * pb) as u64;
             unsafe { result::memcpy_dtoh_sync(dst, src) }.expect("kv dtoh");
         }
         out
@@ -2124,8 +2197,8 @@ impl Engine for GpuModel {
 
     fn kv_restore(&mut self, data: &[u8], n: usize) {
         assert!(self.rs.is_empty(), "kv_restore: recurrent state is not snapshotted");
-        let (kvd, nl) = (self.w.hp.kvd_max(), self.n_kv_layers);
-        let pb = KV_PAGE * kvd * H;
+        let (rb, nl) = (self.kvt.row_bytes(self.kv_row), self.n_kv_layers);
+        let pb = KV_PAGE * rb;
         let nl = nl * kv_arrays(&self.w.hp);
         let np_img = data.len() / (nl * pb);
         assert!(self.seqs[self.cur].n_past == 0 && n <= np_img * KV_PAGE, "kv_restore into a used sequence or past the image");
@@ -2133,7 +2206,7 @@ impl Engine for GpuModel {
         let pages = self.seqs[self.cur].pages.clone();
         for lh in 0..nl {
             for (j, &p) in pages.iter().enumerate() {
-                let dst = self.kv + (lh * self.n_ctx * kvd * H + p as usize * pb) as u64;
+                let dst = self.kv + (lh * self.n_ctx * rb + p as usize * pb) as u64;
                 self.htod(dst, &data[(lh * np_img + j) * pb..][..pb]);
             }
         }
@@ -2287,7 +2360,7 @@ mod tests {
     /// gemma4's ring: window 1024, 7 pages of 256.
     #[test]
     fn ring_keeps_only_rewinds_whose_window_survives() {
-        let r = Ring { bufs: vec![], layer: vec![], n_layers: 0, pages: 7, kvd: 0, window: 1024, pt: 0 };
+        let r = Ring { bufs: vec![], layer: vec![], n_layers: 0, pages: 7, row: 0, window: 1024, pt: 0 };
         // Restarts and forward moves always keep.
         assert!(r.keeps(0, 5000) && r.keeps(3000, 3000) && r.keeps(3000, 2000));
         // Query 1100 needs positions 77.. (page 0); written to 2047, page 7 overwrote page 0.

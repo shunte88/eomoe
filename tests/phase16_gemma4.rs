@@ -10,7 +10,7 @@
 
 mod common;
 use common::golden;
-use eomoe::{gguf::Gguf, gpu::GpuModel, tokenizer::Tokenizer};
+use eomoe::{gguf::Gguf, gpu::{GpuModel, KvType}, tokenizer::Tokenizer};
 
 fn path() -> String {
     std::env::var("EOMOE_TEST_GEMMA4").unwrap_or_else(|_| format!("{}/.local/share/eomoe/models/gemma-4-26B-A4B-it-Q4_0.gguf", std::env::var("HOME").unwrap()))
@@ -90,4 +90,16 @@ fn gpu_long_matches_oracle() {
 fn gpu_accept_matches_plain_decode() {
     let mut m = GpuModel::with_cache(Gguf::open(path()).unwrap(), 4096, 0).unwrap();
     common::accept_matches_plain(&mut m, "greedy_gemma4.json", 6, 0.01);
+}
+
+/// `--kv-type q8_0`: prefill and decode against the oracle, mean within 1.2x of the f16 floor.
+#[test]
+#[ignore = "needs the gemma-4-26B-A4B model file and a CUDA GPU"]
+fn gpu_q8_kv_matches_oracle() {
+    let kv = KvType::Q8;
+    let m = || GpuModel::with_kv(Gguf::open(path()).unwrap(), 4096, usize::MAX >> 20, 1, kv).unwrap();
+    eprintln!("kv {kv:?} prefill");
+    common::greedy_floor_gate(&mut m(), "greedy_gemma4_long.json", common::GEMMA4_LONG_TIE, common::GEMMA4_LONG_FLOOR_MEAN * 1.2);
+    eprintln!("kv {kv:?} decode");
+    common::greedy_floor_gate(&mut common::Decode(m()), "greedy_gemma4_long.json", common::GEMMA4_LONG_TIE, common::GEMMA4_LONG_FLOOR_MEAN * 1.2);
 }

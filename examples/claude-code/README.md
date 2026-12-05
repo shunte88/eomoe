@@ -30,7 +30,7 @@ eomoe claude
 
 - An 88-minute soak at 128K built a 5-stage project from specs; every stage passed its hidden tests.
 - At 96K of context, follow-ups start in 0.3-0.6 s and decode runs about 34 tok/s.
-- 128K fits on 8 GB because the expert cache shrinks to make room (7.3 GB used).
+- 128K fits on 8 GB because the expert cache shrinks to make room (7.3 GB used). Since v0.5.0 the KV is q8_0 by default, half the size, so more of the 8 GB stays expert cache.
 - Thinking is capped at 8192 tokens per reply by default (`--reasoning-budget`).
 
 ## Conversation setup

@@ -1865,7 +1865,45 @@ extern "C" __global__ void qk_norm_rope(float* v, const float* w, int heads, int
 __device__ __forceinline__ size_t kv_slot(const int* pt, int p) {
     return (size_t)pt[p / KV_PAGE] * KV_PAGE + p % KV_PAGE;
 }
-extern "C" __global__ void attention(const float* q, const __half* kc, const __half* vc, const int* pt, float* out,
+// KV row formats (`--kv-type`), one row = one position's kvd = nkv * hd values:
+// KQ 16: f16. KQ 8: kvd int8 then kvd / 32 f16 scales. KQ 4: kvd / 2 bytes (element e in byte
+// e / 2, low nibble first, stored as q + 8) then kvd / 32 f16 scales. Both symmetric per 32
+// values, scale = amax / 127 (q8) or amax / 7 (q4), as llama.cpp's q8_0 / q4_0 (q4 without -8).
+template <int KQ>
+__device__ __forceinline__ size_t kv_row_bytes(int kvd) {
+    return KQ == 16 ? 2 * (size_t)kvd : KQ == 8 ? kvd + kvd / 16 : kvd / 2 + kvd / 16;
+}
+// Values e..e+7 (e % 8 == 0) of a row as 4 half2 (one uint4).
+template <int KQ>
+__device__ __forceinline__ uint4 kv_load8(const char* row, int kvd, int e) {
+    if constexpr (KQ == 16) {
+        return *(const uint4*)(row + 2 * (size_t)e);
+    } else {
+        const float sc = __half2float(*(const __half*)(row + (KQ == 8 ? kvd : kvd / 2) + e / 32 * 2));
+        float f[8];
+        if constexpr (KQ == 8) {
+            const uint2 v = *(const uint2*)(row + e);
+            const int8_t* b = (const int8_t*)&v;
+            for (int i = 0; i < 8; i++) f[i] = b[i] * sc;
+        } else {
+            const uint32_t v = *(const uint32_t*)(row + e / 2);
+            for (int i = 0; i < 8; i++) f[i] = ((int)((v >> (4 * i)) & 15) - 8) * sc;
+        }
+        uint4 r;
+        __half2* h = (__half2*)&r;
+        for (int i = 0; i < 4; i++) h[i] = __floats2half2_rn(f[2 * i], f[2 * i + 1]);
+        return r;
+    }
+}
+template <int KQ>
+__device__ __forceinline__ float kv_at(const char* row, int kvd, int e) {
+    if constexpr (KQ == 16) return __half2float(((const __half*)row)[e]);
+    const float sc = __half2float(*(const __half*)(row + (KQ == 8 ? kvd : kvd / 2) + e / 32 * 2));
+    if constexpr (KQ == 8) return ((const int8_t*)row)[e] * sc;
+    return ((int)(((const uint8_t*)row)[e / 2] >> (4 * (e & 1)) & 15) - 8) * sc;
+}
+template <int KQ>
+__device__ __forceinline__ void attention_impl(const float* q, const char* kc, const char* vc, const int* pt, float* out,
                                      int nh, int nkv, int hd, int n_past, float scale,
                                      const float* sinks, int window) {
     __shared__ float sm[ATT_WARPS], sl[ATT_WARPS], sacc[ATT_WARPS][512];
@@ -1877,14 +1915,15 @@ extern "C" __global__ void attention(const float* q, const __half* kc, const __h
     const int n_ctx = n_past + t + 1, p0 = window > 0 ? max(0, n_ctx - window) : 0;
     float m = -INFINITY, l = 0.0f;
     for (int p = p0 + w; p < n_ctx; p += ATT_WARPS) {
-        const size_t off = (kv_slot(pt, p) * nkv + hk) * hd;
+        const size_t rb = kv_slot(pt, p) * kv_row_bytes<KQ>(nkv * hd);
+        const char *kr = kc + rb, *vr = vc + rb;
         float s = 0.0f;
-        for (int d = 0; d < nd; d++) s += qv[d] * __half2float(kc[off + lane + 32 * d]);
+        for (int d = 0; d < nd; d++) s += qv[d] * kv_at<KQ>(kr, nkv * hd, hk * hd + lane + 32 * d);
         s = warp_sum(s) * scale;
         const float mn = fmaxf(m, s);
         const float c = expf(m - mn), e = expf(s - mn);
         l = l * c + e;
-        for (int d = 0; d < nd; d++) acc[d] = acc[d] * c + e * __half2float(vc[off + lane + 32 * d]);
+        for (int d = 0; d < nd; d++) acc[d] = acc[d] * c + e * kv_at<KQ>(vr, nkv * hd, hk * hd + lane + 32 * d);
         m = mn;
     }
     if (lane == 0) { sm[w] = m; sl[w] = l; }
@@ -1913,8 +1952,8 @@ extern "C" __global__ void attention(const float* q, const __half* kc, const __h
 // Split-K (decode): with S > 1, block z covers its S-th of the positions and writes its softmax
 // state (m, l, unnormalized acc[hd]) to part[(z * T * nh + row) * (hd + 2)]; attn_merge combines.
 #define FA_KT 32
-template <int HD>
-__device__ __forceinline__ void attention_dec_impl(const float* q, const __half* kc, const __half* vc, const int* pt, float* out,
+template <int HD, int KQ>
+__device__ __forceinline__ void attention_dec_impl(const float* q, const char* kc, const char* vc, const int* pt, float* out,
                                                    int nh, int nkv, int n_past, int T, float scale, float* part,
                                                    const float* sinks, int window) {
     constexpr int R = 1, NR = 8 * R, D4 = HD / 32, C8 = HD / 8;  // dims per lane, uint4 per row
@@ -1946,9 +1985,9 @@ __device__ __forceinline__ void attention_dec_impl(const float* q, const __half*
             const int j = i / C8, c = i % C8, p = p0 + j;
             uint4 kv4 = make_uint4(0, 0, 0, 0), vv4 = make_uint4(0, 0, 0, 0);
             if (p < pe) {
-                const size_t off = (kv_slot(pt, p) * nkv + hk) * HD + 8 * c;
-                kv4 = *(const uint4*)(kc + off);
-                vv4 = *(const uint4*)(vc + off);
+                const size_t rb = kv_slot(pt, p) * kv_row_bytes<KQ>(nkv * HD);
+                kv4 = kv_load8<KQ>(kc + rb, nkv * HD, hk * HD + 8 * c);
+                vv4 = kv_load8<KQ>(vc + rb, nkv * HD, hk * HD + 8 * c);
             }
             const __half2* k2 = (const __half2*)&kv4;
             for (int e = 0; e < 4; e++) sk[j][4 * c + e] = k2[e];
@@ -2007,21 +2046,15 @@ __device__ __forceinline__ void attention_dec_impl(const float* q, const __half*
         for (int d = 0; d < D4; d++) out[row * HD + D4 * lane + d] = acc[i][d] / l[i];
     }
 }
-extern "C" __global__ void __launch_bounds__(256) attention_dec(const float* q, const __half* kc, const __half* vc, const int* pt,
-                                                                float* out, int nh, int nkv, int n_past, int T, float scale, float* part,
-                                                                const float* sinks, int window) {
-    attention_dec_impl<128>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);
-}
-extern "C" __global__ void __launch_bounds__(256) attention_dec256(const float* q, const __half* kc, const __half* vc, const int* pt,
-                                                                float* out, int nh, int nkv, int n_past, int T, float scale, float* part,
-                                                                const float* sinks, int window) {
-    attention_dec_impl<256>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);
-}
-extern "C" __global__ void __launch_bounds__(256) attention_dec64(const float* q, const __half* kc, const __half* vc, const int* pt,
-                                                                float* out, int nh, int nkv, int n_past, int T, float scale, float* part,
-                                                                const float* sinks, int window) {
-    attention_dec_impl<64>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);
-}
+#define ATT_DEC(NAME, HD, KQ)                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256) NAME(const float* q, const char* kc, const char* vc, const int* pt,  \
+                                                           float* out, int nh, int nkv, int n_past, int T, float scale,    \
+                                                           float* part, const float* sinks, int window) {                  \
+        attention_dec_impl<HD, KQ>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);                  \
+    }
+ATT_DEC(attention_dec, 128, 16) ATT_DEC(attention_dec256, 256, 16) ATT_DEC(attention_dec64, 64, 16)
+ATT_DEC(attention_dec_q8, 128, 8) ATT_DEC(attention_dec256_q8, 256, 8) ATT_DEC(attention_dec64_q8, 64, 8)
+ATT_DEC(attention_dec_q4, 128, 4) ATT_DEC(attention_dec256_q4, 256, 4) ATT_DEC(attention_dec64_q4, 64, 4)
 
 
 // Tensor-core attention (prefill), FlashAttention-2 layout with mma.sync m16n8k16 (f16 in, f32
@@ -2042,8 +2075,8 @@ __device__ __forceinline__ void ldsm2t(uint32_t* r, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
                  : "=r"(r[0]), "=r"(r[1]) : "r"((unsigned)__cvta_generic_to_shared(p)));
 }
-template <int HD, int KT>
-__device__ __forceinline__ void attention_tc_impl(const float* q, const __half* kc, const __half* vc, const int* pt, float* out,
+template <int HD, int KT, int KQ>
+__device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc, const char* vc, const int* pt, float* out,
                                                   int nh, int nkv, int n_past, int T, float scale, float* part,
                                                   const float* sinks, int window) {
     constexpr bool LO = HD <= 128;
@@ -2088,9 +2121,15 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const __half* 
         __syncthreads();  // previous tile consumed
         for (int i = threadIdx.x; i < KT * (HD / 8); i += 128) {
             const int j = i / (HD / 8), c = i % (HD / 8), p = p0 + j;
-            const size_t off = (kv_slot(pt, min(p, pe - 1)) * nkv + hk) * HD + 8 * c;
-            cp16(&sk[j][8 * c], kc + off, p < pe ? 16 : 0);
-            cp16(&sv[j][8 * c], vc + off, p < pe ? 16 : 0);
+            const size_t rb = kv_slot(pt, min(p, pe - 1)) * kv_row_bytes<KQ>(nkv * HD);
+            if constexpr (KQ == 16) {
+                cp16(&sk[j][8 * c], kc + rb + 2 * (hk * HD + 8 * c), p < pe ? 16 : 0);
+                cp16(&sv[j][8 * c], vc + rb + 2 * (hk * HD + 8 * c), p < pe ? 16 : 0);
+            } else {  // dequantized on the way in (zeros past pe, as cp16's zero fill)
+                const uint4 z = make_uint4(0, 0, 0, 0);
+                *(uint4*)&sk[j][8 * c] = p < pe ? kv_load8<KQ>(kc + rb, nkv * HD, hk * HD + 8 * c) : z;
+                *(uint4*)&sv[j][8 * c] = p < pe ? kv_load8<KQ>(vc + rb, nkv * HD, hk * HD + 8 * c) : z;
+            }
         }
         cp_wait();
         __syncthreads();
@@ -2174,21 +2213,21 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const __half* 
             *(float2*)(out + row * HD + 8 * n + 2 * tq) = make_float2(o[n][2 * i] / l[i], o[n][2 * i + 1] / l[i]);
     }
 }
-extern "C" __global__ void __launch_bounds__(128) attention_tc(const float* q, const __half* kc, const __half* vc, const int* pt, float* out,
-                                                              int nh, int nkv, int n_past, int T, float scale, float* part,
-                                                              const float* sinks, int window) {
-    attention_tc_impl<128, 64>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);
-}
-extern "C" __global__ void __launch_bounds__(128) attention_tc64(const float* q, const __half* kc, const __half* vc, const int* pt, float* out,
-                                                                int nh, int nkv, int n_past, int T, float scale, float* part,
-                                                                const float* sinks, int window) {
-    attention_tc_impl<64, 64>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);
-}
-extern "C" __global__ void __launch_bounds__(128) attention_tc256(const float* q, const __half* kc, const __half* vc, const int* pt, float* out,
-                                                                 int nh, int nkv, int n_past, int T, float scale, float* part,
-                                                                 const float* sinks, int window) {
-    attention_tc_impl<256, 32>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);
-}
+#define ATT_TC(NAME, HD, KT, KQ)                                                                                   \
+    extern "C" __global__ void __launch_bounds__(128) NAME(const float* q, const char* kc, const char* vc, const int* pt,  \
+                                                           float* out, int nh, int nkv, int n_past, int T, float scale,    \
+                                                           float* part, const float* sinks, int window) {                  \
+        attention_tc_impl<HD, KT, KQ>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);               \
+    }
+ATT_TC(attention_tc, 128, 64, 16) ATT_TC(attention_tc64, 64, 64, 16) ATT_TC(attention_tc256, 256, 32, 16)
+ATT_TC(attention_tc_q8, 128, 64, 8) ATT_TC(attention_tc64_q8, 64, 64, 8) ATT_TC(attention_tc256_q8, 256, 32, 8)
+ATT_TC(attention_tc_q4, 128, 64, 4) ATT_TC(attention_tc64_q4, 64, 64, 4) ATT_TC(attention_tc256_q4, 256, 32, 4)
+#define ATT_GEN(NAME, KQ)                                                                                          \
+    extern "C" __global__ void NAME(const float* q, const char* kc, const char* vc, const int* pt, float* out, int nh, \
+                                    int nkv, int hd, int n_past, float scale, const float* sinks, int window) {        \
+        attention_impl<KQ>(q, kc, vc, pt, out, nh, nkv, hd, n_past, scale, sinks, window);                          \
+    }
+ATT_GEN(attention, 16) ATT_GEN(attention_q8, 8) ATT_GEN(attention_q4, 4)
 
 // Combine split-K partials (m, l, acc[hd]) of attention_dec / attention_tc / attention_mla.
 // grid T * nh, block hd.
@@ -2402,6 +2441,29 @@ extern "C" __global__ void store_f16(__half* dst, const float* src, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2half(src[i]);
 }
+// Quantized KV store (formats at kv_row_bytes): rows of kvd floats into consecutive rows of dst.
+// One warp per 32-value block. grid ceil(rows * kvd / 256), block 256.
+template <int KQ>
+__device__ __forceinline__ void store_kq(char* dst, const float* src, int rows, int kvd) {
+    const int lane = threadIdx.x & 31, b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, nb = kvd / 32;
+    if (b >= rows * nb) return;
+    const int r = b / nb, e = b % nb * 32 + lane;
+    const float x = src[(size_t)r * kvd + e];
+    float a = fabsf(x);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+    const float qmax = KQ == 8 ? 127.0f : 7.0f, sc = a / qmax, inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+    const int qv = max(-(int)qmax, min((int)qmax, __float2int_rn(x * inv)));
+    char* row = dst + (size_t)r * kv_row_bytes<KQ>(kvd);
+    if constexpr (KQ == 8) {
+        row[e] = (char)qv;
+    } else {
+        const int hi = __shfl_down_sync(0xffffffff, qv, 1);
+        if ((lane & 1) == 0) row[e / 2] = (char)((qv + 8) | ((hi + 8) << 4));
+    }
+    if (lane == 0) *(__half*)(row + (KQ == 8 ? kvd : kvd / 2) + e / 32 * 2) = __float2half(sc);
+}
+extern "C" __global__ void store_q8(char* dst, const float* src, int rows, int kvd) { store_kq<8>(dst, src, rows, kvd); }
+extern "C" __global__ void store_q4(char* dst, const float* src, int rows, int kvd) { store_kq<4>(dst, src, rows, kvd); }
 
 extern "C" __global__ void add_inplace(float* x, const float* y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

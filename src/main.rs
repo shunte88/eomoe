@@ -33,26 +33,26 @@ fn run() -> Result<(), String> {
         Command::Openclaw(a) => cli::openclaw(a),
         Command::Serve(a) => {
             let s = config.resolve_serve(a)?;
-            log::info!("model={} ctx={} cache={:?} MiB moeexperts={:?} parallel={} cache_ram={}MiB api_keys={} https={}", s.model.display(), s.ctx_size, s.cache_mib, s.moe_experts, s.parallel, s.cache_ram >> 20, s.api_keys.len(), s.tls.is_some());
+            log::info!("model={} ctx={} cache={:?} MiB moeexperts={:?} kv={:?} parallel={} cache_ram={}MiB api_keys={} https={}", s.model.display(), s.ctx_size, s.cache_mib, s.moe_experts, s.kv_type, s.parallel, s.cache_ram >> 20, s.api_keys.len(), s.tls.is_some());
             if !(1..=eomoe::gpu::MAX_SEQ).contains(&s.parallel) {
                 return Err(format!("--parallel must be 1..={}", eomoe::gpu::MAX_SEQ));
             }
             eomoe::update::spawn(s.update, cli::home());
             let g = Gguf::open(&s.model)?;
             let (tok, tpl) = (Tokenizer::from_gguf(&g)?, ChatTemplate::from_gguf(&g)?);
-            let (path, ctx, cache, par, moe) = (s.model.clone(), s.ctx_size, s.cache_mib.unwrap_or(usize::MAX >> 20), s.parallel, s.moe_experts);
+            let (path, ctx, cache, par, moe, kvt) = (s.model.clone(), s.ctx_size, s.cache_mib.unwrap_or(usize::MAX >> 20), s.parallel, s.moe_experts, s.kv_type);
             let limits = server::Limits { max_body: s.max_request_mb << 20, queue: s.queue_limit, timeout: s.req_timeout.map(std::time::Duration::from_secs), think_budget: s.reasoning_budget };
             // The engine is built on, and stays on, the server's model thread.
             let (alias, ollama) = (s.alias.clone(), server::ollama::describe(&g, &s.model));
             let app = if g.str("general.architecture") == Some("nemotron_h_moe") {
                 // ponytail: one sequence, no expert-count override; add when the engine batches.
-                if par != 1 || moe.is_some() || s.cache_mib.is_some() || s.cache_ram > 0 {
-                    log::warn!("nemotron_h_moe: serving one sequence with the model's expert count (--parallel / --moe-experts / --cache-mib / --cache-ram ignored)");
+                if par != 1 || moe.is_some() || s.cache_mib.is_some() || s.cache_ram > 0 || kvt != Default::default() {
+                    log::warn!("nemotron_h_moe: serving one sequence with the model's expert count and f16 KV (--parallel / --moe-experts / --cache-mib / --cache-ram / --kv-type ignored)");
                 }
                 server::App::new(tok, tpl, alias, ollama, s.cache_ram, limits, move || eomoe::nemotron_gpu::GpuModel::new(Gguf::open(&path)?, ctx))?
             } else {
                 server::App::new(tok, tpl, alias, ollama, s.cache_ram, limits, move || {
-                    let mut m = GpuModel::with_seqs(Gguf::open(&path)?, ctx, cache, par)?;
+                    let mut m = GpuModel::with_kv(Gguf::open(&path)?, ctx, cache, par, kvt)?;
                     m.set_n_seq(par);
                     if let Some(n) = moe {
                         m.set_n_expert_used(n)?;

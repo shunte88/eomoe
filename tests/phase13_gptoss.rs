@@ -14,7 +14,7 @@
 mod common;
 use common::{golden, gptoss_path};
 use eomoe::qwen3moe::Engine;
-use eomoe::{gguf::Gguf, gptoss, gpu::GpuModel, template::ChatTemplate, tokenizer::Tokenizer};
+use eomoe::{gguf::Gguf, gptoss, gpu::{GpuModel, KvType}, template::ChatTemplate, tokenizer::Tokenizer};
 use serde_json::json;
 
 #[test]
@@ -169,4 +169,16 @@ fn gpu_long_prefill_matches_cpu_reference() {
 fn gpu_accept_matches_plain_decode() {
     let mut m = GpuModel::with_cache(Gguf::open(gptoss_path()).unwrap(), 4096, 0).unwrap();
     common::accept_matches_plain(&mut m, "greedy_gpt-oss.json", 6, 0.01);
+}
+
+/// `--kv-type q8_0`: prefill and decode against the oracle, mean within 1.2x of the f16 floor.
+#[test]
+#[ignore = "needs the gpt-oss-20b model file and a CUDA GPU"]
+fn gpu_q8_kv_matches_oracle() {
+    let kv = KvType::Q8;
+    let m = || GpuModel::with_kv(Gguf::open(gptoss_path()).unwrap(), 4096, usize::MAX >> 20, 1, kv).unwrap();
+    eprintln!("kv {kv:?} prefill");
+    common::greedy_floor_gate(&mut m(), "greedy_gpt-oss.json", common::GPTOSS_TIE, common::GPTOSS_FLOOR_MEAN * 1.2);
+    eprintln!("kv {kv:?} decode");
+    common::greedy_floor_gate(&mut common::Decode(m()), "greedy_gpt-oss.json", common::GPTOSS_TIE, common::GPTOSS_FLOOR_MEAN * 1.2);
 }

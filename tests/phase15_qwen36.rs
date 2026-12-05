@@ -12,7 +12,7 @@
 
 mod common;
 use common::{golden, qwen36_path};
-use eomoe::{gguf::Gguf, gpu::GpuModel, qwen35, qwen3moe::Engine, template::ChatTemplate, tokenizer::Tokenizer};
+use eomoe::{gguf::Gguf, gpu::{GpuModel, KvType}, qwen35, qwen3moe::Engine, template::ChatTemplate, tokenizer::Tokenizer};
 use serde_json::json;
 
 #[test]
@@ -218,4 +218,19 @@ fn gpu_full_cache_fits_four_sequences() {
 fn gpu_accept_matches_plain_decode() {
     let mut m = GpuModel::with_cache(Gguf::open(qwen36_path()).unwrap(), 4096, 0).unwrap();
     common::accept_matches_plain(&mut m, "greedy_qwen36.json", 6, 0.01);
+}
+
+/// `--kv-type q8_0` / `q4_0`: prefill and decode against the oracle, mean within 1.2x (q8) / 2.5x (q4)
+/// of the f16 floor (measured 2026-12-05: q8 0.144 / 0.137, q4 0.291 / 0.283 vs floor 0.145). Qwen3.6 is the
+/// q4 sentinel; q4 is lossier on the other models (gemma4 0.68, Flint 0.65, gpt-oss 2.4: see STATUS).
+#[test]
+#[ignore = "needs the Qwen3.6-35B-A3B model file and a CUDA GPU"]
+fn gpu_q8_kv_matches_oracle() {
+    for (kv, f) in [(KvType::Q8, 1.2), (KvType::Q4, 2.5)] {
+        let m = || GpuModel::with_kv(Gguf::open(qwen36_path()).unwrap(), 4096, usize::MAX >> 20, 1, kv).unwrap();
+        eprintln!("kv {kv:?} prefill");
+        common::greedy_floor_gate(&mut m(), "greedy_qwen36.json", common::QWEN36_TIE, common::QWEN36_FLOOR_MEAN * f);
+        eprintln!("kv {kv:?} decode");
+        common::greedy_floor_gate(&mut common::Decode(m()), "greedy_qwen36.json", common::QWEN36_TIE, common::QWEN36_FLOOR_MEAN * f);
+    }
 }
