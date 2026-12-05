@@ -4,14 +4,15 @@
 
 # eomoe - everyman's own MoE: big open models on one 8 GB GPU
 
-A single-binary Rust server that runs mixture-of-experts and hybrid models (Q4_K_M / Q4_0 / MXFP4 / NVFP4 / IQ2_XXS / ternary Q2_0 GGUF) on one 8 GB GPU: Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, Qwen3-Coder-Next, gpt-oss-20b, GLM-4.7-Flash, gemma-4-26B-A4B, Qwen3.8-27B, Ternary-Bonsai-2.5-27B, Nemotron 3.5 Bolt (74B-A9B) and Recursive Flint 1.1 (40B-A2.5B). It speaks the same HTTP APIs as llama-server, so Claude Code, Codex and OpenAI clients work unchanged.
+A single-binary Rust server that runs mixture-of-experts and hybrid models (Q4_K_M / Q4_0 / MXFP4 / NVFP4 / IQ2_XXS / ternary Q2_0 GGUF) on one 8 GB GPU: Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, Qwen3-Coder-Next, gpt-oss-20b, GLM-4.7-Flash, gemma-4-26B-A4B, Qwen3.8-27B, Ternary-Bonsai-2.5-27B, Nemotron 3.5 Bolt (74B-A9B) and Recursive Flint 1.1 (40B-A2.5B). It speaks the same HTTP APIs as llama-server, so Claude Code, Codex and OpenAI clients work unchanged.
 
 NVIDIA GPUs only (CUDA, sm_80 and newer); there is no AMD, Vulkan or ROCm backend. Hardware, coding ability and long-session questions: [docs/faq.md](docs/faq.md).
 
-Experts live in RAM. The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 16 of the 18 numbers:
+Experts live in RAM. The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 18 of the 20 numbers:
 
 | Model | eomoe | Best tuned llama.cpp | RustingStrata v1.4.2 |
 |---|---|---|---|
+| Qwen4-35B-A3B (hyper-connections, n-gram engram, QSA sparse attention) | **1023 / 50.6** | 317 / 33.4 | does not load (pre-tokenizer) |
 | Qwen3.6-35B-A3B | **1467 / 69.8** | 990 / 49.9 | 1308 / 62.7 |
 | Qwen3-Coder-30B-A3B | **1325 / 59.5** | 935 / 39.6 | loads, replies empty |
 | gpt-oss-20b | **1881 / 51.4** | 1804 / 44.7 | does not load |

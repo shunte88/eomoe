@@ -2286,6 +2286,11 @@ Plan:
     - Past 512 blocks: `qsa_score` gives T x blocks scores, in 64-row passes. `qsa_select` finds the 512th score with an exact radix search on the float bits (scores are >= 0); ties go to the lowest block. It writes a per-row byte mask.
     - `attention_tc` and `attention_dec` take that mask (null means dense) beside the causal and window masks.
     - Result: 0/32 flips, prefill mean 0.2564, token-by-token decode 0.2546, both under the floor (0.2619), gated at 1.0x like the CPU gate. Mutation (dense): 0.2921, red. Prefill 3289 tokens in 10-12 s (~300 tok/s in the gate).
+- Bench (2026-12-05, tools/bench.py, 5214-token prompt so QSA is active, 2 loads x 5 runs):
+  - eomoe (q8_0 KV, `--mem 50G`): **1022.7 prefill (1080 warm) / 50.6 decode**.
+  - llama.cpp db7654f: `-ot exps=CPU,per_layer_token_embd=CPU` 294.5 / 31.3; `-ncmoe 36 -ot per_layer_token_embd=CPU` 316.7 / 33.4 (best).
+  - RustingStrata v1.4.2: does not load ("unsupported pre-tokenizer 'qwen4'").
+  - So eomoe is 3.2x the best llama.cpp prefill and 1.5x its decode.
 - P5: MTP (8192-wide hnorm, eh_proj per copy, its own QSA layer).
 
 ## Known gaps at v0.4.0 (2026-12-03)
