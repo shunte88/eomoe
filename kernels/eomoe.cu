@@ -1916,6 +1916,10 @@ extern "C" __global__ void qk_norm_rope(float* v, const float* w, int heads, int
 __device__ __forceinline__ size_t kv_slot(const int* pt, int p) {
     return (size_t)pt[p / KV_PAGE] * KV_PAGE + p % KV_PAGE;
 }
+// QSA block mask (qwen4exp, qsa_select below; null: dense): query row t sees position p only if
+// sel[t * selw + p / QSA_KP].
+#define QSA_KP 4
+__device__ __forceinline__ bool qsa_vis(const uint8_t* sr, int p) { return !sr || sr[p / QSA_KP]; }
 // KV row formats (`--kv-type`), one row = one position's kvd = nkv * hd values:
 // KQ 16: f16. KQ 8: kvd int8 then kvd / 32 f16 scales. KQ 4: kvd / 2 bytes (element e in byte
 // e / 2, low nibble first, stored as q + 8) then kvd / 32 f16 scales. Both symmetric per 32
@@ -2006,7 +2010,7 @@ __device__ __forceinline__ void attention_impl(const float* q, const char* kc, c
 template <int HD, int KQ>
 __device__ __forceinline__ void attention_dec_impl(const float* q, const char* kc, const char* vc, const int* pt, float* out,
                                                    int nh, int nkv, int n_past, int T, float scale, float* part,
-                                                   const float* sinks, int window) {
+                                                   const float* sinks, int window, const uint8_t* sel, int selw) {
     constexpr int R = 1, NR = 8 * R, D4 = HD / 32, C8 = HD / 8;  // dims per lane, uint4 per row
     __shared__ float sq[NR][HD];
     __shared__ __half2 sk[FA_KT][HD / 2 + 1];  // padded: lane j reads row j conflict-free
@@ -2019,9 +2023,11 @@ __device__ __forceinline__ void attention_dec_impl(const float* q, const char* k
         sq[r][d] = q[((size_t)t * nh + hk * G + r % G) * HD + d];
     }
     int tr[R];
+    const uint8_t* sr[R];
     float m[R], l[R], acc[R][D4];
     for (int i = 0; i < R; i++) {
         tr[i] = n_past + min(t0 + (R * w + i) / G, T - 1);  // last visible position
+        sr[i] = sel ? sel + (size_t)(tr[i] - n_past) * selw : nullptr;
         m[i] = -INFINITY; l[i] = 0.0f;
         for (int d = 0; d < D4; d++) acc[i][d] = 0.0f;
     }
@@ -2056,7 +2062,7 @@ __device__ __forceinline__ void attention_dec_impl(const float* q, const char* k
         }
         const int p = p0 + lane;
         for (int i = 0; i < R; i++) {
-            const float si = p <= tr[i] && (window <= 0 || p > tr[i] - window) ? s[i] * scale : -INFINITY;
+            const float si = p <= tr[i] && (window <= 0 || p > tr[i] - window) && qsa_vis(sr[i], p) ? s[i] * scale : -INFINITY;
             float mt = si;
             for (int o = 16; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffff, mt, o));
             const float mn = fmaxf(m[i], mt);  // -inf only if no position seen yet (split-K)
@@ -2100,8 +2106,9 @@ __device__ __forceinline__ void attention_dec_impl(const float* q, const char* k
 #define ATT_DEC(NAME, HD, KQ)                                                                                      \
     extern "C" __global__ void __launch_bounds__(256) NAME(const float* q, const char* kc, const char* vc, const int* pt,  \
                                                            float* out, int nh, int nkv, int n_past, int T, float scale,    \
-                                                           float* part, const float* sinks, int window) {                  \
-        attention_dec_impl<HD, KQ>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);                  \
+                                                           float* part, const float* sinks, int window,                    \
+                                                           const uint8_t* sel, int selw) {                                 \
+        attention_dec_impl<HD, KQ>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window, sel, selw);       \
     }
 ATT_DEC(attention_dec, 128, 16) ATT_DEC(attention_dec256, 256, 16) ATT_DEC(attention_dec64, 64, 16)
 ATT_DEC(attention_dec_q8, 128, 8) ATT_DEC(attention_dec256_q8, 256, 8) ATT_DEC(attention_dec64_q8, 64, 8)
@@ -2131,7 +2138,7 @@ __device__ __forceinline__ void ldsm2t(uint32_t* r, const void* p) {
 template <int HD, int KT, int KQ, bool LO>
 __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc, const char* vc, const int* pt, float* out,
                                                   int nh, int nkv, int n_past, int T, float scale, float* part,
-                                                  const float* sinks, int window) {
+                                                  const float* sinks, int window, const uint8_t* sel, int selw) {
     constexpr int NK = HD / 16, NO = HD / 8, NS = KT / 8;
     __shared__ __align__(16) __half sk[KT][HD + 8];
     __shared__ __align__(16) __half sv[KT][HD + 8];
@@ -2140,9 +2147,11 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc
     const int rr[2] = {16 * w + g, 16 * w + g + 8};
     int tr[2];
     const float* qp[2];
+    const uint8_t* sr[2];
     for (int i = 0; i < 2; i++) {
         const int t = min(t0 + rr[i] / G, T - 1);
         tr[i] = n_past + t;  // last visible position
+        sr[i] = sel ? sel + (size_t)t * selw : nullptr;
         qp[i] = q + ((size_t)t * nh + hk * G + rr[i] % G) * HD;
     }
     uint32_t qh[NK][4], ql[LO ? NK : 1][4];
@@ -2202,7 +2211,7 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc
         for (int n = 0; n < NS; n++)
             for (int e = 0; e < 4; e++) {
                 const int r = e >> 1, p = p0 + 8 * n + 2 * tq + (e & 1);
-                const float v = p <= tr[r] && (window <= 0 || p > tr[r] - window) ? sc[n][e] * scale : -INFINITY;
+                const float v = p <= tr[r] && (window <= 0 || p > tr[r] - window) && qsa_vis(sr[r], p) ? sc[n][e] * scale : -INFINITY;
                 sc[n][e] = v;
                 mx[r] = fmaxf(mx[r], v);
             }
@@ -2268,8 +2277,9 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc
 #define ATT_TC(NAME, HD, KT, KQ, LO)                                                                                 \
     extern "C" __global__ void __launch_bounds__(128) NAME(const float* q, const char* kc, const char* vc, const int* pt,  \
                                                            float* out, int nh, int nkv, int n_past, int T, float scale,    \
-                                                           float* part, const float* sinks, int window) {                  \
-        attention_tc_impl<HD, KT, KQ, LO>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window);               \
+                                                           float* part, const float* sinks, int window,                    \
+                                                           const uint8_t* sel, int selw) {                                 \
+        attention_tc_impl<HD, KT, KQ, LO>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window, sel, selw);   \
     }
 ATT_TC(attention_tc, 128, 64, 16, true) ATT_TC(attention_tc64, 64, 64, 16, true) ATT_TC(attention_tc256, 256, 32, 16, false)
 ATT_TC(attention_tc_q8, 128, 64, 8, true) ATT_TC(attention_tc64_q8, 64, 64, 8, true) ATT_TC(attention_tc256_q8, 256, 32, 8, false)
@@ -2281,6 +2291,95 @@ ATT_TC(attention_tc256_hl, 256, 32, 16, true) ATT_TC(attention_tc256_hl_q8, 256,
         attention_impl<KQ>(q, kc, vc, pt, out, nh, nkv, hd, n_past, scale, sinks, window);                          \
     }
 ATT_GEN(attention, 16) ATT_GEN(attention_q8, 8) ATT_GEN(attention_q4, 4)
+
+// QSA indexer (qwen4exp, docs/research/qwen4-arch.md 1.9). Its cache shares the KV slots: slot
+// s holds [raw key | pooled key], dim f16 each; block b's pooled key sits in the slot of its last
+// position b * QSA_KP + QSA_KP - 1, so paging and rewinds carry over unchanged.
+// Raw keys k (T x dim) of positions pos0.. into the cache. grid T, block dim.
+extern "C" __global__ void qsa_store(__half* c, const float* k, const int* pt, int pos0, int dim) {
+    c[kv_slot(pt, pos0 + blockIdx.x) * 2 * dim + threadIdx.x] = __float2half_rn(k[(size_t)blockIdx.x * dim + threadIdx.x]);
+}
+// Pooled keys of blocks b0 + blockIdx.x: rmsnorm(mean of the block's raw keys) * w, roped at its
+// first position as qk_norm_rope. block dim.
+extern "C" __global__ void qsa_pool(__half* c, const float* w, const int* pt, int b0, int dim, float eps,
+                                    float base, const float* freq, float mscale, int n_rot) {
+    __shared__ float s[1024];
+    const int b = b0 + blockIdx.x, i = threadIdx.x;
+    float a = 0.0f;
+    for (int j = 0; j < QSA_KP; j++) a += __half2float(c[kv_slot(pt, b * QSA_KP + j) * 2 * dim + i]);
+    a /= QSA_KP;
+    const float sc = 1.0f / sqrtf(block_sum(a * a) / dim + eps);
+    s[i] = a * sc * w[i];
+    __syncthreads();
+    float r = s[i];
+    if (i < n_rot) {
+        const int half = n_rot / 2, j = i < half ? i : i - half;
+        const float th = (float)(b * QSA_KP) * (freq ? freq[j] : powf(base, -2.0f * j / n_rot));
+        const float sn = sinf(th) * mscale, cs = cosf(th) * mscale;
+        r = i < half ? s[i] * cs - s[i + half] * sn : s[i - half] * sn + s[i] * cs;
+    }
+    c[kv_slot(pt, b * QSA_KP + QSA_KP - 1) * 2 * dim + dim + i] = __float2half_rn(r);
+}
+// sc[t * w + b] = sum over the H heads of relu(q[t, h] . pooled[b]) * scale, for the complete
+// blocks b < (n_past + t + 1) / QSA_KP. q: T x H x dim. grid (ceil(blocks / 8), T), block 256 (a
+// warp per block).
+extern "C" __global__ void qsa_score(float* sc, const float* q, const __half* c, const int* pt, int n_past,
+                                     int H, int dim, int w, float scale) {
+    const int t = blockIdx.y, lane = threadIdx.x & 31, b = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (b >= (n_past + t + 1) / QSA_KP) return;
+    const __half* k = c + kv_slot(pt, b * QSA_KP + QSA_KP - 1) * 2 * dim + dim;
+    float s = 0.0f;
+    for (int h = 0; h < H; h++) {
+        const float* qh = q + ((size_t)t * H + h) * dim;
+        float d = 0.0f;
+        for (int i = lane; i < dim; i += 32) d += qh[i] * __half2float(k[i]);
+        s += fmaxf(warp_sum(d), 0.0f) * scale;
+    }
+    if (lane == 0) sc[(size_t)t * w + b] = s;
+}
+// Row t's block mask sel[t * w + b]: with nc = (n_past + t + 1) / QSA_KP complete blocks, every
+// one while nc <= top, else the top highest scores (ties to the lowest b); blocks >= nc (the
+// tail, and the future the causal mask hides) always. grid T, block 256.
+extern "C" __global__ void qsa_select(uint8_t* sel, const float* sc, int n_past, int w, int top) {
+    __shared__ int pre[257];
+    const int t = blockIdx.x, nc = (n_past + t + 1) / QSA_KP;
+    uint8_t* st = sel + (size_t)t * w;
+    const float* s = sc + (size_t)t * w;
+    for (int b = nc + threadIdx.x; b < w; b += 256) st[b] = 1;
+    if (nc <= top) {
+        for (int b = threadIdx.x; b < nc; b += 256) st[b] = 1;
+        return;
+    }
+    // Scores are >= 0, so their bits order as unsigned: the top-th largest, bit by bit.
+    unsigned thr = 0;
+    for (int bit = 31; bit >= 0; bit--) {
+        const unsigned cand = thr | (1u << bit);
+        float n = 0.0f;
+        for (int b = threadIdx.x; b < nc; b += 256) n += __float_as_uint(s[b]) >= cand;
+        if (block_sum(n) >= top) thr = cand;
+    }
+    // Everything above thr, then the lowest-index ties: thread i owns a contiguous chunk.
+    const int ch = (nc + 255) / 256, lo = min(nc, threadIdx.x * ch), hi = min(nc, lo + ch);
+    int gt = 0, eq = 0;
+    for (int b = lo; b < hi; b++) {
+        const unsigned v = __float_as_uint(s[b]);
+        gt += v > thr;
+        eq += v == thr;
+    }
+    const int need = top - (int)block_sum((float)gt);
+    pre[threadIdx.x + 1] = eq;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        pre[0] = 0;
+        for (int i = 1; i <= 256; i++) pre[i] += pre[i - 1];
+    }
+    __syncthreads();
+    int rank = pre[threadIdx.x];
+    for (int b = lo; b < hi; b++) {
+        const unsigned v = __float_as_uint(s[b]);
+        st[b] = v > thr || (v == thr && rank++ < need);
+    }
+}
 
 // Combine split-K partials (m, l, acc[hd]) of attention_dec / attention_tc / attention_mla.
 // grid T * nh, block hd.

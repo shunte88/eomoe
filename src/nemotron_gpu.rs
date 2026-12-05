@@ -793,7 +793,8 @@ impl GpuModel {
                             let cap = (self.s.yu_len / (tn * nhq * (hd + 2) * F)).max(1);
                             let sk = if tn >= 16 { 1 } else { (pos + tn).div_ceil(64).min(240 / (*nkv * gy)).min(cap).max(1) };
                             let (part, ski) = (s.yu, sk as i32);
-                            launch!(self, self.k.attention_tc, (*nkv as u32, gy as u32, sk as u32), 128, [qp, kcc, vcc, pt, att, nhi, nkvi, pos0, ti, scale, part, z, win]);
+                            let zw = 0i32;
+                            launch!(self, self.k.attention_tc, (*nkv as u32, gy as u32, sk as u32), 128, [qp, kcc, vcc, pt, att, nhi, nkvi, pos0, ti, scale, part, z, win, z, zw]);
                             if sk > 1 {
                                 let rows = (tn * nhq) as i32;
                                 launch!(self, self.k.attn_merge, ((tn * nhq) as u32, 1, 1), hd as u32, [part, att, rows, ski]);

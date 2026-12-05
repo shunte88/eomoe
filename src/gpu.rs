@@ -225,6 +225,10 @@ struct Kernels {
     quant_x8: CudaFunction,
     rmsnorm: CudaFunction,
     qk_norm_rope: CudaFunction,
+    qsa_store: CudaFunction,
+    qsa_pool: CudaFunction,
+    qsa_score: CudaFunction,
+    qsa_select: CudaFunction,
     /// Per KvType: the GQA attention kernels.
     att: [AttK; 3],
     attn_merge: CudaFunction,
@@ -335,7 +339,25 @@ struct DLayer {
     /// qwen4exp: the hyper-connection mixes' [down | inject] and up, attention's then the FFN's
     /// (gammas in attn_norm, ffn_norm).
     hc: Option<[Mat; 4]>,
+    /// qwen4exp attention: the QSA indexer's q_proj, k_proj, q_norm, k_norm.
+    idx: Option<(Mat, Mat, Ptr, Ptr)>,
 }
+
+/// qwen4exp's QSA on the device (kernels/eomoe.cu qsa_*).
+struct DQsa {
+    p: crate::qwen3moe::Qsa,
+    /// Per attention layer: n_ctx slots of [raw key | pooled key] (dim f16 each), KV slot addressed.
+    cache: Ptr,
+    /// max_batch rows of indexer q (heads x dim) and k (dim).
+    q: Ptr,
+    k: Ptr,
+    /// QSA_ROWS rows of block scores; max_batch rows of the block mask (n_ctx / kpool each).
+    score: Ptr,
+    sel: Ptr,
+}
+
+/// Query rows per QSA score / select pass (bounds the score buffer at long contexts).
+const QSA_ROWS: usize = 64;
 
 /// qwen4exp's engram on the device (`Weights::ple` keeps the table and the hash on the host).
 struct DPle {
@@ -451,6 +473,7 @@ pub struct GpuModel {
     slot: Vec<usize>,
     /// gemma4: the sliding-window layers' KV rings.
     ring: Option<Ring>,
+    qsa: Option<DQsa>,
     /// Layers with a KV cache.
     n_kv_layers: usize,
     /// qwen35: per sequence, every DeltaNet layer's conv then ssm state (`rs_layer` floats each).
@@ -657,6 +680,10 @@ impl GpuModel {
             quant_x8: f("quant_x8")?,
             rmsnorm: f("rmsnorm")?,
             qk_norm_rope: f("qk_norm_rope")?,
+            qsa_store: f("qsa_store")?,
+            qsa_pool: f("qsa_pool")?,
+            qsa_score: f("qsa_score")?,
+            qsa_select: f("qsa_select")?,
             att: [AttK::load(&f, "")?, AttK::load(&f, "_q8")?, AttK::load(&f, "_q4")?],
             attn_merge: f("attn_merge")?,
             attention_mla: f("attention_mla")?,
@@ -838,7 +865,12 @@ impl GpuModel {
                 Some([a, b, c, d]) => Some([up(&[a])?, up(&[b])?, up(&[c])?, up(&[d])?]),
                 None => None,
             };
+            let idx = match &l.idx {
+                Some([q, k, qn, kn]) => Some((up(&[q])?, up(&[k])?, up(&[qn])?.p, up(&[kn])?.p)),
+                None => None,
+            };
             layers.push(DLayer {
+                idx,
                 hc,
                 ehad,
                 hd,
@@ -953,6 +985,12 @@ impl GpuModel {
         let n_pool = (0..is_delta.len()).filter(|&i| kind(i) == (false, false)).count();
         let kv = alloc(n_pool * kv_arrays(hp) * n_ctx * kvt.row_bytes(kv_row))?;
         let pt = alloc(MAX_SEQ * (n_ctx / KV_PAGE) * 4)?;
+        let qsa_p = hp.qsa;
+        if let Some(q) = qsa_p {
+            if q.kpool != 4 || q.dim > 1024 || q.dim % 32 != 0 {
+                return Err(format!("qwen4exp: QSA block {} / indexer width {} unsupported (kernels: QSA_KP 4)", q.kpool, q.dim));
+            }
+        }
         let ebytes = |l: &crate::qwen3moe::Layer| w.expert(l, 0).iter().map(|b| b.len()).sum::<usize>();
         let layout = |m: &crate::qwen3moe::Moe, l| (m.gate.ty, m.up.ty, m.down.ty, ebytes(l));
         let mut layouts = vec![];
@@ -1016,6 +1054,13 @@ impl GpuModel {
                 Some(q) => alloc(b * (dn_width(q).max(3 * nq) + 2 * q.nk * q.dk + q.nv * q.dk) * F)?,
                 None => 0,
             },
+        };
+        let qsa = match qsa_p {
+            Some(p) => {
+                let w = n_ctx / p.kpool;
+                Some(DQsa { p, cache: alloc(n_pool * n_ctx * 4 * p.dim)?, q: alloc(b * p.heads * p.dim * F)?, k: alloc(b * p.dim * F)?, score: alloc(QSA_ROWS * w * F)?, sel: alloc(b * w)? })
+            }
+            None => None,
         };
         let had_len = b * had_k.get();
         let had_x = if had_len > 0 { alloc(had_len * F)? } else { 0 };
@@ -1099,6 +1144,7 @@ impl GpuModel {
             kvt,
             slot,
             ring,
+            qsa,
             n_kv_layers,
             rs,
             rs_layer,
@@ -1806,6 +1852,11 @@ impl GpuModel {
                 self.bias(l.bias[0], s.q, nh * hd, tc);
                 self.bias(l.bias[1], ks, kvd, tc);
                 self.bias(l.bias[2], vs, kvd, tc);
+                let qsa = self.qsa.as_ref().zip(l.idx.as_ref());
+                if let Some((qs, (iq, ik, _, _))) = qsa {
+                    self.mm(iq, h, qs.q, tc);
+                    self.mm(ik, h, qs.k, tc);
+                }
                 for &(sq, r0, tc, pos) in ps {
                   let pages = &self.seqs[sq].pages;
                   let (kc, vc, pt, ring) = match &self.ring {
@@ -1846,12 +1897,39 @@ impl GpuModel {
                       }
                       p += n;
                   }
+                  // QSA: index this piece's keys, then past the dense limit mask each row's blocks.
+                  let (mut selp, mut selw) = (0u64, 0i32);
+                  if let Some((qs, (_, _, qn, kn))) = qsa {
+                      let (d, kp, nih, qn, kn) = (qs.p.dim, qs.p.kpool, qs.p.heads, *qn, *kn);
+                      let c = qs.cache + (self.slot[li] * self.n_ctx * 4 * d) as u64;
+                      let (kr, qr, di, hi) = (at(qs.k, r0, d), at(qs.q, r0, nih * d), d as i32, nih as i32);
+                      launch!(self, self.k.qsa_store, (tn, 1, 1), d as u32, [c, kr, pt, pos0, di]);
+                      // Blocks whose last position is in this piece.
+                      let (b0, b1) = (pos.saturating_sub(kp - 1).div_ceil(kp), (pos + tc) / kp);
+                      if b1 > b0 {
+                          let b0i = b0 as i32;
+                          launch!(self, self.k.qsa_pool, ((b1 - b0) as u32, 1, 1), d as u32, [c, kn, pt, b0i, di, eps, base, fr, ms, nrot]);
+                      }
+                      launch!(self, self.k.qk_norm_rope, (tn * nih as u32, 1, 1), d as u32, [qr, qn, hi, di, pos0, eps, base, fr, ms, nrot]);
+                      if b1 > qs.p.top {
+                          let (w, top, isc) = (self.n_ctx / kp, qs.p.top as i32, 1.0 / (d as f32).sqrt());
+                          let wi = w as i32;
+                          for c0 in (0..tc).step_by(QSA_ROWS) {
+                              let n = QSA_ROWS.min(tc - c0);
+                              let (qc, p0, sc, sl) = (at(qr, c0, nih * d), (pos + c0) as i32, qs.score, qs.sel + (c0 * w) as u64);
+                              launch!(self, self.k.qsa_score, (((pos + c0 + n) / kp).div_ceil(8) as u32, n as u32, 1), 256, [sc, qc, c, pt, p0, hi, di, wi, isc]);
+                              launch!(self, self.k.qsa_select, (n as u32, 1, 1), 256, [sl, sc, p0, wi, top]);
+                          }
+                          (selp, selw) = (qs.sel, wi);
+                      }
+                  }
                   let gq = nh / nkv;
                   let small = tc <= 4;
                   // Tensor cores (prefill) and the dec kernels (decode), hd 64/128/256 with sinks
                   // and window.
                   let tc_ok = !small && matches!(hd, 64 | 128 | 256) && gq <= 64;
                   let dec_ok = small && matches!(hd, 64 | 128 | 256) && gq <= 8;
+                  assert!(selp == 0 || tc_ok || dec_ok, "QSA needs the tc / dec attention kernels");
                   if tc_ok || dec_ok {
                     // Decode (<= 4 tokens): attention_dec, one row per warp. Prefill: tensor-core
                     // attention_tc. Both split the positions when blocks are few, partials in s.gu
@@ -1874,7 +1952,7 @@ impl GpuModel {
                     let vis = if l.window > 0 { (pos + tc).min(l.window as usize + 64) } else { pos + tc };
                     let sk = vis.div_ceil(if small { ATT_SPLIT } else { 512 }).min(want).min(cap).max(1);
                     let (part, ski, sinks, win) = (s.gu, sk as i32, l.sinks, l.window);
-                    launch!(self, *f, (nkv as u32, gy as u32, sk as u32), bs, [q, kc, vc, pt, attn, nhi, nkvi, pos0, ti, scale, part, sinks, win]);
+                    launch!(self, *f, (nkv as u32, gy as u32, sk as u32), bs, [q, kc, vc, pt, attn, nhi, nkvi, pos0, ti, scale, part, sinks, win, selp, selw]);
                     if sk > 1 {
                         let rows = (tc * nh) as i32;
                         launch!(self, self.k.attn_merge, ((tc * nh) as u32, 1, 1), hd as u32, [part, attn, rows, ski]);

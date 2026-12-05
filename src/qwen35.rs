@@ -298,15 +298,12 @@ impl CpuModel {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        // QSA: every attention layer shares one compress ratio (the block size), top_k cells.
-        let (idx_heads, idx_dim, kpool, idx_top) = if qwen4 {
-            let kpool = u64s("attention.compress_ratios")?.into_iter().max().unwrap_or(0) as usize;
-            if kpool < 2 {
-                return Err(format!("qwen4exp: compress ratio {kpool}"));
+        let (idx_heads, idx_dim, kpool, idx_top) = match qwen4 {
+            true => {
+                let q = crate::qwen3moe::Qsa::read(&g)?;
+                (q.heads, q.dim, q.kpool, q.top)
             }
-            (u("attention.indexer.head_count")?, u("attention.indexer.key_length")?, kpool, u("attention.indexer.top_k")? / kpool)
-        } else {
-            (0, 0, 1, usize::MAX)
+            false => (0, 0, 1, usize::MAX),
         };
         Ok(Self {
             idx_heads,

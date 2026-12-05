@@ -119,6 +119,33 @@ pub struct Hparams {
     pub pattern: Option<Vec<bool>>,
     /// Flint: sigmoid routing with no selection bias, weights renormalised times this scale.
     pub sigmoid: Option<f32>,
+    /// qwen4exp: QSA, the indexer that picks each query's visible KV blocks past the dense limit.
+    pub qsa: Option<Qsa>,
+}
+
+/// qwen4exp's QSA (docs/research/qwen4-arch.md 1.9): `heads` indexer query heads of `dim`, one
+/// pooled key per block of `kpool` positions, each query sees its `top` best blocks plus the
+/// incomplete tail (every block while there are at most `top`).
+#[derive(Clone, Copy)]
+pub struct Qsa {
+    pub heads: usize,
+    pub dim: usize,
+    pub kpool: usize,
+    pub top: usize,
+}
+
+impl Qsa {
+    /// Every attention layer shares one compress ratio (the block size); top_k counts positions.
+    pub fn read(g: &Gguf) -> Result<Self, String> {
+        let k = |n: &str| format!("qwen4exp.{n}");
+        let u = |n: &str| g.u64(&k(n)).map(|v| v as usize).ok_or(format!("missing {}", k(n)));
+        let ratios = g.arr(&k("attention.compress_ratios")).ok_or(format!("missing {}", k("attention.compress_ratios")))?;
+        let kpool = ratios.iter().filter_map(|v| match v { crate::gguf::Value::U64(x) => Some(*x as usize), crate::gguf::Value::I64(x) => Some(*x as usize), _ => None }).max().unwrap_or(0);
+        if kpool < 2 {
+            return Err(format!("qwen4exp: compress ratio {kpool}"));
+        }
+        Ok(Self { heads: u("attention.indexer.head_count")?, dim: u("attention.indexer.key_length")?, kpool, top: u("attention.indexer.top_k")? / kpool })
+    }
 }
 
 /// gemma-4 (llama.cpp src/models/gemma4.cpp): sliding-window layers with their own head width,
@@ -247,6 +274,8 @@ pub struct Layer {
     pub ffn_norm: TensorInfo,
     /// qwen4exp: the hyper-connection mixes' [down | inject] and up, attention's then the FFN's.
     pub hc: Option<[TensorInfo; 4]>,
+    /// qwen4exp attention layers: the QSA indexer's q_proj, k_proj, q_norm, k_norm.
+    pub idx: Option<[TensorInfo; 4]>,
     /// gpt-oss only: biases of q, k, v, o, router, gate/up/down experts; attention sinks.
     pub bias: Option<[TensorInfo; 8]>,
     pub sinks: Option<TensorInfo>,
@@ -419,6 +448,7 @@ impl Weights {
             gemma,
             pattern,
             sigmoid,
+            qsa: if qwen4 { Some(Qsa::read(&g)?) } else { None },
         };
         // Layer i; i = n_layer is qwen35's MTP block: full attention and a dense FFN.
         let layer = |i: usize| -> Result<Layer, String> {
@@ -461,6 +491,7 @@ impl Weights {
                         "ffn_norm"
                     })?,
                     hc: if qwen4 { Some([b("hc_attn_down_inject")?, b("hc_attn_up")?, b("hc_ffn_down_inject")?, b("hc_ffn_up")?]) } else { None },
+                    idx: if qwen4 && !delta && !mtp { Some(["indexer.q_proj", "indexer.k_proj", "indexer.q_norm", "indexer.k_norm"].map(b).into_iter().collect::<Result<Vec<_>, _>>()?.try_into().unwrap()) } else { None },
                     bias: if oai {
                         let n = ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate_inp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];
                         Some(n.map(bias).into_iter().collect::<Result<Vec<_>, _>>()?.try_into().unwrap())

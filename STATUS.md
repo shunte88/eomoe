@@ -2280,7 +2280,12 @@ Plan:
   - Floor on greedy_qwen4_long.json (3258-token prompt, 32 steps), llama.cpp `-fa off` vs its own oracle: 2/32 flips (steps 1 and 14, oracle margins 0.43 and 0.55), top-5 set differs on 7, mean 0.2619, max 1.12. `QWEN4_LONG_TIE` = 0.6 from those margins.
   - (a, done) CPU reference (`CpuModel::qsa`): f16-rounded raw indexer keys per position; a pooled key per completed block of 4 (rmsnorm of the mean, k_norm, rope at the block's first position, f16); indexer q per head (rmsnorm, q_norm, rope). Score = sum over the 4 heads of relu(q . k) / sqrt(128). Past 512 complete blocks, a query sees its top 512 plus the incomplete tail.
     - Result: 0/32 counted flips (step 1 flips, the same step llama.cpp's own floor run flips), mean 0.2532, under the floor itself, so the gate is 1.0x. Mutation (dense attention): 0.2788 > 0.2619, red; at 1.1x it would have passed, so this long case separates QSA from dense only by ~10%. 250 s on the CPU.
-  - (b) GPU: indexer keys and pooled keys in a per-layer cache, a score + top-512 kernel, and the attention kernels take a block list.
+  - (b, done) GPU (kernels/eomoe.cu qsa_*):
+    - The indexer cache shares the KV slot addressing: per attention layer, n_ctx slots of [raw key | pooled key] f16; block b's pooled key sits in the slot of its last position. Paging and rewinds carry over with no extra code.
+    - Per piece: `qsa_store` writes the raw keys, `qsa_pool` pools the blocks completed in the piece, and `qk_norm_rope` norms and ropes the indexer q.
+    - Past 512 blocks: `qsa_score` gives T x blocks scores, in 64-row passes. `qsa_select` finds the 512th score with an exact radix search on the float bits (scores are >= 0); ties go to the lowest block. It writes a per-row byte mask.
+    - `attention_tc` and `attention_dec` take that mask (null means dense) beside the causal and window masks.
+    - Result: 0/32 flips, prefill mean 0.2564, token-by-token decode 0.2546, both under the floor (0.2619), gated at 1.0x like the CPU gate. Mutation (dense): 0.2921, red. Prefill 3289 tokens in 10-12 s (~300 tok/s in the gate).
 - P5: MTP (8192-wide hnorm, eh_proj per copy, its own QSA layer).
 
 ## Known gaps at v0.4.0 (2026-12-03)

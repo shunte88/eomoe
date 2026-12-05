@@ -75,7 +75,7 @@ fn cpu_long_matches_oracle() {
 /// (d) GPU engine (prefill, then token-by-token decode) vs the same oracle: 0/109 flips, mean 0.5185
 /// (prefill) / 0.4846 (decode). 1.25x the floor: past ~100 tokens near-tied expert routes flip
 /// with summation order (any GEMM kernel choice moved prefill between 0.49 and 0.56); (e) is the
-/// tight check. Dense attention only: exact while the prompt stays under the QSA limit (2051).
+/// tight check. Under the QSA limit (2051) attention is dense; past it see gpu_long_matches_oracle.
 #[test]
 #[ignore = "needs the Qwen4-35B-A3B model files and a GPU"]
 fn gpu_matches_oracle() {
@@ -90,6 +90,23 @@ fn gpu_decode_matches_oracle() {
     common::greedy_floor_gate(&mut common::Decode(m), "greedy_qwen4.json", common::QWEN4_TIE, common::QWEN4_FLOOR_MEAN * 1.25);
 }
 
+/// (d) past the QSA limit (greedy_qwen4_long.json, 3258 tokens): the indexer cache shares the KV
+/// slots, qsa_select masks the attention kernels. Prefill, then token-by-token decode: 0/32 flips,
+/// mean 0.2564 / 0.2546 under the floor (0.2619), so 1.0x as the CPU gate; dense attention here
+/// (mutation) scores 0.2921 and fails.
+#[test]
+#[ignore = "needs the Qwen4-35B-A3B model files and a GPU"]
+fn gpu_long_matches_oracle() {
+    let mut m = GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
+    common::greedy_floor_gate(&mut m, "greedy_qwen4_long.json", common::QWEN4_LONG_TIE, common::QWEN4_LONG_FLOOR_MEAN);
+}
+
+#[test]
+#[ignore = "needs the Qwen4-35B-A3B model files and a GPU"]
+fn gpu_long_decode_matches_oracle() {
+    let m = GpuModel::with_cache(Gguf::open(path()).unwrap(), 4096, 1000).unwrap();
+    common::greedy_floor_gate(&mut common::Decode(m), "greedy_qwen4_long.json", common::QWEN4_LONG_TIE, common::QWEN4_LONG_FLOOR_MEAN);
+}
 
 /// (e) GPU vs the f32 CPU reference, prefill and decode, top-20 |dlogprob| per position. Tighter
 /// than (d): plain-f16 Q in the prefill attention cost 0.12 here (1e-4 fixed) but moved (d)'s mean
