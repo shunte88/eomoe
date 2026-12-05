@@ -2247,9 +2247,20 @@ The pinned oracle e6443bd predates `model: qwen4` (74e7f44). Its oracle is a sec
 
 Plan:
 - P1: tokenizer and template. Pre `qwen4` is qwen35 with ignore_merges. HF goldens come from tokenizer-compat/tokenizer.json, because the main tokenizer is tiktoken plus remote code. Gate: tests/phase22_qwen4.rs.
-- P2: dense engine. HC mix and combine, PLE (hash, IQ4_NL, gate, dilated conv), and the DeltaNet sigmoid gate. Attention stays dense while the pooled keys are kept: this is exact for p+1 <= 2051. Gate: greedy goldens from the db7654f GPU llama-server with `-ctk` set to eomoe's KV type.
-- P3: QSA block selection past 2051 tokens. Tie-breaking in ggml_top_k is unknown, so the long gate needs a tolerance.
-- P4: MTP (8192-wide hnorm, eh_proj per copy, a QSA layer of its own).
+  Done in 207c32f, which also loads IQ4_NL, the engram table's format.
+- Greedy goldens (086ec87): taken from the db7654f GPU llama-server, run with `-ot "exps=CPU,per_layer_token_embd=CPU"`; a repeated `-ot` keeps only the last one.
+  - greedy_qwen4.json has 5 cases of up to 312 prompt tokens. greedy_qwen4_long.json has 3258 tokens, for P4.
+  - llama.cpp's own `-fa off` floor (tools/measure_backend_floor.py): 2/109 flips, top-5 set differs on 53 steps, mean 0.4531, max 4.18.
+- P2 (done): CPU reference. qwen35::CpuModel gains the qwen4exp pieces:
+  - hyper-connection mixes and combines, plus the head mix;
+  - the engram: n-gram hash (unit-tested against the spec's vectors), IQ4_NL row gather, key/query gate, and the dilated conv with 9 rows of history;
+  - the sigmoid DeltaNet gate, and the merged qkv|z and beta|alpha row ranges.
+  - Result: 0/109 flips, mean 0.4924. That is 1.09x the floor, and the gate allows 1.1x because the floor is llama.cpp against itself while this is f32. Rounding activations to BF16 the way ggml does made no difference (0.4986).
+  - The gate has teeth: with the engram skipped it fails with 21 flips and mean 2.45.
+  - Qwen3.6's CPU gate is unchanged (0/109, mean 0.1336).
+- P3: GPU engine with dense attention, which is exact for p+1 <= 2051; the pooled indexer keys are still kept. HC mixes run as GEMVs and the engram table stays in host memory (16 rows of 72 B per token).
+- P4: QSA block selection past 2051 tokens. Tie-breaking in ggml_top_k is unknown, so the long gate needs a tolerance.
+- P5: MTP (8192-wide hnorm, eh_proj per copy, its own QSA layer).
 
 ## Known gaps at v0.4.0 (2026-12-03)
 

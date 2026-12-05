@@ -5,11 +5,14 @@
 //!     tools/capture_tokenize_hf.py).
 //! (b) Chat template: the GGUF's template renders as jinja2 configured like HF transformers
 //!     (tests/golden/template_qwen4.json, tools/capture_template_jinja.py).
+//! (c) CPU reference (qwen35::CpuModel with hyper-connections, the engram and the sigmoid DeltaNet
+//!     gate) teacher-forced vs llama.cpp's greedy oracle (tests/golden/greedy_qwen4.json: db7654f
+//!     llama-server, GPU, experts on the CPU; `tools/capture_greedy_gptoss.py URL qwen4`).
 //! `cargo test --release --test phase22_qwen4 -- --include-ignored --test-threads=1`
 
 mod common;
 use common::golden;
-use eomoe::{gguf::Gguf, template::ChatTemplate, tokenizer::Tokenizer};
+use eomoe::{gguf::Gguf, qwen35, template::ChatTemplate, tokenizer::Tokenizer};
 
 fn path() -> String {
     std::env::var("EOMOE_TEST_QWEN4").unwrap_or_else(|_| {
@@ -45,4 +48,14 @@ fn template_matches_jinja() {
             None => assert!(got.is_err(), "template error {} expected, got {got:?}", case["error"]),
         }
     }
+}
+
+/// (c) gate: teacher-forced vs llama.cpp greedy_qwen4.json. 0/109 flips, mean 0.49: 1.09x the floor,
+/// which compares llama.cpp with itself (q8_1 activations both sides) while this is f32, so 1.1x.
+/// Without the engram it fails hard (21 flips, mean 2.45).
+#[test]
+#[ignore = "needs the Qwen4-35B-A3B model files (CPU, minutes)"]
+fn cpu_reference_matches_oracle() {
+    let mut m = qwen35::CpuModel::new(Gguf::open(path()).unwrap()).unwrap();
+    common::greedy_floor_gate(&mut m, "greedy_qwen4.json", common::QWEN4_TIE, common::QWEN4_FLOOR_MEAN * 1.1);
 }

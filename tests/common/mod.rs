@@ -55,6 +55,12 @@ pub const GLM_FLOOR_MEAN: f64 = 0.1795;
 pub const QWEN36_TIE: f32 = 0.1;
 pub const QWEN36_FLOOR_MEAN: f64 = 0.1453;
 
+/// Qwen4-35B-A3B (tests/golden/greedy_qwen4.json, 109 steps): llama.cpp's own `-fa off` floor
+/// (GPU, experts and the engram table on the CPU; tools/measure_backend_floor.py) is 2/109
+/// top-1 flips, top-5 set differs on 53 steps, mean |dlogprob| 0.4531, max 4.18: a noisy model.
+pub const QWEN4_TIE: f32 = 0.1;
+pub const QWEN4_FLOOR_MEAN: f64 = 0.4531;
+
 /// Qwen3-Coder-Next (tests/golden/greedy_coder-next.json, 110 steps): llama.cpp's `-fa off` backend
 /// floor (GPU, `-cmoe -nr`) 0/110 flips, top-5 set differs on 27 steps, mean |dlogprob| 0.2137.
 pub const CODER_NEXT_FLOOR_MEAN: f64 = 0.2137;
