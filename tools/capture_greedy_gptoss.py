@@ -41,7 +41,7 @@ def post(path, body):
 
 def main():
     # GLM and Qwen3.6: thinking off, so the 32 tokens are answer text.
-    kw = {"chat_template_kwargs": {"enable_thinking": False}} if NAME in ("glm", "qwen36", "qwen38", "gemma4", "bonsai", "bolt", "flint") else {}
+    kw = {"chat_template_kwargs": {"enable_thinking": False}} if NAME in ("glm", "qwen36", "qwen38", "gemma4", "bonsai", "bolt", "flint", "qwen4") else {}
     prompts = [post("/apply-template", {"messages": [{"role": "user", "content": c}], **kw})["prompt"] for c in CHATS] + RAW
     out = []
     for p in prompts:
