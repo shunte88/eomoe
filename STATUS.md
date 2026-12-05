@@ -2303,6 +2303,11 @@ Plan:
   - Launchers: only a missing client config counts as empty (other read errors no longer overwrite it); an interrupted Hermes clone is re-cloned.
   - Left: the indexer cache stays f16 under q8/q4 KV (llama.cpp rounds to the K type; `ponytail:` in gpu.rs); fold_system still merges system turns, which the Qwen4 template would accept separately; no PLE table bounds check at load (malformed GGUF only).
 
+## v0.6.0 (2026-12-05)
+
+- Qwen4-35B-A3B (Phase 22), the Hermes Agent launcher, and the startup VRAM check for large contexts.
+- Pre-release review: see the Phase 22 section's last entry. gates58 green (41/41), clippy clean.
+
 ## Known gaps at v0.4.0 (2026-12-03)
 
 - Bolt prefill runs `mamba_scan` token by token (~1.0 s of a 5120-token prefill); the chunked SSD form is next.
