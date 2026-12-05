@@ -24,7 +24,7 @@ pub struct CliArgs {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)] // parsed once
 pub enum Command {
-    /// Download the model and install the Codex, Claude Code, opencode and OpenClaw clients
+    /// Download the model and install the Codex, Claude Code, opencode, OpenClaw and Hermes Agent clients
     Install,
     /// Start the model server on loopback. Leave it running.
     Serve(ServeArgs),
@@ -38,6 +38,8 @@ pub enum Command {
     Opencode(ClientArgs),
     /// Launch OpenClaw on the local Chat Completions endpoint (e.g. `eomoe openclaw chat`)
     Openclaw(ClientArgs),
+    /// Launch Hermes Agent on the local Chat Completions endpoint (e.g. `eomoe hermes -z "fix the test"`)
+    Hermes(ClientArgs),
     /// Live dashboard of a running server: requests, tokens, cache hits, decode speed, memory
     Top(ClientArgs),
     /// List third-party components and their licenses
@@ -182,6 +184,10 @@ pub fn default_model() -> PathBuf {
     installed(&format!("models/{MODEL_NAME}"))
 }
 
+/// Hermes Agent is installed from this tag's lockfile into clients/HERMES_SRC.
+const HERMES_TAG: &str = "v0.23.6";
+const HERMES_SRC: &str = "hermes-src";
+
 fn client(name: &str) -> Result<PathBuf, String> {
     let p = installed(&format!("clients/node_modules/.bin/{name}"));
     if p.exists() { Ok(p) } else { Err(format!("{} not found: run `eomoe install`", p.display())) }
@@ -210,6 +216,15 @@ pub fn install() -> Result<(), String> {
     }
     if ["codex", "claude", "opencode", "openclaw"].iter().any(|c| client(c).is_err()) {
         run(Proc::new("npm").args(["install", "--prefix"]).arg(h.join("clients")).args(["--no-audit", "--no-fund", "@openai/codex", "@anthropic-ai/claude-code", "@opencode/cli", "openclaw"]))?;
+    }
+    let hermes = h.join("clients").join(HERMES_SRC);
+    if !hermes.join(".venv/bin/hermes").exists() {
+        // Its PyPI package is stale and a plain pip install hits its own pin conflicts: the lockfile works.
+        let ok = (hermes.exists() || Proc::new("git").args(["clone", "--quiet", "--depth", "1", "--branch", HERMES_TAG, "https://github.com/NousResearch/hermes-agent"]).arg(&hermes).status().is_ok_and(|s| s.success()))
+            && Proc::new("uv").args(["sync", "--frozen", "--quiet"]).current_dir(&hermes).status().is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("eomoe: Hermes Agent not installed (needs git and uv); the other clients are.");
+        }
     }
     println!("model: {}\nStart the server with `eomoe serve`, then run check, codex or claude from another terminal.", model.display());
     Ok(())
@@ -386,6 +401,36 @@ pub fn openclaw(a: &ClientArgs) -> Result<(), String> {
     exec(c.args(&a.args))
 }
 
+/// Hermes Agent's config.yaml (the user's, or Null) with its model pointed at the server. Hermes
+/// reads the context size from the server's `/props` and refuses less than 64K.
+fn hermes_config(mut cfg: serde_yaml::Value, base: &str, key: Option<&str>) -> serde_yaml::Value {
+    if !cfg.is_mapping() {
+        cfg = serde_yaml::Mapping::new().into();
+    }
+    let model = serde_yaml::to_value(serde_json::json!({"default": "local-code", "provider": "custom", "base_url": format!("{base}/v1"), "api_key": key.unwrap_or("local")})).unwrap();
+    cfg["model"] = model;
+    cfg
+}
+
+/// Replace this process with Hermes Agent, its state under eomoe's home (HERMES_HOME).
+pub fn hermes(a: &ClientArgs) -> Result<(), String> {
+    let dir = home().join("hermes");
+    let path = dir.join("config.yaml");
+    let user = match std::fs::read_to_string(&path) {
+        Ok(t) => serde_yaml::from_str(&t).map_err(|e| format!("{}: {e}", path.display()))?,
+        Err(_) => serde_yaml::Value::Null,
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Private: it can hold the API key.
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(|e| e.to_string())?;
+    let cfg = serde_yaml::to_string(&hermes_config(user, &a.base(), a.api_key.as_deref())).unwrap();
+    std::fs::write(&path, cfg).map_err(|e| format!("{}: {e}", path.display()))?;
+    let own = installed(&format!("clients/{HERMES_SRC}/.venv/bin/hermes"));
+    let mut c = Proc::new(if own.exists() { own } else { "hermes".into() });
+    exec(c.env("HERMES_HOME", &dir).args(&a.args))
+}
+
 #[cfg(unix)]
 fn exec(c: &mut Proc) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
@@ -418,6 +463,17 @@ mod tests {
         assert_eq!(p["models"][0]["contextWindow"], 65536, "{c}");
         let fresh = super::openclaw_config(serde_json::Value::Null, "http://h:1", Some("k"), 4096);
         assert_eq!((fresh["models"]["mode"].as_str(), fresh["models"]["providers"]["eomoe"]["apiKey"].as_str()), (Some("merge"), Some("k")), "{fresh}");
+    }
+
+    #[test]
+    fn hermes_config_points_model_at_server_and_keeps_user_settings() {
+        let user: serde_yaml::Value = serde_yaml::from_str("model:\n  default: gpt-5\n  provider: openrouter\ndisplay:\n  skin: mono\n").unwrap();
+        let c = super::hermes_config(user, "http://127.0.0.1:8091", None);
+        assert_eq!(c["display"]["skin"].as_str(), Some("mono"));
+        let m = &c["model"];
+        assert_eq!((m["provider"].as_str(), m["default"].as_str(), m["base_url"].as_str(), m["api_key"].as_str()), (Some("custom"), Some("local-code"), Some("http://127.0.0.1:8091/v1"), Some("local")));
+        let fresh = super::hermes_config(serde_yaml::Value::Null, "http://h:1", Some("k"));
+        assert_eq!(fresh["model"]["api_key"].as_str(), Some("k"));
     }
 
     #[test]

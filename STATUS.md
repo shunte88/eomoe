@@ -2208,6 +2208,20 @@ Run once with the user's OK, prepared for a lockup (everything committed and pus
 - **Gates:** the phase5 API shapes match the oracle on all three APIs.
 - **phase5 Coder chat_tool:** this case failed with text before the tool call. The cause is the known expert-cache near-tie: it also fails at b0ca0c9, before lookup drafting, and it fails with f16 KV. 2500 and 3000 MiB tip it; the pin is now `--cache-mib 3500`.
 
+## Hermes Agent launcher (2026-12-05)
+
+- The user approved `uv sync --frozen`. Hermes Agent v0.23.6 installs from its lockfile in `clients/hermes-src`.
+- `eomoe install` now does the git clone (tag `HERMES_TAG`) and `uv sync --frozen` when Hermes is missing. Without git or uv it skips Hermes with a warning; the other clients still install.
+- `eomoe hermes`:
+  - Sets `HERMES_HOME` to `~/.local/share/eomoe/hermes` (0700).
+  - Merges `model: {provider: custom, base_url: <server>/v1, default: local-code, api_key}` into its config.yaml.
+  - Hermes reads n_ctx from `/props` itself. It refuses less than 64K, so serve with `--ctx-size 65536`.
+- Test `cli::tests::hermes_config_points_model_at_server_and_keeps_user_settings`.
+- **Hot box** (Qwen3.6, 64K, q8 KV, `eomoe hermes --yolo -z "<fix stats.py>"`):
+  - **35 s**, bug fixed, `ok` printed.
+  - About 10K-token prompt; every follow-up cached (10136 / 10476 / 11299 tokens).
+  - The direct `hermes` run before the launcher took 39 s.
+
 ## v0.5.0 (2026-12-05)
 
 - Pre-release review (two-axis since v0.4.0):

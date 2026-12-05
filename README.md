@@ -38,9 +38,12 @@ cargo build --release
 ./target/release/eomoe codex            # Codex CLI on the local server
 ./target/release/eomoe opencode         # opencode on the local server
 ./target/release/eomoe openclaw chat    # OpenClaw on the local server
+./target/release/eomoe hermes           # Hermes Agent on the local server (needs serve --ctx-size 65536)
 ./target/release/eomoe top              # live dashboard: requests, cache hits, tok/s, memory
 ./target/release/eomoe check            # streamed smoke test of both APIs
 ```
+
+`install` also installs Hermes Agent from its lockfile if `git` and `uv` are on PATH; otherwise `eomoe hermes` runs a `hermes` already on PATH. A Hermes bug-fix session on Qwen3.6 at 64K takes 35 s.
 
 `install` reuses an existing reference install (`~/.local/share/local-code-llm`) instead of downloading again. eomoe's own home is `$EOMOE_HOME`, by default `~/.local/share/eomoe`.
 
