@@ -2310,6 +2310,8 @@ Plan:
 - `gpu_superchunk_matches_pieces` now runs 9000 tokens (two SB = 8192 superchunks; was under 8192) at 0.00000. Mutation (broken tile tail): 1.29, red.
 - Gates (gates59): clippy clean, 41/41.
 
+- Bench (2026-12-06, tools/bench.py, 16000-char prompt, 2 loads x 5 runs): eomoe **815.5 prefill (809.9-820.5) / 33.5 decode**, up from 775.2 / 34.0 (decode within noise). README row updated; llama.cpp stays 479.8 / 32.2.
+
 ## Phase 23 plan: Qwen3.8-Flash-Next 125B-A6B (2026-12-05)
 
 The strongest model that runs on this box at all (docs/research/open-models-vs-opus.md, "Update 2026-12-05"). It is `qwen4exp`, eomoe's Qwen4 graph, larger:
