@@ -67,7 +67,7 @@ struct Idx {
 
 enum Norm1 {
     Rms(TensorInfo),
-    Hc(Hc),
+    Hc(Box<Hc>),
 }
 
 const HC: usize = 4;
@@ -80,7 +80,9 @@ enum Mixer {
 /// Hyper-connection mix: per-stream RMS gamma {e, 4}, down (+ 4 inject rows) {4e, low (+4)}, up {low, 4e}.
 struct Hc {
     norm: TensorInfo,
+    /// hc_*_down_inject, or hc_*_down alone when the inject rows ship split (Flash-Next: Q8_0 + BF16).
     down: TensorInfo,
+    inject: Option<TensorInfo>,
     up: TensorInfo,
 }
 
@@ -228,7 +230,13 @@ impl CpuModel {
         let layers = (0..n_layer)
             .map(|i| {
                 let w = |s: &str| t(&format!("blk.{i}.{s}.weight"));
-                let hc = |k: &str| -> Result<Hc, String> { Ok(Hc { norm: w(&format!("hc_{k}_norm"))?, down: w(&format!("hc_{k}_down_inject"))?, up: w(&format!("hc_{k}_up"))? }) };
+                let hc = |k: &str| -> Result<Hc, String> {
+                    let (down, inject) = match w(&format!("hc_{k}_down_inject")) {
+                        Ok(m) => (m, None),
+                        Err(_) => (w(&format!("hc_{k}_down"))?, Some(w(&format!("hc_{k}_inject"))?)),
+                    };
+                    Ok(Hc { norm: w(&format!("hc_{k}_norm"))?, down, inject, up: w(&format!("hc_{k}_up"))? })
+                };
                 // Merged (qwen4exp): attn_qkv_gate = qkv | z, ssm_beta_alpha = beta | alpha.
                 let split = |merged: &str, a: &str, b: &str| -> Result<(Rows, Rows), String> {
                     match w(merged) {
@@ -311,7 +319,7 @@ impl CpuModel {
             kpool,
             idx_top,
             tok_embd: t("token_embd.weight")?,
-            head: if qwen4 { Norm1::Hc(Hc { norm: t("output_hc_norm.weight")?, down: t("output_hc_down.weight")?, up: t("output_hc_up.weight")? }) } else { Norm1::Rms(t("output_norm.weight")?) },
+            head: if qwen4 { Norm1::Hc(Box::new(Hc { norm: t("output_hc_norm.weight")?, down: t("output_hc_down.weight")?, inject: None, up: t("output_hc_up.weight")? })) } else { Norm1::Rms(t("output_norm.weight")?) },
             sigmoid_gate: qwen4,
             toks: vec![],
             output: t("output.weight").or_else(|_| t("token_embd.weight"))?,
@@ -403,8 +411,16 @@ impl CpuModel {
         let e = self.n_embd;
         let mut xn = x.to_vec();
         self.group_norm(&mut xn, &hc.norm);
-        let (rows, low) = (hc.down.dims[1] as usize, hc.up.dims[0] as usize);
-        let li: Vec<f32> = self.mm_all(&hc.down, &xn).iter().map(|v| v / HC as f32).collect();
+        let (low, d) = (hc.up.dims[0] as usize, self.mm_all(&hc.down, &xn));
+        let (rows, li): (usize, Vec<f32>) = match &hc.inject {
+            None => (hc.down.dims[1] as usize, d),
+            Some(inj) => {
+                let (nd, ni) = (hc.down.dims[1] as usize, inj.dims[1] as usize);
+                let j = self.mm_all(inj, &xn);
+                (nd + ni, d.chunks_exact(nd).zip(j.chunks_exact(ni)).flat_map(|(a, b)| a.iter().chain(b).copied()).collect())
+            }
+        };
+        let li: Vec<f32> = li.iter().map(|v| v / HC as f32).collect();
         let lo: Vec<f32> = li.chunks_exact(rows).flat_map(|c| c[..low].iter().map(|&v| v / (1.0 + (-v).exp()))).collect();
         let gate = self.mm_all(&hc.up, &lo);
         let mut h = vec![0f32; xn.len() / HC];

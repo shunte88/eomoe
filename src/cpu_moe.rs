@@ -134,6 +134,9 @@ pub fn dot(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
             GgmlType::Q6_K => return unsafe { avx2::dot_q6_k(row, x) },
             GgmlType::Q2_0 => return unsafe { avx2::dot_q2_0(row, x) },
             GgmlType::IQ2_XXS => return unsafe { avx2::dot_iq2_xxs(row, x) },
+            GgmlType::IQ2_S => return unsafe { avx2::dot_iq2_s(row, x) },
+            GgmlType::IQ4_NL => return unsafe { avx2::dot_iq4_nl(row, x) },
+            GgmlType::Q5_0 => return unsafe { avx2::dot_q5_0(row, x) },
             _ => {}
         }
     }
@@ -261,6 +264,79 @@ mod avx2 {
                 let db = d * (0.5 + (a1 >> 28) as f32) * 0.25;
                 acc = _mm256_fmadd_ps(_mm256_set1_ps(db), _mm256_add_ps(s[0], s[1]), acc);
             }
+        }
+        hsum(acc)
+    }
+
+    /// IQ2_S: per 32 elements, 4 x 8 grid magnitudes (10-bit index: qs byte + 2 qh bits) with an
+    /// explicit sign byte each, two 4-bit scales per 32, as quant.rs.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_iq2_s(row: &[u8], x: &[f32]) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        let (bits, sign) = (_mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128), _mm256_set1_epi32(i32::MIN));
+        for (sb, b) in row.as_chunks::<82>().0.iter().enumerate() {
+            let d = f16(b, 0);
+            let (qs, signs, qh, scales) = (&b[2..34], &b[34..66], &b[66..74], &b[74..82]);
+            for ib in 0..8 {
+                let xb = x.as_ptr().add(sb * 256 + 32 * ib);
+                let mut s = [_mm256_setzero_ps(); 2];
+                for l in 0..4 {
+                    let idx = qs[4 * ib + l] as usize | ((qh[ib] as usize) << (8 - 2 * l) & 0x300);
+                    let gr = crate::quant::IQ2S_GRID[idx];
+                    let w = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(gr as i64)));
+                    let neg = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32(signs[4 * ib + l] as i32), bits), bits);
+                    let w = _mm256_xor_ps(w, _mm256_castsi256_ps(_mm256_and_si256(neg, sign)));
+                    s[l / 2] = _mm256_fmadd_ps(w, _mm256_loadu_ps(xb.add(8 * l)), s[l / 2]);
+                }
+                let db0 = d * (0.5 + (scales[ib] & 15) as f32) * 0.25;
+                let db1 = d * (0.5 + (scales[ib] >> 4) as f32) * 0.25;
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(db0), s[0], acc);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(db1), s[1], acc);
+            }
+        }
+        hsum(acc)
+    }
+
+    /// 32 signed bytes (elements 0-15 in lo, 16-31 in hi) . x[0..32], 4 fmadd chains.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn dot32_i8(lo: __m128i, hi: __m128i, xb: *const f32) -> __m256 {
+        let c = |v: __m128i| _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v));
+        let a = _mm256_mul_ps(c(lo), _mm256_loadu_ps(xb));
+        let b = _mm256_mul_ps(c(_mm_srli_si128(lo, 8)), _mm256_loadu_ps(xb.add(8)));
+        let a = _mm256_fmadd_ps(c(hi), _mm256_loadu_ps(xb.add(16)), a);
+        let b = _mm256_fmadd_ps(c(_mm_srli_si128(hi, 8)), _mm256_loadu_ps(xb.add(24)), b);
+        _mm256_add_ps(a, b)
+    }
+
+    /// IQ4_NL: d * KVALUES_IQ4NL[nibble], low nibbles first (pshufb lookup).
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_iq4_nl(row: &[u8], x: &[f32]) -> f32 {
+        let (mut acc, m4) = (_mm256_setzero_ps(), _mm_set1_epi8(15));
+        let lut = _mm_loadu_si128(crate::quant::KVALUES_IQ4NL.as_ptr() as *const __m128i);
+        for (bi, b) in row.as_chunks::<18>().0.iter().enumerate() {
+            let q = _mm_loadu_si128(b.as_ptr().add(2) as *const __m128i);
+            let lo = _mm_shuffle_epi8(lut, _mm_and_si128(q, m4));
+            let hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), m4));
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(f16(b, 0)), dot32_i8(lo, hi, x.as_ptr().add(32 * bi)), acc);
+        }
+        hsum(acc)
+    }
+
+    /// Q5_0: d * ((nibble | qh bit << 4) - 16), low nibbles first.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_q5_0(row: &[u8], x: &[f32]) -> f32 {
+        let (mut acc, m4, b16) = (_mm256_setzero_ps(), _mm_set1_epi8(15), _mm_set1_epi8(16));
+        let bit = _mm_set1_epi64x(0x8040201008040201u64 as i64);
+        let (s01, s23) = (_mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1), _mm_setr_epi8(2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3));
+        for (bi, b) in row.as_chunks::<22>().0.iter().enumerate() {
+            let qh = _mm_set1_epi32(i32::from_le_bytes([b[2], b[3], b[4], b[5]]));
+            // 0x10 where the element's qh bit is set.
+            let h = |s: __m128i| _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(qh, s), bit), bit), b16);
+            let q = _mm_loadu_si128(b.as_ptr().add(6) as *const __m128i);
+            let lo = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(q, m4), h(s01)), b16);
+            let hi = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(_mm_srli_epi16(q, 4), m4), h(s23)), b16);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(f16(b, 0)), dot32_i8(lo, hi, x.as_ptr().add(32 * bi)), acc);
         }
         hsum(acc)
     }
@@ -509,6 +585,14 @@ mod tests {
         let want_q: f64 = w.iter().zip(&xd).map(|(a, b)| *a as f64 * *b as f64).sum();
         assert!((q8[0] as f64 - want_q).abs() <= 1e-4 * want_q.abs().max(1.0), "IQ2_XXS q8: {} vs {want_q}", q8[0]);
         assert!((q8[0] as f64 - want).abs() <= 1e-2 * want.abs().max(1.0), "IQ2_XXS q8 vs f32: {} vs {want}", q8[0]);
+        // Flash-Next experts: IQ2_S (256 / 82 B), IQ4_NL (32 / 18 B), Q5_0 (32 / 22 B); f16 d first.
+        for (ty, n, bb) in [(GgmlType::IQ2_S, 256, 82), (GgmlType::IQ4_NL, 32, 18), (GgmlType::Q5_0, 32, 22)] {
+            let row: Vec<u8> = (0..2048 / n as u32).flat_map(|b| half::f16::from_f32(0.003 * (b % 7 + 1) as f32).to_le_bytes().into_iter().chain((0..bb as u32 - 2).map(move |i| ((b * 97 + i).wrapping_mul(2654435761) >> 13) as u8))).collect();
+            dequant_row(ty, &row, &mut w);
+            let want: f64 = w.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
+            let got = dot(ty, &row, &x) as f64;
+            assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{ty:?}: {got} vs {want}");
+        }
     }
 
     /// Qwen3.8's dense FFN (Q4_K gate/up, Q6_K down, 5120 x 17408) on the CPU, 1-8 rows

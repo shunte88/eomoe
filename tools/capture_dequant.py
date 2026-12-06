@@ -2,7 +2,7 @@
 """Reference dequantized rows from llama.cpp's gguf-py (needs numpy) -> tests/golden/dequant.json
 (Qwen3-Coder) or tests/golden/dequant_<arch>.json (others).
 
-Usage: uv run --with numpy python tools/capture_dequant.py <model.gguf> <llama.cpp dir>
+Usage: uv run --with numpy python tools/capture_dequant.py <model.gguf> <llama.cpp dir> [arch]
 """
 import json
 import sys
@@ -31,10 +31,15 @@ PICK = {"qwen3moe": [
     ("blk.85.ffn_down_exps.weight", [0, 500000]),  # IQ2_XXS, k 2560
     ("blk.1.ffn_up_shexp.weight", [5375]),       # IQ2_XXS
     ("blk.1.ffn_latent_down.weight", [1023]),    # Q8_0
+], "qwen4exp": [  # Qwen3.8-Flash-Next UD-IQ2_XS, shard 2 (pass the arch: split shards lack it)
+    ("token_embd.weight", [0, 248319]),          # IQ4_XS
+    ("blk.3.ffn_gate_exps.weight", [0, 327679]), # IQ2_S expert tensor (512 x 640 rows), last row
+    ("blk.3.ffn_up_exps.weight", [100000]),      # IQ2_S
+    ("blk.4.ffn_down_exps.weight", [0, 1310719]), # Q5_0 (the only one), k 640, last row
 ]}
 
 r = GGUFReader(sys.argv[1])
-arch = bytes(r.fields["general.architecture"].parts[-1]).decode()
+arch = sys.argv[3] if len(sys.argv) > 3 else bytes(r.fields["general.architecture"].parts[-1]).decode()
 by_name = {t.name: t for t in r.tensors}
 out = []
 for name, rows in PICK[arch]:

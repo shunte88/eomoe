@@ -35,6 +35,12 @@ pub enum GgmlType {
     NVFP4,
     /// 32 per block: f16 d + 16 bytes of nibbles indexing a fixed non-linear 16-value table.
     IQ4_NL,
+    /// 32 per block: f16 d, u32 of 5th bits, 16 bytes of low nibbles; q - 16.
+    Q5_0,
+    /// 2.5625 bpw: 256 per block, f16 d, 32 grid-low bytes, 32 sign bytes, 8 qh (grid bits 8-9), 8 x 2 4-bit scales.
+    IQ2_S,
+    /// 4.25 bpw: 256 per block, f16 d, 6-bit scale per 32 (u16 high 2-bit pairs + 4 low-nibble bytes), IQ4_NL nibbles.
+    IQ4_XS,
 }
 
 impl GgmlType {
@@ -53,6 +59,9 @@ impl GgmlType {
             16 => Self::IQ2_XXS,
             40 => Self::NVFP4,
             20 => Self::IQ4_NL,
+            6 => Self::Q5_0,
+            22 => Self::IQ2_S,
+            23 => Self::IQ4_XS,
             _ => return None,
         })
     }
@@ -70,6 +79,9 @@ impl GgmlType {
             Self::IQ2_XXS => (256, 66),
             Self::NVFP4 => (64, 36),
             Self::MXFP4 => (32, 17),
+            Self::Q5_0 => (32, 22),
+            Self::IQ2_S => (256, 82),
+            Self::IQ4_XS => (256, 136),
         }
     }
 }

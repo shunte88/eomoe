@@ -278,6 +278,9 @@ pub struct Layer {
     pub ffn_norm: TensorInfo,
     /// qwen4exp: the hyper-connection mixes' [down | inject] and up, attention's then the FFN's.
     pub hc: Option<[TensorInfo; 4]>,
+    /// Split builds (Flash-Next): hc[0] / hc[2] are the down rows alone and these the inject rows
+    /// (attention's, the FFN's), as their own tensors (Q8_0 + BF16 do not concatenate).
+    pub hc_inject: Option<[TensorInfo; 2]>,
     /// qwen4exp attention layers: the QSA indexer's q_proj, k_proj, q_norm, k_norm.
     pub idx: Option<[TensorInfo; 4]>,
     /// gpt-oss only: biases of q, k, v, o, router, gate/up/down experts; attention sinks.
@@ -468,7 +471,7 @@ impl Weights {
                             proj: match &hp.qwen35 {
                                 Some(q) if q.grouped => unfuse(&b("ssm_in")?, &b("ssm_ba")?, q),
                                 // Merged: [qkv | z] and [beta | alpha].
-                                _ if qwen4 => vec![b("attn_qkv_gate")?, b("ssm_beta_alpha")?],
+                                _ if qwen4 && b("attn_qkv_gate").is_ok() => vec![b("attn_qkv_gate")?, b("ssm_beta_alpha")?],
                                 _ => vec![b("attn_qkv")?, b("attn_gate")?, b("ssm_beta")?, b("ssm_alpha")?],
                             },
                             dt_bias: bias("ssm_dt")?,
@@ -494,7 +497,12 @@ impl Weights {
                     } else {
                         "ffn_norm"
                     })?,
-                    hc: if qwen4 { Some([b("hc_attn_down_inject")?, b("hc_attn_up")?, b("hc_ffn_down_inject")?, b("hc_ffn_up")?]) } else { None },
+                    hc: match (qwen4, b("hc_attn_down_inject")) {
+                        (false, _) => None,
+                        (true, Ok(a)) => Some([a, b("hc_attn_up")?, b("hc_ffn_down_inject")?, b("hc_ffn_up")?]),
+                        (true, Err(_)) => Some([b("hc_attn_down")?, b("hc_attn_up")?, b("hc_ffn_down")?, b("hc_ffn_up")?]),
+                    },
+                    hc_inject: if qwen4 && b("hc_attn_down_inject").is_err() { Some([b("hc_attn_inject")?, b("hc_ffn_inject")?]) } else { None },
                     idx: if qwen4 && !delta && !mtp { Some(["indexer.q_proj", "indexer.k_proj", "indexer.q_norm", "indexer.k_norm"].map(b).into_iter().collect::<Result<Vec<_>, _>>()?.try_into().unwrap()) } else { None },
                     bias: if oai {
                         let n = ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate_inp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];

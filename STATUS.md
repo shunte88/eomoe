@@ -2335,6 +2335,28 @@ Plan:
 - P3: GPU engine. IQ2_S / IQ2_XXS / IQ4_NL / Q5_0 matvec, `_ids` and int8 GEMMs. CPU AVX2 dots for the hybrid CPU experts. Gate vs the oracle.
 - P4: bench vs tuned llama.cpp.
 
+## Phase 23: Qwen3.8-Flash-Next 125B-A6B (2026-12-05)
+
+Unsloth UD-IQ2_XS (3 shards) runs on the CPU reference and the GPU engine, gated against db7654f llama.cpp goldens (`tests/phase23_flash_next.rs`, 8/8 green, fence 50G).
+
+What landed:
+- Loader: split `attn_qkv`/`attn_gate`, `ssm_alpha`/`ssm_beta` and `hc_*_down` (Q8_0) + `hc_*_inject` (BF16), generalised qwen4exp dims (48 layers, 512 experts top-10, GQA 12).
+- Quants: IQ2_S, Q5_0 and IQ4_XS dequant (gguf-py goldens); GPU `mm8_{iq2_xxs,iq2_s,iq4_nl,q5_0}_ids`; CPU AVX2 dots for IQ2_S / IQ4_NL / Q5_0 (unit test vs dequant, mutation-checked).
+- GQA 12 decode goes through `attention_tc` (dec kernels need GQA <= 8); the QSA load check allows GQA <= 64.
+- Expert cache with ~5 layout groups: slots floor at `MIN_CACHE_BATCH` (4) tokens per group when the 32-token floor does not fit, then fill one slot at a time to the least-covered group; the cached-wave cap (`cache_max`) follows the slots actually allocated.
+- Bug found by the long gate: single-expert prefill (`one`) sent IQ experts to the dense GEMM (no IQ dense kernels; panicked). IQ / Q5_0 experts now always use the `_ids` row kernels.
+
+Gate results (mean |dlogprob|, 0 top-1 flips everywhere):
+
+| Golden | llama.cpp floor | CPU | GPU prefill | GPU decode | Bar |
+|---|---|---|---|---|---|
+| short (128 steps) | 0.1302 | 0.1704 | 0.1704 | 0.1702 | x1.4 = 0.1823 |
+| long (3289 tokens, 32 steps) | 0.1651 | 0.2123 | 0.2023 | - | x1.35 = 0.2229 |
+
+Why the bar sits above the floor: both sides of llama.cpp's `-fa on/off` floor round activations to int8 (q8_1) before every quantized matmul; eomoe keeps f32/f16. Diagnosis (llama-eval-callback per-layer sums vs eomoe on a 13-token prompt): layer sums track through layer 46 with slow drift, CPU == GPU, and emulating the int8 rounding in the CPU reference moves the short mean 0.1704 -> 0.1520. The residual is precision on an IQ2 model, not math. (The oracle's layer-47 sums cover only the last token: `crop_before_nextn`.)
+
+Speed (gate runs, untuned): GPU long prefill 3289 tokens in 26.9 s (122 tok/s), decode 18.2 tok/s; untuned llama.cpp baseline 132 / 19.6. Next: int8 GEMMs for IQ prefill, then bench vs tuned llama.cpp (P4).
+
 ## v0.6.0 (2026-12-05)
 
 - Qwen4-35B-A3B (Phase 22), the Hermes Agent launcher, and the startup VRAM check for large contexts.

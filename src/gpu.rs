@@ -23,6 +23,8 @@ type Ptr = CUdeviceptr;
 
 /// Larger ubatches touch most experts of a layer: caching them would evict the decode set.
 const CACHE_MAX_BATCH: usize = 32;
+/// The cached ubatch never shrinks below decode + MTP verify (4 tokens).
+const MIN_CACHE_BATCH: usize = 4;
 /// A dense FFN (one 173 MB expert at 27B) costs the CPU ~6 ms per 4 tokens a layer, streaming it
 /// ~20 ms: past 8 tokens prefill streams (Qwen3.8 29-token prompt 3.5 s on the CPU vs 46 tokens
 /// streamed 1.3 s). 8 still covers MTP verify.
@@ -204,6 +206,11 @@ struct Kernels {
     mm_q2_0_t8: CudaFunction,
     mm8_q2_0: CudaFunction,
     mm8_q2_0_ids: CudaFunction,
+    /// Flash-Next experts on int8 x (quant_x8 qb 1), one (token, expert) row per grid row, any count.
+    mm8_iq2_xxs_ids: CudaFunction,
+    mm8_iq2_s_ids: CudaFunction,
+    mm8_iq4_nl_ids: CudaFunction,
+    mm8_q5_0_ids: CudaFunction,
     mm_q2_0_ids_t8: CudaFunction,
     hadamard_fwd: CudaFunction,
     hadamard_fwd1024: CudaFunction,
@@ -339,6 +346,9 @@ struct DLayer {
     /// qwen4exp: the hyper-connection mixes' [down | inject] and up, attention's then the FFN's
     /// (gammas in attn_norm, ffn_norm).
     hc: Option<[Mat; 4]>,
+    /// Split builds: the inject rows (attention's, the FFN's) as their own matrices; hc[0] / hc[2]
+    /// then hold the down rows alone.
+    hc_inject: Option<[Mat; 2]>,
     /// qwen4exp attention: the QSA indexer's q_proj, k_proj, q_norm, k_norm.
     idx: Option<(Mat, Mat, Ptr, Ptr)>,
 }
@@ -510,6 +520,9 @@ pub struct GpuModel {
     /// the resident ones and a share of the misses (ADMIT_NUM/ADMIT_DEN), uploaded to become
     /// resident. Off: misses are uploaded and run on the GPU, batch-invariant.
     hybrid: bool,
+    /// Largest MoE ubatch that goes through the expert cache (CACHE_MAX_BATCH, fewer when a
+    /// group's slots can't hold that many tokens' experts); larger ones stream.
+    cache_max: usize,
     /// Page-locked router logits, two ubatch halves: one is routed on the CPU while the GPU
     /// runs the next ubatch and copies its logits into the other (`rl_ready`).
     rl_host: std::cell::RefCell<PinnedHostSlice<f32>>,
@@ -661,6 +674,10 @@ impl GpuModel {
             mm_q2_0_t8: f("mm_q2_0_t8")?,
             mm8_q2_0: f("mm8_q2_0")?,
             mm8_q2_0_ids: f("mm8_q2_0_ids")?,
+            mm8_iq2_xxs_ids: f("mm8_iq2_xxs_ids")?,
+            mm8_iq2_s_ids: f("mm8_iq2_s_ids")?,
+            mm8_iq4_nl_ids: f("mm8_iq4_nl_ids")?,
+            mm8_q5_0_ids: f("mm8_q5_0_ids")?,
             mm_q2_0_ids_t8: f("mm_q2_0_ids_t8")?,
             hadamard_fwd: f("hadamard_fwd")?,
             hadamard_fwd1024: f("hadamard_fwd1024")?,
@@ -871,9 +888,14 @@ impl GpuModel {
                 Some([q, k, qn, kn]) => Some((up(&[q])?, up(&[k])?, up(&[qn])?.p, up(&[kn])?.p)),
                 None => None,
             };
+            let hc_inject = match &l.hc_inject {
+                Some([a, b]) => Some([up(&[a])?, up(&[b])?]),
+                None => None,
+            };
             layers.push(DLayer {
                 idx,
                 hc,
+                hc_inject,
                 ehad,
                 hd,
                 nkv,
@@ -896,8 +918,8 @@ impl GpuModel {
             });
             if let Some(m) = &l.moe {
                 for t in [&m.gate, &m.up, &m.down] {
-                    gemm8.set(gemm8.get() || matches!(t.ty, GgmlType::Q2_0 | GgmlType::MXFP4 | GgmlType::Q4_K)); // Q4_K: gemm8_q4_k(_l1)
-                    if !matches!(t.ty, GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4) {
+                    gemm8.set(gemm8.get() || matches!(t.ty, GgmlType::Q2_0 | GgmlType::MXFP4 | GgmlType::Q4_K | GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ4_NL | GgmlType::Q5_0)); // Q4_K: gemm8_q4_k(_l1); IQ*, Q5_0: mm8_*_ids
+                    if !matches!(t.ty, GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4 | GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ4_NL | GgmlType::Q5_0) {
                         return Err(format!("{}: {:?} experts have no CUDA kernel yet", t.name, t.ty));
                     }
                 }
@@ -993,8 +1015,8 @@ impl GpuModel {
                 return Err(format!("qwen4exp: QSA block {} / indexer width {} unsupported (kernels: QSA_KP 4)", q.kpool, q.dim));
             }
             // The QSA mask only reaches attention_tc / attention_dec (see forward_span).
-            if !matches!(hp.head_dim, 64 | 128 | 256) || hp.n_head / hp.n_head_kv > 8 {
-                return Err("qwen4exp: QSA needs head_dim 64/128/256 and GQA <= 8".into());
+            if !matches!(hp.head_dim, 64 | 128 | 256) || hp.n_head / hp.n_head_kv > 64 {
+                return Err("qwen4exp: QSA needs head_dim 64/128/256 and GQA <= 64".into());
             }
         }
         let ebytes = |l: &crate::qwen3moe::Layer| w.expert(l, 0).iter().map(|b| b.len()).sum::<usize>();
@@ -1087,13 +1109,15 @@ impl GpuModel {
         if free.saturating_sub(budget) < VRAM_RESERVE {
             log::warn!("gpu: the expert cache leaves {} MiB of VRAM free, under the {} MiB desktop headroom", (free - budget) >> 20, VRAM_RESERVE >> 20);
         }
-        let frac = (budget as f64 / host_bytes as f64).min(1.0);
         let cap: Vec<usize> = (0..layouts.len()).map(|gi| group_of.iter().filter(|&&x| x == gi).count() * hp.n_expert).collect();
-        // At least one cached ubatch's worth of distinct experts.
-        let min_slots = hp.n_expert.min(hp.n_expert_used * CACHE_MAX_BATCH);
-        let mut n_slots: Vec<usize> = cap.iter().map(|&c| ((frac * c as f64) as usize).max(min_slots)).collect();
-        // Spend what flooring left (a dense FFN's slot is a whole layer) on the least-covered group.
+        // At least one cached ubatch's worth of distinct experts; many groups on little VRAM
+        // (Flash-Next: 5 expert layouts) shrink the cached ubatch to MIN_CACHE_BATCH instead.
         let used = |n: &[usize]| n.iter().zip(&layouts).map(|(n, l)| n * l.3).sum::<usize>();
+        let floor = |batch: usize| cap.iter().map(|&c| hp.n_expert.min(hp.n_expert_used * batch).min(c)).collect::<Vec<_>>();
+        let full = floor(CACHE_MAX_BATCH);
+        // Floors first, then the budget slot by slot to the least-covered group (a proportional
+        // start overshoots when many small groups get floored: Flash-Next's 1-layer Q5_0 group).
+        let mut n_slots = if used(&full) <= free.saturating_sub(VRAM_FLOOR) { full } else { floor(MIN_CACHE_BATCH) };
         while let Some(gi) = (0..layouts.len())
             .filter(|&g| n_slots[g] < cap[g] && used(&n_slots) + layouts[g].3 <= budget)
             .min_by(|&a, &b| (n_slots[a] as f64 / cap[a] as f64).total_cmp(&(n_slots[b] as f64 / cap[b] as f64)))
@@ -1109,6 +1133,7 @@ impl GpuModel {
                 (used(&n_slots) + VRAM_FLOOR) >> 20
             ));
         }
+        let cache_max = n_slots.iter().map(|&n| if n >= hp.n_expert { CACHE_MAX_BATCH } else { n / hp.n_expert_used.max(1) }).min().unwrap_or(CACHE_MAX_BATCH).min(CACHE_MAX_BATCH);
         let mut groups = vec![];
         for (lay, &n) in layouts.iter().zip(&n_slots) {
             groups.push(Group { cache: ExpertCache::new(hp.n_layer, hp.n_expert, n), bank: alloc(n * lay.3)?, slot_bytes: lay.3 });
@@ -1168,6 +1193,7 @@ impl GpuModel {
             host,
             meta_host,
             hybrid: true,
+            cache_max,
             cpu_out: cpu_out.into(),
             s,
             had_x,
@@ -1348,7 +1374,9 @@ impl GpuModel {
     #[allow(clippy::too_many_arguments)]
     fn mm_ids(&self, ty: GgmlType, wp: Ptr, one: Option<Ptr>, off: u64, row_bytes: usize, k: usize, x: Ptr, y: Ptr, n_rows: usize, ntok: usize, per_expert: usize) {
         // One expert (a dense FFN): the dense kernels, whose MTP-verify _t4 take 4 rows per warp.
-        if let Some(p) = one.filter(|_| per_expert >= GEMM_MIN || (2..=4).contains(&per_expert) && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K)) {
+        // (Not the IQ / Q5_0 experts: no dense kernels, their _ids row kernels take any count.)
+        let rows_only = matches!(ty, GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ4_NL | GgmlType::Q5_0);
+        if let Some(p) = one.filter(|_| !rows_only && (per_expert >= GEMM_MIN || (2..=4).contains(&per_expert) && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K))) {
             return self.mm_l1(&Mat { p: p + off, ty, row_bytes, k, n_rows, had: None }, x, y, ntok, true, n_rows);
         }
         let (f, gx, gy) = match (ty, per_expert) {
@@ -1369,10 +1397,15 @@ impl GpuModel {
             (GgmlType::Q8_0, _) => (&self.k.mm_q8_0_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::MXFP4, ..GEMM_MIN) => (&self.k.mm_mxfp4_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::MXFP4, _) => (&self.k.gemm8_mxfp4_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
+            // ponytail: row kernels at every count (prefill too); an int8 GEMM per type when prefill matters.
+            (GgmlType::IQ2_XXS, _) => (&self.k.mm8_iq2_xxs_ids, n_rows.div_ceil(16), ntok),
+            (GgmlType::IQ2_S, _) => (&self.k.mm8_iq2_s_ids, n_rows.div_ceil(16), ntok),
+            (GgmlType::IQ4_NL, _) => (&self.k.mm8_iq4_nl_ids, n_rows.div_ceil(16), ntok),
+            (GgmlType::Q5_0, _) => (&self.k.mm8_q5_0_ids, n_rows.div_ceil(16), ntok),
             (t, _) => unreachable!("checked at load: {t:?}"),
         };
         let g8 = per_expert >= GEMM_MIN && matches!(ty, GgmlType::Q2_0 | GgmlType::MXFP4);
-        let x = if g8 { self.quant_x8(x, k, ntok, g8_kb(ty)) } else if ty == GgmlType::Q2_0 && per_expert < 4 { self.quant_x8(x, k, ntok, 1) } else { x };
+        let x = if g8 { self.quant_x8(x, k, ntok, g8_kb(ty)) } else if rows_only || ty == GgmlType::Q2_0 && per_expert < 4 { self.quant_x8(x, k, ntok, 1) } else { x };
         let smem = if g8 { g8_smem(GEMM_TI, g8_kb(ty), false) } else { 0 };
         let (rb, k, n, ti) = (row_bytes as u64, k as i32, n_rows as i32, ntok as i32);
         launch!(self, f, (gx as u32, gy as u32, 1), 128, smem, [wp, off, rb, k, x, y, n, ti]);
@@ -1609,14 +1642,18 @@ impl GpuModel {
 
     /// qwen4exp hyper-connection mix of `tc` tokens' streams at x (gamma `norm`): the block input
     /// to h and, unless `inj` is 0 (the head mix has none), the inject weights (tc x HC) to inj.
+    /// `inj_w`: split builds' separate inject rows, written straight to `inj` (hc_lo then scales them).
     #[allow(clippy::too_many_arguments)]
-    fn hc_mix(&self, norm: Ptr, down: &Mat, up: &Mat, x: Ptr, h: Ptr, inj: Ptr, tc: usize) {
+    fn hc_mix(&self, norm: Ptr, down: &Mat, inj_w: Option<&Mat>, up: &Mat, x: Ptr, h: Ptr, inj: Ptr, tc: usize) {
         let (e, s) = (self.w.hp.n_embd, self.s);
         let (xn, li, lo, g, ei, eps) = (s.hc_xn, s.hc_li, s.hc_lo, s.hc_g, e as i32, self.w.hp.eps);
         launch!(self, self.k.rmsnorm_hc, ((tc * HC) as u32, 1, 1), 256, [xn, x, norm, ei, eps]);
         self.mm(down, xn, li, tc);
-        let (ld, low) = (down.n_rows as i32, up.k as i32);
-        launch!(self, self.k.hc_lo, (tc as u32, 1, 1), 256, [lo, inj, li, ld, low]);
+        if let Some(w) = inj_w {
+            self.mm(w, xn, inj, tc);
+        }
+        let (ld, low, split) = (down.n_rows as i32, up.k as i32, inj_w.is_some() as i32);
+        launch!(self, self.k.hc_lo, (tc as u32, 1, 1), 256, [lo, inj, li, ld, low, split]);
         self.mm(up, lo, g, tc);
         launch!(self, self.k.hc_gate, (e.div_ceil(256) as u32, tc as u32, 1), 256, [h, xn, g, ei]);
     }
@@ -1838,7 +1875,7 @@ impl GpuModel {
                 }
                 let wn = l.attn_norm;
                 match &l.hc {
-                    Some([d, u, ..]) => self.hc_mix(wn, d, u, x, h, s.inj_a, tc),
+                    Some([d, u, ..]) => self.hc_mix(wn, d, l.hc_inject.as_ref().map(|i| &i[0]), u, x, h, s.inj_a, tc),
                     None => launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [h, x, wn, ei, eps]),
                 }
                 let wo_in = if let DAttn::Delta { .. } = &l.attn {
@@ -1930,7 +1967,8 @@ impl GpuModel {
                       }
                   }
                   let gq = nh / nkv;
-                  let small = tc <= 4;
+                  // dec kernels need 8 % gq == 0-ish (gq <= 8); wider GQA (Flash-Next, 12) decodes on tc.
+                  let small = tc <= 4 && gq <= 8;
                   // Tensor cores (prefill) and the dec kernels (decode), hd 64/128/256 with sinks
                   // and window.
                   let tc_ok = !small && matches!(hd, 64 | 128 | 256) && gq <= 64;
@@ -1988,7 +2026,7 @@ impl GpuModel {
                 match &l.hc {
                     Some([_, _, d, u]) => {
                         self.hc_combine(x, o, s.inj_a, tc);
-                        self.hc_mix(wn, d, u, x, h, at(s.inj_f, c0, HC), tc);
+                        self.hc_mix(wn, d, l.hc_inject.as_ref().map(|i| &i[1]), u, x, h, at(s.inj_f, c0, HC), tc);
                     }
                     None => {
                         launch!(self, self.k.add_inplace, ((tc * e).div_ceil(256) as u32, 1, 1), 256, [x, o, n]);
@@ -2063,7 +2101,7 @@ impl GpuModel {
                 // Routed on the plain h; the experts read it transformed.
                 self.hadamard(g, e, s.h, s.h, t);
             }
-            let cache_max = if n_expert == 1 { DENSE_CACHE_MAX_BATCH } else { CACHE_MAX_BATCH };
+            let cache_max = if n_expert == 1 { DENSE_CACHE_MAX_BATCH } else { self.cache_max };
             if l.router.is_some() && self.hybrid && t <= cache_max {
                 hrows = self.dtoh(s.h, t * e); // the CPU experts' input
             }
@@ -2331,7 +2369,7 @@ impl GpuModel {
         for (r0, nr) in rows {
             let (x, h, nrn) = (at(s.x, r0, xw), s.h, nr as u32);
             match &self.out_hc {
-                Some([d, u]) => self.hc_mix(wn, d, u, x, h, 0, nr),
+                Some([d, u]) => self.hc_mix(wn, d, None, u, x, h, 0, nr),
                 None => launch!(self, self.k.rmsnorm, (nrn, 1, 1), 256, [h, x, wn, ei, eps]),
             }
             if self.mtp.is_some() {

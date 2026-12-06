@@ -66,6 +66,22 @@ pub const QWEN4_FLOOR_MEAN: f64 = 0.4531;
 pub const QWEN4_LONG_TIE: f32 = 0.6;
 pub const QWEN4_LONG_FLOOR_MEAN: f64 = 0.2619;
 
+/// Qwen3.8-Flash-Next UD-IQ2_XS (greedy_flash_next.json, 128 steps): llama.cpp's own `-fa off` floor
+/// (db7654f, GPU, experts and the engram table on the CPU) is 0/128 flips, top-5 set differs on 22
+/// steps, mean |dlogprob| 0.1302, max 0.90: far quieter than Qwen4-35B-A3B (0.4531).
+/// Both sides of that floor round activations to int8 (q8_1) before every quantized matmul; eomoe's
+/// CPU reference and GPU engine keep f32/f16 activations and land at 0.1704 (0 flips, per-layer
+/// hidden sums tracking llama-eval-callback through layer 46). Emulating the int8 rounding in the CPU
+/// reference moves it to 0.1520, so the residual is precision on an IQ2 model, not math:
+/// the gates allow FLASH_NEXT_PRECISION x the floor.
+pub const FLASH_NEXT_PRECISION: f64 = 1.4;
+pub const FLASH_NEXT_TIE: f32 = 0.1;
+pub const FLASH_NEXT_FLOOR_MEAN: f64 = 0.1302;
+/// greedy_flash_next_long.json (3258 tokens, past the QSA dense limit): 1/32 flips (step 20, oracle
+/// margin 0.036), top-5 set differs on 8 steps, mean 0.1651, max 1.77; eomoe GPU 0.2023, CPU 0.2123, both 0/32 flips, so x 1.35 (same precision gap).
+pub const FLASH_NEXT_LONG_TIE: f32 = 0.1;
+pub const FLASH_NEXT_LONG_FLOOR_MEAN: f64 = 0.1651;
+
 /// Qwen3-Coder-Next (tests/golden/greedy_coder-next.json, 110 steps): llama.cpp's `-fa off` backend
 /// floor (GPU, `-cmoe -nr`) 0/110 flips, top-5 set differs on 27 steps, mean |dlogprob| 0.2137.
 pub const CODER_NEXT_FLOOR_MEAN: f64 = 0.2137;
