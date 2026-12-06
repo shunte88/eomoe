@@ -2355,7 +2355,23 @@ Gate results (mean |dlogprob|, 0 top-1 flips everywhere):
 
 Why the bar sits above the floor: both sides of llama.cpp's `-fa on/off` floor round activations to int8 (q8_1) before every quantized matmul; eomoe keeps f32/f16. Diagnosis (llama-eval-callback per-layer sums vs eomoe on a 13-token prompt): layer sums track through layer 46 with slow drift, CPU == GPU, and emulating the int8 rounding in the CPU reference moves the short mean 0.1704 -> 0.1520. The residual is precision on an IQ2 model, not math. (The oracle's layer-47 sums cover only the last token: `crop_before_nextn`.)
 
-Speed (gate runs, untuned): GPU long prefill 3289 tokens in 26.9 s (122 tok/s), decode 18.2 tok/s; untuned llama.cpp baseline 132 / 19.6. Next: int8 GEMMs for IQ prefill, then bench vs tuned llama.cpp (P4).
+Speed (gate runs, untuned): GPU long prefill 3289 tokens in 26.9 s (122 tok/s), decode 18.2 tok/s; untuned llama.cpp baseline 132 / 19.6.
+
+P4 speed (2026-12-06):
+- Int8 tensor-core GEMMs for the IQ2_XXS / IQ2_S / IQ4_NL / Q5_0 experts (`gemm8_*_ids`, `gemm_tile_i8`). IQ2_S has two 4-bit scales per 32, so a new `S16` mode splits each k32 mma into two m16n8k16 halves with a scale each. Long gate mean 0.2079 (bar 0.2229), short unchanged.
+- Engram row gather in parallel (rayon) on both the GPU and CPU paths, plus MADV_RANDOM on `per_layer_token_embd.weight`. The table is mmapped, so each row is a page fault. Serially, a 3289-token prompt waited ~11 s; in parallel the 52624 rows take 0.07 s.
+- nsys on the long gate: the forward ends ~6.3 s in. The remaining ~5 s of the gate are the harness reading full-vocab logits for every position (Q6_K head + DtoH per chunk), which the server never does.
+- Bench (tools/bench.py, 21000-char prompt = 7063 tokens, 2 loads x 3 runs, `--mem 50G`):
+
+| Engine | Prefill | Decode |
+|---|---|---|
+| eomoe (before P4) | 260.1 | 21.6 |
+| **eomoe** | **567.6** (557.8-574.5) | 21.5 (20.0-22.6) |
+| llama.cpp `-ub 2048 -b 2048 -ot exps=CPU,per_layer_token_embd=CPU` (best) | 363.3 | 21.2 |
+| llama.cpp `-ncmoe 47 -ot per_layer_token_embd=CPU` | 155.2 | 21.4 |
+| llama.cpp `-ot exps=CPU,per_layer_token_embd=CPU` | 151.6 | 21.3 |
+
+  `-ncmoe 46` (with or without `-ub 256`) runs out of VRAM. RustingStrata does not load qwen4 pre-tokenizers. Prefill is 1.56x llama.cpp's best; decode ties. Next: decode. The CPU experts' IQ2_S / IQ4_NL / Q5_0 dots take f32 x (only IQ2_XXS has an int8-x AVX2 dot).
 
 ## v0.6.0 (2026-12-05)
 

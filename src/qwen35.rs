@@ -438,14 +438,9 @@ impl CpuModel {
         let t_n = x.len() / (HC * e);
         let p0 = self.toks.len() - t_n;
         let dh = p.table.dims[0] as usize;
-        let mut emb = vec![];
-        for ti in 0..t_n {
-            for r in p.hash.rows(&self.toks, p0 + ti) {
-                let mut row = vec![0f32; dh];
-                dequant_row(p.table.ty, g.row(&p.table, r), &mut row);
-                emb.extend(row);
-            }
-        }
+        let ids: Vec<usize> = (0..t_n).flat_map(|ti| p.hash.rows(&self.toks, p0 + ti)).collect();
+        let mut emb = vec![0f32; ids.len() * dh];
+        emb.par_chunks_mut(dh).zip(ids.par_iter()).for_each(|(o, &r)| dequant_row(p.table.ty, g.row(&p.table, r), o));
         let mut key = self.mm_all(&p.key, &emb); // T x HC x e
         self.group_norm(&mut key, &p.norm_key);
         let mut query = x.to_vec();

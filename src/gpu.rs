@@ -46,6 +46,11 @@ const fn g8_smem(nt: usize, kb: usize, l1: bool) -> usize {
     if l1 { 8 * ((128 + nt) * (8 * kb + 4) + kb * nt + 5 * 128 + 128) } else { 8 * ((128 + 2 * nt) * (8 * kb + 4) + 5 * 128 + 128 + nt) }
 }
 
+/// G8_SMEM with RW raw words per row and step (g8_smem's 5) and, S16, a second scale per row.
+const fn g8_smem_rw(nt: usize, kb: usize, rw: usize, s16: bool) -> usize {
+    8 * ((128 + 2 * nt) * (8 * kb + 4) + rw * 128 + (1 + s16 as usize) * 128 + nt)
+}
+
 /// gemm8_q4_k_l1's and gemm8_q4_k's dynamic shared memory (eomoe.cu G8_SMEM_L1M / G8_SMEM_M (GB_T, 2, 12)).
 const G8_SMEM_Q4K_L1: usize = 8 * ((128 + GEMM_T) * 20 + 4 * GEMM_T + 12 * 128 + 4 * 128);
 const G8_SMEM_Q4K: usize = 8 * ((128 + 2 * GEMM_T) * 20 + 2 * GEMM_T + 12 * 128 + 4 * 128 + GEMM_T);
@@ -229,6 +234,10 @@ struct Kernels {
     gemm8_q4_k_l1: CudaFunction,
     gemm8_q4_k: CudaFunction,
     gemm8_q2_0_ids: CudaFunction,
+    gemm8_iq2_xxs_ids: CudaFunction,
+    gemm8_iq2_s_ids: CudaFunction,
+    gemm8_iq4_nl_ids: CudaFunction,
+    gemm8_q5_0_ids: CudaFunction,
     quant_x8: CudaFunction,
     rmsnorm: CudaFunction,
     qk_norm_rope: CudaFunction,
@@ -696,6 +705,10 @@ impl GpuModel {
             gemm8_q4_k_l1: f("gemm8_q4_k_l1")?,
             gemm8_q4_k: f("gemm8_q4_k")?,
             gemm8_q2_0_ids: f("gemm8_q2_0_ids")?,
+            gemm8_iq2_xxs_ids: f("gemm8_iq2_xxs_ids")?,
+            gemm8_iq2_s_ids: f("gemm8_iq2_s_ids")?,
+            gemm8_iq4_nl_ids: f("gemm8_iq4_nl_ids")?,
+            gemm8_q5_0_ids: f("gemm8_q5_0_ids")?,
             quant_x8: f("quant_x8")?,
             rmsnorm: f("rmsnorm")?,
             qk_norm_rope: f("qk_norm_rope")?,
@@ -1397,16 +1410,24 @@ impl GpuModel {
             (GgmlType::Q8_0, _) => (&self.k.mm_q8_0_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::MXFP4, ..GEMM_MIN) => (&self.k.mm_mxfp4_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::MXFP4, _) => (&self.k.gemm8_mxfp4_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
-            // ponytail: row kernels at every count (prefill too); an int8 GEMM per type when prefill matters.
+            (GgmlType::IQ2_XXS, GEMM_MIN..) => (&self.k.gemm8_iq2_xxs_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
+            (GgmlType::IQ2_S, GEMM_MIN..) => (&self.k.gemm8_iq2_s_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
+            (GgmlType::IQ4_NL, GEMM_MIN..) => (&self.k.gemm8_iq4_nl_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
+            (GgmlType::Q5_0, GEMM_MIN..) => (&self.k.gemm8_q5_0_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
             (GgmlType::IQ2_XXS, _) => (&self.k.mm8_iq2_xxs_ids, n_rows.div_ceil(16), ntok),
             (GgmlType::IQ2_S, _) => (&self.k.mm8_iq2_s_ids, n_rows.div_ceil(16), ntok),
             (GgmlType::IQ4_NL, _) => (&self.k.mm8_iq4_nl_ids, n_rows.div_ceil(16), ntok),
             (GgmlType::Q5_0, _) => (&self.k.mm8_q5_0_ids, n_rows.div_ceil(16), ntok),
             (t, _) => unreachable!("checked at load: {t:?}"),
         };
-        let g8 = per_expert >= GEMM_MIN && matches!(ty, GgmlType::Q2_0 | GgmlType::MXFP4);
+        let g8 = per_expert >= GEMM_MIN && (rows_only || matches!(ty, GgmlType::Q2_0 | GgmlType::MXFP4));
         let x = if g8 { self.quant_x8(x, k, ntok, g8_kb(ty)) } else if rows_only || ty == GgmlType::Q2_0 && per_expert < 4 { self.quant_x8(x, k, ntok, 1) } else { x };
-        let smem = if g8 { g8_smem(GEMM_TI, g8_kb(ty), false) } else { 0 };
+        let smem = match (g8, ty) {
+            (false, _) => 0,
+            (_, GgmlType::IQ2_S) => g8_smem_rw(GEMM_TI, 1, 9, true),
+            (_, GgmlType::Q5_0) => g8_smem_rw(GEMM_TI, 1, 6, false),
+            _ => g8_smem(GEMM_TI, g8_kb(ty), false),
+        };
         let (rb, k, n, ti) = (row_bytes as u64, k as i32, n_rows as i32, ntok as i32);
         launch!(self, f, (gx as u32, gy as u32, 1), 128, smem, [wp, off, rb, k, x, y, n, ti]);
     }
@@ -1816,17 +1837,17 @@ impl GpuModel {
         let xw = if self.out_hc.is_some() { HC * e } else { e };
         let ple_emb: Vec<f32> = match (&self.w.ple, &self.ple) {
             (Some(wp), Some(dp)) => {
-                let mut v = Vec::with_capacity(t * dp.key.k);
-                let mut row = vec![0f32; dp.dh];
+                let mut ids = vec![];
                 for &(sq, toks) in segs {
                     let all = [&self.seqs[sq].toks[..], toks].concat();
                     for p in all.len() - toks.len()..all.len() {
-                        for r in wp.hash.rows(&all, p) {
-                            dequant_row(wp.table.ty, self.w.g.row(&wp.table, r), &mut row);
-                            v.extend_from_slice(&row);
-                        }
+                        ids.extend(wp.hash.rows(&all, p));
                     }
                 }
+                // In parallel: the table is mmapped on NVMe, so rows are page faults that overlap
+                // (serial, a 3289-token prompt waited ~11 s on them).
+                let mut v = vec![0f32; ids.len() * dp.dh];
+                v.par_chunks_mut(dp.dh).zip(ids.par_iter()).for_each(|(o, &r)| dequant_row(wp.table.ty, self.w.g.row(&wp.table, r), o));
                 v
             }
             _ => vec![],
