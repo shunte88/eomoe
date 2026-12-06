@@ -676,6 +676,62 @@ mod tests {
         }
     }
 
+    /// Flash-Next's decode experts (2560 x 640: IQ2_S gate/up, IQ4_NL down), 3 (decode's CPU share) and 10 per layer: GB/s
+    /// against a plain read of the same bytes.
+    #[test]
+    #[ignore = "timing"]
+    fn bench_flash_next_experts() {
+        let (e, ff, n_ex) = (2560, 640, 200);
+        for per in [3usize, 10] {
+            let raw = |n: usize, bb: usize, seed: u64| -> Vec<u8> {
+                let mut s = seed | 1;
+                let mut v: Vec<u8> = (0..n * bb).map(|_| { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s as u8 }).collect();
+                v.chunks_mut(bb).for_each(|b| b[..2].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes()));
+                v
+            };
+            let ws: Vec<[Vec<u8>; 3]> = (0..n_ex as u64).map(|k| [raw(ff * e / 256, 82, 3 * k + 1), raw(ff * e / 256, 82, 3 * k + 2), raw(e * ff / 32, 18, 3 * k + 3)]).collect();
+            let h: Vec<f32> = (0..e).map(|i| ((i * 13 % 29) as f32 - 14.0) / 140.0).collect();
+            let mut out = vec![0f32; e];
+            let bytes: usize = ws[0].iter().map(|b| b.len()).sum::<usize>() * per;
+            let iters = 200;
+            let t0 = std::time::Instant::now();
+            for it in 0..iters {
+                let jobs: Vec<ExpertJob> = (0..per)
+                    .map(|j| {
+                        let w = &ws[(it * per + j) % n_ex];
+                        ExpertJob { w: [&w[0], &w[1], &w[2]], ty: [GgmlType::IQ2_S, GgmlType::IQ2_S, GgmlType::IQ4_NL], bias: None, rows: vec![(0, 0.1)], down_had: None }
+                    })
+                    .collect();
+                moe(&jobs, &h, e, ff, crate::qwen3moe::Glu::Silu, &mut out);
+            }
+            let us = t0.elapsed().as_micros() as f64 / iters as f64;
+            println!("flash-next moe {per} experts x 1 row: {us:.0} us/layer, {:.1} GB/s", bytes as f64 / us / 1e3);
+            // As in decode: the pool idles ~0.5 ms between layers (attention on the GPU).
+            let mut cold = std::time::Duration::ZERO;
+            for it in 0..iters {
+                std::thread::sleep(std::time::Duration::from_micros(500));
+                let jobs: Vec<ExpertJob> = (0..per)
+                    .map(|j| {
+                        let w = &ws[(it * per + j) % n_ex];
+                        ExpertJob { w: [&w[0], &w[1], &w[2]], ty: [GgmlType::IQ2_S, GgmlType::IQ2_S, GgmlType::IQ4_NL], bias: None, rows: vec![(0, 0.1)], down_had: None }
+                    })
+                    .collect();
+                let t0 = std::time::Instant::now();
+                moe(&jobs, &h, e, ff, crate::qwen3moe::Glu::Silu, &mut out);
+                cold += t0.elapsed();
+            }
+            let us = cold.as_micros() as f64 / iters as f64;
+            println!("  after 0.5 ms idle: {us:.0} us/layer, {:.1} GB/s", bytes as f64 / us / 1e3);
+            let t0 = std::time::Instant::now();
+            let mut tot = 0u64;
+            for it in 0..iters {
+                tot += (0..per).into_par_iter().map(|j| ws[(it * per + j) % n_ex].iter().map(|b| b.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).fold(0u64, u64::wrapping_add)).fold(0, u64::wrapping_add)).reduce(|| 0, u64::wrapping_add);
+            }
+            let us = t0.elapsed().as_micros() as f64 / iters as f64;
+            println!("read: {us:.0} us/layer, {:.1} GB/s ({tot})", bytes as f64 / us / 1e3);
+        }
+    }
+
     /// `cargo test --release --lib cpu_moe::tests::bench -- --ignored --nocapture`
     #[test]
     #[ignore]

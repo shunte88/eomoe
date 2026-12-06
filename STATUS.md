@@ -2371,7 +2371,21 @@ P4 speed (2026-12-06):
 | llama.cpp `-ncmoe 47 -ot per_layer_token_embd=CPU` | 155.2 | 21.4 |
 | llama.cpp `-ot exps=CPU,per_layer_token_embd=CPU` | 151.6 | 21.3 |
 
-  `-ncmoe 46` (with or without `-ub 256`) runs out of VRAM. RustingStrata does not load qwen4 pre-tokenizers. Prefill is 1.56x llama.cpp's best; decode ties. Next: decode. The CPU experts' IQ2_S / IQ4_NL / Q5_0 dots take f32 x (only IQ2_XXS has an int8-x AVX2 dot).
+  `-ncmoe 46` (with or without `-ub 256`) runs out of VRAM. RustingStrata does not load qwen4 pre-tokenizers. Prefill is 1.56x llama.cpp's best; decode ties.
+
+Decode investigation (2026-12-06; experiments not kept):
+- Per decode step (~46 ms in the gate) there are three parts:
+  - ~14 ms waiting on the router readback, which is the GPU attention / DeltaNet / hyper-connection work;
+  - ~21 ms in `cpu_moe::moe` for ~148 CPU experts (≈3 per layer, 2 MB each);
+  - ~10 ms of host time, mostly ~1800 kernel launches (cuLaunchKernel 7 ms per step).
+- The CPU experts are memory-bound, not compute-bound. New bench `cpu_moe::tests::bench_flash_next_experts` measures the 2560 x 640 IQ2_S/IQ2_S/IQ4_NL shape:
+  - 3 experts: 270 us (21.9 GB/s) against a 211 us plain read (28 GB/s);
+  - 10 experts: 25 of 30 GB/s.
+  - int8-x dots would win at most ~20% of the CPU share.
+  - In the engine the same call takes ~400 us. Rayon wake-up isn't the cause (285 us after 0.5 ms idle in the bench). The likely cause is the expert uploads' DMA sharing the DDR4 bandwidth.
+- Next-layer expert prediction for hyper-connection models (this layer's normed FFN input fed to layer li+1's router) has a top-5 recall of 82-84%, but decode doesn't move (21.0 vs 21.4 tok/s): its prefetch uploads read the same RAM the CPU experts need.
+- ADMIT (the share of misses uploaded instead of run on the CPU): 1/5 21.4, 2/5 22.1, 3/5 19.3 tok/s, all single runs, so within noise.
+- Both engines are bound by RAM bandwidth for the expert misses. What's left is launch overhead (CUDA graphs per layer segment) and the cache policy (hit rate ~63% of expert uses).
 
 ## v0.6.0 (2026-12-05)
 
