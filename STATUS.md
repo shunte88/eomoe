@@ -2393,6 +2393,8 @@ Decode investigation (2026-12-06; experiments not kept):
 
 - Qwen3.8-Flash-Next 125B-A6B (Phase 23): 568 / 21.5 vs tuned llama.cpp 363 / 21.2. Bolt mamba_scan32: 816 / 33.5. Qwen4 rebench: 1085 / 50.5.
 - Pre-release review: see the next section. gates62 green (43/43), clippy clean.
+- AirLLM review done (docs/research/airllm-review.md): little transfers. Its best lead, whole-step CUDA graphs with GPU-side hit/miss (FreeToken, cited in AirLLM PR #350; unverified, est. 12-20%), is the next lever.
+- Next: CUDA graphs per decode layer segment for Flash-Next. Launches cost ~7 ms of a ~47 ms step; Qwen3.6's earlier estimate was ~5%. After that, NVMe expert streaming for models bigger than RAM, where the 82-84% next-layer predictor should pay because NVMe doesn't share DDR4 bandwidth.
 
 ## Pre-release review for v0.7.0 (2026-12-06, two-axis since v0.6.0)
 
