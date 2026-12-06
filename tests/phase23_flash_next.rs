@@ -78,7 +78,7 @@ fn cpu_reference_matches_oracle() {
 #[ignore = "needs the Qwen3.8-Flash-Next model files (CPU, long, fence 50G)"]
 fn cpu_long_matches_oracle() {
     let mut m = qwen35::CpuModel::new(Gguf::open(path()).unwrap()).unwrap();
-    common::greedy_floor_gate(&mut m, "greedy_flash_next_long.json", common::FLASH_NEXT_LONG_TIE, common::FLASH_NEXT_LONG_FLOOR_MEAN * 1.35);
+    common::greedy_floor_gate(&mut m, "greedy_flash_next_long.json", common::FLASH_NEXT_LONG_TIE, common::FLASH_NEXT_LONG_FLOOR_MEAN * common::FLASH_NEXT_LONG_PRECISION);
 }
 
 #[test]
@@ -99,5 +99,5 @@ fn gpu_decode_matches_oracle() {
 #[ignore = "needs the Qwen3.8-Flash-Next model files and a GPU"]
 fn gpu_long_matches_oracle() {
     let mut m = GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
-    common::greedy_floor_gate(&mut m, "greedy_flash_next_long.json", common::FLASH_NEXT_LONG_TIE, common::FLASH_NEXT_LONG_FLOOR_MEAN * 1.35);
+    common::greedy_floor_gate(&mut m, "greedy_flash_next_long.json", common::FLASH_NEXT_LONG_TIE, common::FLASH_NEXT_LONG_FLOOR_MEAN * common::FLASH_NEXT_LONG_PRECISION);
 }

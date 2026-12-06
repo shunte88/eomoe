@@ -771,7 +771,8 @@ impl GpuModel {
         let bufs = std::cell::RefCell::new(vec![]);
         let vram = std::cell::Cell::new(0usize);
         let alloc = |bytes: usize| -> Result<Ptr, String> {
-            let b = stream.alloc_zeros::<u8>(bytes.max(1)).map_err(err)?;
+            // 16-byte tail: the int8 GEMM loaders read up to 2 bytes past a 2-aligned block.
+            let b = stream.alloc_zeros::<u8>(bytes + 16).map_err(err)?;
             let p = b.device_ptr(&stream).0;
             bufs.borrow_mut().push(b);
             vram.set(vram.get() + bytes);
@@ -1125,6 +1126,7 @@ impl GpuModel {
         let cap: Vec<usize> = (0..layouts.len()).map(|gi| group_of.iter().filter(|&&x| x == gi).count() * hp.n_expert).collect();
         // At least one cached ubatch's worth of distinct experts; many groups on little VRAM
         // (Flash-Next: 5 expert layouts) shrink the cached ubatch to MIN_CACHE_BATCH instead.
+        // ponytail: past 4 tokens per ubatch such models re-upload misses per chunk; prefill pays it.
         let used = |n: &[usize]| n.iter().zip(&layouts).map(|(n, l)| n * l.3).sum::<usize>();
         let floor = |batch: usize| cap.iter().map(|&c| hp.n_expert.min(hp.n_expert_used * batch).min(c)).collect::<Vec<_>>();
         let full = floor(CACHE_MAX_BATCH);
@@ -1388,8 +1390,8 @@ impl GpuModel {
     fn mm_ids(&self, ty: GgmlType, wp: Ptr, one: Option<Ptr>, off: u64, row_bytes: usize, k: usize, x: Ptr, y: Ptr, n_rows: usize, ntok: usize, per_expert: usize) {
         // One expert (a dense FFN): the dense kernels, whose MTP-verify _t4 take 4 rows per warp.
         // (Not the IQ / Q5_0 experts: no dense kernels, their _ids row kernels take any count.)
-        let rows_only = matches!(ty, GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ4_NL | GgmlType::Q5_0);
-        if let Some(p) = one.filter(|_| !rows_only && (per_expert >= GEMM_MIN || (2..=4).contains(&per_expert) && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K))) {
+        let no_dense_kernel = matches!(ty, GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ4_NL | GgmlType::Q5_0);
+        if let Some(p) = one.filter(|_| !no_dense_kernel && (per_expert >= GEMM_MIN || (2..=4).contains(&per_expert) && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K))) {
             return self.mm_l1(&Mat { p: p + off, ty, row_bytes, k, n_rows, had: None }, x, y, ntok, true, n_rows);
         }
         let (f, gx, gy) = match (ty, per_expert) {
@@ -1420,8 +1422,8 @@ impl GpuModel {
             (GgmlType::Q5_0, _) => (&self.k.mm8_q5_0_ids, n_rows.div_ceil(16), ntok),
             (t, _) => unreachable!("checked at load: {t:?}"),
         };
-        let g8 = per_expert >= GEMM_MIN && (rows_only || matches!(ty, GgmlType::Q2_0 | GgmlType::MXFP4));
-        let x = if g8 { self.quant_x8(x, k, ntok, g8_kb(ty)) } else if rows_only || ty == GgmlType::Q2_0 && per_expert < 4 { self.quant_x8(x, k, ntok, 1) } else { x };
+        let g8 = per_expert >= GEMM_MIN && (no_dense_kernel || matches!(ty, GgmlType::Q2_0 | GgmlType::MXFP4));
+        let x = if g8 { self.quant_x8(x, k, ntok, g8_kb(ty)) } else if no_dense_kernel || ty == GgmlType::Q2_0 && per_expert < 4 { self.quant_x8(x, k, ntok, 1) } else { x };
         let smem = match (g8, ty) {
             (false, _) => 0,
             (_, GgmlType::IQ2_S) => g8_smem_rw(GEMM_TI, 1, 9, true),
@@ -1988,7 +1990,8 @@ impl GpuModel {
                       }
                   }
                   let gq = nh / nkv;
-                  // dec kernels need 8 % gq == 0-ish (gq <= 8); wider GQA (Flash-Next, 12) decodes on tc.
+                  // ponytail: dec kernels take gq <= 8; wider GQA (Flash-Next, 12) decodes on the tc
+                  // (prefill) path. A dec variant for gq 12 if Flash-Next attention decode shows up hot.
                   let small = tc <= 4 && gq <= 8;
                   // Tensor cores (prefill) and the dec kernels (decode), hd 64/128/256 with sinks
                   // and window.

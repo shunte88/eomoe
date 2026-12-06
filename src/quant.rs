@@ -68,12 +68,11 @@ pub fn dequant_row(ty: GgmlType, x: &[u8], y: &mut [f32]) {
         }
         // IQ4_NL: d f16, then nibbles (low: elements 0..16, high: 16..32) into kvalues_iq4nl.
         GgmlType::IQ4_NL => {
-            const KV: [i8; 16] = KVALUES_IQ4NL;
             for (yb, b) in y.as_chunks_mut::<32>().0.iter_mut().zip(x.as_chunks::<18>().0) {
                 let d = h(b, 0);
                 for j in 0..16 {
-                    yb[j] = d * KV[(b[2 + j] & 15) as usize] as f32;
-                    yb[j + 16] = d * KV[(b[2 + j] >> 4) as usize] as f32;
+                    yb[j] = d * KVALUES_IQ4NL[(b[2 + j] & 15) as usize] as f32;
+                    yb[j + 16] = d * KVALUES_IQ4NL[(b[2 + j] >> 4) as usize] as f32;
                 }
             }
         }
@@ -255,7 +254,7 @@ pub(crate) const IQ2XXS_GRID: [u64; 256] = [
     0x2b1908192b080808, 0x2b19082b19081919, 0x2b19190808080808, 0x2b191908082b082b, 0x2b19190819081908, 0x2b19191919190819, 0x2b192b082b080819, 0x2b192b19082b0808,
     0x2b2b08080808082b, 0x2b2b080819190808, 0x2b2b08082b081919, 0x2b2b081908082b19, 0x2b2b082b08080808, 0x2b2b190808192b08, 0x2b2b2b0819190808, 0x2b2b2b1908081908,
 ];
-/// ggml ksigns_iq2xs: 7 sign bits -> 8 (the 8th makes the count even).
+/// ggml kvalues_iq4nl: IQ4_NL / IQ4_XS 4-bit index -> int8 value.
 pub(crate) const KVALUES_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
 /// ggml iq2s_grid: 10-bit index -> 8 magnitudes (bytes of 0x08 / 0x19 / 0x2b).
@@ -390,6 +389,7 @@ pub(crate) const IQ2S_GRID: [u64; 1024] = [
     0x2b2b2b192b08192b, 0x2b2b2b2b08082b08, 0x2b2b2b2b08082b2b, 0x2b2b2b2b082b0808, 0x2b2b2b2b082b082b, 0x2b2b2b2b082b2b08, 0x2b2b2b2b2b082b08, 0x2b2b2b2b2b2b2b2b,
 ];
 
+/// ggml ksigns_iq2xs: 7 sign bits -> 8 (the 8th makes the count even).
 pub(crate) const KSIGNS_IQ2XS: [u8; 128] = [
     0, 129, 130, 3, 132, 5, 6, 135, 136, 9, 10, 139, 12, 141, 142, 15,
     144, 17, 18, 147, 20, 149, 150, 23, 24, 153, 154, 27, 156, 29, 30, 159,

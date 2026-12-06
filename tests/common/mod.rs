@@ -81,6 +81,7 @@ pub const FLASH_NEXT_FLOOR_MEAN: f64 = 0.1302;
 /// margin 0.036), top-5 set differs on 8 steps, mean 0.1651, max 1.77; eomoe GPU 0.2023, CPU 0.2123, both 0/32 flips, so x 1.35 (same precision gap).
 pub const FLASH_NEXT_LONG_TIE: f32 = 0.1;
 pub const FLASH_NEXT_LONG_FLOOR_MEAN: f64 = 0.1651;
+pub const FLASH_NEXT_LONG_PRECISION: f64 = 1.35;
 
 /// Qwen3-Coder-Next (tests/golden/greedy_coder-next.json, 110 steps): llama.cpp's `-fa off` backend
 /// floor (GPU, `-cmoe -nr`) 0/110 flips, top-5 set differs on 27 steps, mean |dlogprob| 0.2137.

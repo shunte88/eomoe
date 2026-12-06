@@ -2389,6 +2389,24 @@ Decode investigation (2026-12-06; experiments not kept):
 - ADMIT (the share of misses uploaded instead of run on the CPU): 1/5 21.4, 2/5 22.1, 3/5 19.3 tok/s, all single runs, so within noise.
 - Both engines are bound by RAM bandwidth for the expert misses. What's left is launch overhead (CUDA graphs per layer segment) and the cache policy (hit rate ~63% of expert uses).
 
+## Pre-release review for v0.7.0 (2026-12-06, two-axis since v0.6.0)
+
+- No correctness bug found. Both reviewers checked these against ggml: the IQ2_S / IQ4_NL / Q5_0 block layouts, the S16 scale split, `mamba_scan32` warp uniformity, the `hc_lo` split, and the MADV_RANDOM range.
+- Fixed:
+  - The int8 GEMM loaders read up to 2 bytes past a 2-aligned block, which ran past the bank end on the last slot. Every VRAM allocation now gets a 16-byte tail.
+  - Three doc comments had drifted off their items (KSIGNS_IQ2XS, the IQ2_XXS kernel block, the `_ids` macro).
+  - `mm8_iq2_xxs_ids` is now `MM8_I8_IDS(iq2_xxs)`.
+  - `rows_only` is renamed `no_dense_kernel`.
+  - The long-gate 1.35 is now `FLASH_NEXT_LONG_PRECISION`.
+  - `ponytail:` notes added on the wide-GQA tc decode and the MIN_CACHE_BATCH shrink.
+  - Dropped the stale `KV` alias and fixed the stale Bolt >8192 known-gap.
+- Left:
+  - The Flash-Next gates sit at 1.4x / 1.35x the llama.cpp floor (int8 activation rounding, documented above).
+  - The short prompts are under GEMM_MIN, so the int8 GEMMs are gated by `gpu_long_matches_oracle` only.
+  - No IQ dense kernels (no dense IQ tensor in any supported GGUF; it fails at load).
+  - The i8c_/q8dec_ device helpers repeat their decode tricks per quant (the iq2_xxs pattern).
+  - `Gguf::open` names the engram tensor.
+
 ## v0.6.0 (2026-12-05)
 
 - Qwen4-35B-A3B (Phase 22), the Hermes Agent launcher, and the startup VRAM check for large contexts.
@@ -2397,7 +2415,7 @@ Decode investigation (2026-12-06; experiments not kept):
 ## Known gaps at v0.4.0 (2026-12-03)
 
 - Bolt prefill runs `mamba_scan` token by token (~1.0 s of a 5120-token prefill); the chunked SSD form is next. (2026-12-05: `mamba_scan32`, 0.57 s.)
-- No gate covers a Bolt prompt over SB = 8192 tokens (two `forward_last` superchunks); `gpu_superchunk_matches_pieces` uses 2600.
+- No gate covers a Bolt prompt over SB = 8192 tokens (two `forward_last` superchunks); `gpu_superchunk_matches_pieces` uses 2600. (2026-12-05: closed, the gate now runs 9000 tokens.)
 - Bolt serves one sequence and has no `kv_save`: `--parallel`, `--moe-experts`, `--cache-mib`, `--cache-ram` are ignored (warned). The reasoning budget's forced close text is Qwen's wording.
 - Bolt follow-ups of 130-1600 tokens cost ~2.2 s flat: the streamed path ships every layer's experts.
 - The f16 `gemm_tile` (NVFP4 / Q8_0 Bolt GEMMs) is unpipelined, two barriers per k step.

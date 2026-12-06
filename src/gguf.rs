@@ -204,8 +204,8 @@ impl Gguf {
         }
         let index = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
         let g = Self { mmaps, version, meta, tensors, index };
-        // Per-token row gathers (the qwen4exp engram, 28.8 GB on NVMe for Flash-Next; gemma4's
-        // PLE): rows of a few hundred bytes would otherwise fault in 128 KiB of readahead each.
+        // Per-token row gathers (the qwen4exp engram, 28.8 GB on NVMe for Flash-Next,
+        // also Qwen4-35B-A3B): rows of a few hundred bytes would otherwise fault in 128 KiB of readahead each.
         if let Some(t) = g.tensor("per_layer_token_embd.weight") {
             #[cfg(unix)]
             let _ = g.mmaps[t.file].advise_range(memmap2::Advice::Random, t.offset, t.size);

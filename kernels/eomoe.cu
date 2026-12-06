@@ -412,10 +412,6 @@ __device__ __forceinline__ void dot_nvfp4(const uint8_t* row, const float* xt, i
     for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
 }
 
-// IQ2_XXS (ggml type 16): 66 bytes per 256: f16 d, then per 32 elements two u32: aux0's bytes
-// index iq2xxs_grid (8 magnitudes each), aux1 holds four 7-bit sign fields (the 8th sign makes
-// the count even) and a 4-bit scale: d * (0.5 + (aux1 >> 28)) / 4. Blocks are only 2-aligned
-// (odd superblock counts per row), so u16 loads. Lane l takes groups of 32: l, l + 32, ...
 // ggml iq2s_grid: 10-bit index -> 8 magnitudes (bytes of 0x08 / 0x19 / 0x2b).
 static __device__ const unsigned long long IQ2S_GRID[1024] = {
     0x0808080808080808ull, 0x080808080808082bull, 0x0808080808081919ull, 0x0808080808082b08ull, 0x0808080808082b2bull, 0x0808080808190819ull, 0x0808080808191908ull, 0x080808080819192bull,
@@ -547,6 +543,10 @@ static __device__ const unsigned long long IQ2S_GRID[1024] = {
     0x2b2b19082b2b1908ull, 0x2b2b191908080808ull, 0x2b2b191908192b19ull, 0x2b2b192b19190819ull, 0x2b2b2b0808082b2bull, 0x2b2b2b08082b2b08ull, 0x2b2b2b082b2b082bull, 0x2b2b2b1919191908ull,
     0x2b2b2b192b08192bull, 0x2b2b2b2b08082b08ull, 0x2b2b2b2b08082b2bull, 0x2b2b2b2b082b0808ull, 0x2b2b2b2b082b082bull, 0x2b2b2b2b082b2b08ull, 0x2b2b2b2b2b082b08ull, 0x2b2b2b2b2b2b2b2bull,
 };
+// IQ2_XXS (ggml type 16): 66 bytes per 256: f16 d, then per 32 elements two u32: aux0's bytes
+// index iq2xxs_grid (8 magnitudes each), aux1 holds four 7-bit sign fields (the 8th sign makes
+// the count even) and a 4-bit scale: d * (0.5 + (aux1 >> 28)) / 4. Blocks are only 2-aligned
+// (odd superblock counts per row), so u16 loads. Lane l takes groups of 32: l, l + 32, ...
 static __device__ const unsigned long long IQ2XXS_GRID[256] = {
     0x0808080808080808ull, 0x080808080808082bull, 0x0808080808081919ull, 0x0808080808082b08ull, 0x0808080808082b2bull, 0x0808080808190819ull, 0x0808080808191908ull, 0x08080808082b0808ull,
     0x08080808082b082bull, 0x08080808082b2b08ull, 0x08080808082b2b2bull, 0x0808080819080819ull, 0x0808080819081908ull, 0x0808080819190808ull, 0x0808080819192b08ull, 0x08080808192b0819ull,
@@ -1040,8 +1040,8 @@ __device__ __forceinline__ void rows_i8(const uint8_t* w0, unsigned long long ro
     }
 MM8_I8(iq2_xxs)
 MM8_I8(nvfp4)
-// Row t's weights at wp[t] + off (Bolt hot experts in decode: one (token, expert) row each).
-// Experts by row (Flash-Next): IQ2_S / IQ4_NL / Q5_0 on int8 x, one (token, expert) row per grid row.
+// Experts by row on int8 x: row t's weights at wp[t] + off, one (token, expert) row per grid row
+// (Bolt hot experts in decode: IQ2_XXS; Flash-Next: IQ2_S / IQ4_NL / Q5_0).
 #define MM8_I8_IDS(name)                                                                               \
     extern "C" __global__ void mm8_##name##_ids(const unsigned long long* wp, unsigned long long off, unsigned long long row_bytes, \
                                                 int k, const uint32_t* x8, float* y, int n_rows, int T) { \
@@ -1052,12 +1052,7 @@ MM8_I8(nvfp4)
 MM8_I8_IDS(iq2_s)
 MM8_I8_IDS(iq4_nl)
 MM8_I8_IDS(q5_0)
-extern "C" __global__ void mm8_iq2_xxs_ids(const unsigned long long* wp, unsigned long long off, unsigned long long row_bytes, int k,
-                                           const uint32_t* x8, float* y, int n_rows, int T) {
-    const int t = blockIdx.y;
-    rows_i8<i8c_iq2_xxs>((const uint8_t*)(wp[t] + off), row_bytes, k, x8 + (size_t)t * k / 2, (const float*)(x8 + (size_t)T * k / 2) + t, T,
-                         y + (size_t)t * n_rows, n_rows);
-}
+MM8_I8_IDS(iq2_xxs)
 
 // MXFP4 expert decode (one token per grid row): each warp does MXR rows of one expert so every x
 // float4 it loads feeds MXR blocks (x traffic was ~7.5x the 17-byte weight blocks). Lanes take
