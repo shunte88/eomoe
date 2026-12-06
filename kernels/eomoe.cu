@@ -3068,6 +3068,63 @@ extern "C" __global__ void mamba_scan(float* y, const float* c, int ch, const fl
     for (int m = 0; m < 4; m++) sp[lane + 32 * m] = st[m];
 }
 
+// mamba_scan for prefill: 32-token tiles. Lane l computes token t0 + l's softplus dt, decay and
+// x dt (broadcast by shuffle); each lane keeps its partial C.s for all 32 tokens, and one
+// transpose butterfly (31 shuffles, not 5 per token) leaves token t0 + l's sum on lane l.
+// Same arguments and grid as mamba_scan.
+extern "C" __global__ void mamba_scan32(float* y, const float* c, int ch, const float* dt, int dt_stride,
+                                        const float* dt_b, const float* A, const float* D, float* s,
+                                        int nh, int hd, int ng, int n) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int di = nh * hd;
+    if (row >= di) return;
+    const int h = row / hd, g = h / (nh / ng);
+    float st[4];
+    float* sp = s + (size_t)row * 128;
+#pragma unroll
+    for (int m = 0; m < 4; m++) st[m] = sp[lane + 32 * m];
+    const float a = A[h], dd = D[h], db = dt_b[h];
+    for (int t0 = 0; t0 < n; t0 += 32) {
+        const int tl = t0 + lane;
+        // Past n: decay 1, input 0, so the state holds (branch-free tile, loads clamped to n - 1).
+        float da_l = 1.0f, xdt_l = 0.0f, x_l = 0.0f;
+        if (tl < n) {
+            const float v = dt[(size_t)tl * dt_stride + h] + db;
+            const float spv = v > 20.0f ? v : log1pf(expf(v));
+            x_l = c[(size_t)tl * ch + row];
+            da_l = expf(spv * a);
+            xdt_l = x_l * spv;
+        }
+        float part[32];
+#pragma unroll
+        for (int k = 0; k < 32; k++) {
+            const float da = __shfl_sync(0xffffffffu, da_l, k), xdt = __shfl_sync(0xffffffffu, xdt_l, k);
+            const float* ct = c + (size_t)min(t0 + k, n - 1) * ch;
+            const float* B = ct + di + g * 128;
+            const float* C = ct + di + ng * 128 + g * 128;
+            part[k] = 0.0f;
+#pragma unroll
+            for (int m = 0; m < 4; m++) {
+                const int j = lane + 32 * m;
+                st[m] = st[m] * da + B[j] * xdt;
+                part[k] += st[m] * C[j];
+            }
+        }
+#pragma unroll
+        for (int w = 16; w >= 1; w >>= 1) {
+            const bool up = lane & w;
+#pragma unroll
+            for (int i = 0; i < w; i++) {
+                const float send = up ? part[i] : part[i + w], keep = up ? part[i + w] : part[i];
+                part[i] = keep + __shfl_xor_sync(0xffffffffu, send, w);
+            }
+        }
+        if (tl < n) y[(size_t)tl * di + row] = part[0] + x_l * dd;
+    }
+#pragma unroll
+    for (int m = 0; m < 4; m++) sp[lane + 32 * m] = st[m];
+}
+
 // y *= silu(z), then RMS norm over each group of gs times w. y rows di wide, z rows z_stride
 // apart. grid (n * di / gs), block 256.
 extern "C" __global__ void mamba_gate_norm(float* y, const float* z, int z_stride, const float* w,

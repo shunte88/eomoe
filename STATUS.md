@@ -2303,6 +2303,38 @@ Plan:
   - Launchers: only a missing client config counts as empty (other read errors no longer overwrite it); an interrupted Hermes clone is re-cloned.
   - Left: the indexer cache stays f16 under q8/q4 KV (llama.cpp rounds to the K type; `ponytail:` in gpu.rs); fold_system still merges system turns, which the Qwen4 template would accept separately; no PLE table bounds check at load (malformed GGUF only).
 
+## Bolt prefill scan: mamba_scan32 (2026-12-05)
+- New `mamba_scan32` (kernels/eomoe.cu) for prefill pieces of 32+ tokens; `mamba_scan` keeps decode and short pieces. Per 32-token tile, each lane computes one token's softplus dt, decay and x * dt; the recurrence runs over the tile with those values passed by shuffle; and a transpose butterfly (5 xor stages) turns the 32 per-token partial C . state sums into one sum per lane, so a lane writes one token's y. Past n the tile is padded (decay 1, x * dt 0) with clamped B / C indices, so the loop is branch-free. That padding moved it from 0.78 to 0.57 s, because the per-token guards blocked the load hoisting. 64 registers, no spills.
+- nsys over a 5120-token prefill: scan **1.01 -> 0.57 s**.
+- Gates: `gpu_matches_oracle` 0/109 flips, mean 0.1202 (floor 0.1494); decode 0.1298; rewinds pass.
+- `gpu_superchunk_matches_pieces` now runs 9000 tokens (two SB = 8192 superchunks; was under 8192) at 0.00000. Mutation (broken tile tail): 1.29, red.
+- Gates (gates59): clippy clean, 41/41.
+
+## Phase 23 plan: Qwen3.8-Flash-Next 125B-A6B (2026-12-05)
+
+The strongest model that runs on this box at all (docs/research/open-models-vs-opus.md, "Update 2026-12-05"). It is `qwen4exp`, eomoe's Qwen4 graph, larger:
+- 48 layers (36 DeltaNet + 12 QSA), hidden 2560, 512 experts top-10, FFN 640.
+- PLE dim 160, hyper-connection rank 320.
+
+File: Unsloth UD-IQ2_XS, 75.8 GB in 3 shards.
+- Core (shard 2) is 47.0 GB, held in RAM.
+- The IQ4_NL engram (shard 3) is 28.8 GB, left mmapped on NVMe.
+
+Gaps:
+- **Split tensors.** `attn_qkv` + `attn_gate`, `ssm_alpha` + `ssm_beta`, `hc_*_down` (Q8_0) + `hc_*_inject` (BF16). The qwen4 loader takes only the merged names.
+- **New quant types:**
+  - IQ2_S: 80 of 96 gate+up expert tensors. New everywhere.
+  - Q5_0: 1 down tensor.
+  - IQ4_XS: token_embd, a host row gather only.
+  - The GPU engine also lacks IQ2_XXS (Bolt engine only) and IQ4_NL / Q2_0 `_ids` paths for the 640-wide down projections.
+
+Plan:
+- P0: download, then check the db7654f oracle loads it (`create_merged` falls back to split tensors).
+- P1: dequant goldens (gguf-py) for IQ2_S, Q5_0, IQ4_XS; tokenizer and template goldens if they differ from Qwen4.
+- P2: CPU reference. Split tensors, generalised dims, new types on the CPU. Greedy goldens from the db7654f GPU llama-server (`-ot exps=CPU,per_layer_token_embd=CPU`, fenced 50G). Gate at the llama.cpp floor.
+- P3: GPU engine. IQ2_S / IQ2_XXS / IQ4_NL / Q5_0 matvec, `_ids` and int8 GEMMs. CPU AVX2 dots for the hybrid CPU experts. Gate vs the oracle.
+- P4: bench vs tuned llama.cpp.
+
 ## v0.6.0 (2026-12-05)
 
 - Qwen4-35B-A3B (Phase 22), the Hermes Agent launcher, and the startup VRAM check for large contexts.
@@ -2310,7 +2342,7 @@ Plan:
 
 ## Known gaps at v0.4.0 (2026-12-03)
 
-- Bolt prefill runs `mamba_scan` token by token (~1.0 s of a 5120-token prefill); the chunked SSD form is next.
+- Bolt prefill runs `mamba_scan` token by token (~1.0 s of a 5120-token prefill); the chunked SSD form is next. (2026-12-05: `mamba_scan32`, 0.57 s.)
 - No gate covers a Bolt prompt over SB = 8192 tokens (two `forward_last` superchunks); `gpu_superchunk_matches_pieces` uses 2600.
 - Bolt serves one sequence and has no `kv_save`: `--parallel`, `--moe-experts`, `--cache-mib`, `--cache-ram` are ignored (warned). The reasoning budget's forced close text is Qwen's wording.
 - Bolt follow-ups of 130-1600 tokens cost ~2.2 s flat: the streamed path ships every layer's experts.

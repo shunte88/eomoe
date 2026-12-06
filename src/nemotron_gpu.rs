@@ -75,6 +75,8 @@ struct Kernels {
     relu2: CudaFunction,
     mamba_conv: CudaFunction,
     mamba_scan: CudaFunction,
+    /// Prefill (>= 32 tokens) form of mamba_scan.
+    mamba_scan32: CudaFunction,
     mamba_gate_norm: CudaFunction,
     gemm8_iq2_xxs: CudaFunction,
     gemm_nvfp4: CudaFunction,
@@ -267,6 +269,7 @@ impl GpuModel {
             relu2: f("relu2")?,
             mamba_conv: f("mamba_conv")?,
             mamba_scan: f("mamba_scan")?,
+            mamba_scan32: f("mamba_scan32")?,
             mamba_gate_norm: f("mamba_gate_norm")?,
             gemm8_iq2_xxs: f("gemm8_iq2_xxs")?,
             gemm_nvfp4: f("gemm_nvfp4")?,
@@ -766,7 +769,8 @@ impl GpuModel {
                         launch!(self, self.k.mamba_conv, (nc.div_ceil(256) as u32, 1, 1), 256, [cv, inp, ins, st, w, bb, chi, ni, kci]);
                         let (y, dt, dtb, aa, dd, ss) = (s.y, s.big + ((di + nc) * F) as u64, *dt_b, *a, *d, *ssm_st);
                         let (nhi, hdi, ngi) = (nh as i32, (di / nh) as i32, ng as i32);
-                        launch!(self, self.k.mamba_scan, (di.div_ceil(8) as u32, 1, 1), 256, [y, cv, chi, dt, ins, dtb, aa, dd, ss, nhi, hdi, ngi, ni]);
+                        let scan = if tn >= 32 { &self.k.mamba_scan32 } else { &self.k.mamba_scan };
+                        launch!(self, *scan, (di.div_ceil(8) as u32, 1, 1), 256, [y, cv, chi, dt, ins, dtb, aa, dd, ss, nhi, hdi, ngi, ni]);
                         let (z, nw, dii, gs) = (s.big, *norm, di as i32, (di / ng) as i32);
                         launch!(self, self.k.mamba_gate_norm, ((tn * ng) as u32, 1, 1), 256, [y, z, ins, nw, dii, gs, eps]);
                         self.mm(out, s.y, s.o, tn);

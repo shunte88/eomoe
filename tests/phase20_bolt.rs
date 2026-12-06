@@ -89,8 +89,9 @@ fn gpu_decode_matches_oracle() {
     common::greedy_floor_gate(&mut common::Decode(m), "greedy_bolt.json", common::BOLT_TIE, common::BOLT_FLOOR_MEAN);
 }
 
-/// A long prompt in one superchunk (each MoE layer staged once, the layer run over UB pieces)
-/// against the same tokens fed in calls under UB: the same last-row logits and greedy follow-up.
+/// A long prompt in superchunks (each MoE layer staged once, the layer run over UB pieces; 9000
+/// tokens is two SB superchunks) against the same tokens fed in 1000-token calls: the same
+/// last-row logits and greedy follow-up.
 #[test]
 #[ignore = "needs the Nemotron 3.5 Bolt model file and a CUDA GPU"]
 fn gpu_superchunk_matches_pieces() {
@@ -98,8 +99,9 @@ fn gpu_superchunk_matches_pieces() {
     let all = Tokenizer::from_gguf(&Gguf::open(path()).unwrap())
         .unwrap()
         .encode(&std::fs::read_to_string("tests/golden/long_prompt.txt").unwrap(), false);
-    let toks = &all[..2600];
-    let mut m = eomoe::nemotron_gpu::GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
+    // Past SB = 8192: one forward_last runs two superchunks; the 1000-token pieces run none.
+    let toks = &all[..9000];
+    let mut m = eomoe::nemotron_gpu::GpuModel::new(Gguf::open(path()).unwrap(), 9216).unwrap();
     let run = |m: &mut eomoe::nemotron_gpu::GpuModel, pieces: &[&[u32]]| {
         m.truncate(0);
         let mut l = vec![];

@@ -136,3 +136,221 @@ Search coverage note: community reports for late 2026 are thin and mostly SEO pa
 | 4 | **Qwen3.8-Flash-Next 125B-A6B** (`qwen4exp`) | Strongest model that can run at all on 64 GB. NVIDIA-run SWE-V 78.7. Likely the template for open Qwen4 small models | QSA sparse attention plus indexer cache. N-gram engram hashing with an mmap/NVMe gather (`--ple` equivalent). 4-branch hyper-connections. IQ1/IQ2 kernels. Optional MTP. Oracle is approximate past the 2048-token QSA budget. Defer until Qwen4 open weights show whether the arch sticks | **XL** |
 | — | Watch: **open Qwen4 small models** | Promised "soon" by Alibaba with no sizes or dates. Re-run this survey when they land | Probably `qwen4exp`-like **[speculative]** | — |
 | — | Skip | Gemma 4 26B-A4B and Nemotron Lightning (weaker than Qwen3.6). Mistral Small 4 (no coding evidence). gpt-oss successor (doesn't exist). GLM-5.3-Flash, DeepSeek V4.1 Flash, MiniMax M3.1 Flash, MiMo V2.6 Flash, Kimi K3.1 Pro, Qwen3.8-2.4T (don't fit 64 GB). FP8 weight path (no benefit on this hardware) | — | — |
+
+## Update 2026-12-05
+
+Scope: Qwen3.8-Flash-Next re-checked now that eomoe runs `qwen4exp` (Qwen4-35B-A3B, v0.6.0), plus open-weight releases from 2026-11-29 to 2026-12-05. Sizes are GB = 10^9 bytes, summed from the HF tree API. Per-tensor quant types were read from the GGUF headers of every listed quant through HTTP range requests (headers only, no weights downloaded), using the same type ids as `gguf-py/gguf/constants.py`. "Core" means every tensor except the n-gram (engram) table `per_layer_token_embd`.
+
+### U1. Qwen3.8-Flash-Next: same arch as Qwen4-35B-A3B
+
+- **Arch string `qwen4exp`.** The HF config says `Qwen4ExpForConditionalGeneration` / `model_type: qwen4_exp` (https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/config.json). Every GGUF header checked says `general.architecture = qwen4exp`, `general.description = "A Preview of the Qwen4 Architecture"` (e.g. https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-IQ1_M). Qwen4-35B-A3B is `Qwen4MoeForConditionalGeneration` on HF (https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json), and the converter maps both classes, plus `Qwen4ForCausalLM`, to `qwen4exp` (llama.cpp `conversion/__init__.py:310-314` at `db7654f`, https://github.com/ggml-org/llama.cpp/pull/33626). **This changes section 2d.** Most of the "XL" work listed there (QSA plus the indexer cache, PLE hashing, hyper-connections, MTP) now exists in eomoe's Qwen4 engine.
+- **llama.cpp status: mainline.**
+  - Arch added in #27742, merged 2026-08-27 as `6c84c7d` (https://github.com/ggml-org/llama.cpp/pull/27742). Follow-up fixes in #27941, merged 2026-09-01 (https://github.com/ggml-org/llama.cpp/pull/27941).
+  - **MTP merged** in #29761 on 2026-10-01 (https://github.com/ggml-org/llama.cpp/pull/29761). Bartowski says the MTP export needs b11564 (https://huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF). Draft #28243 was closed unmerged, so section 2d's "MTP still a draft" is out of date (https://github.com/ggml-org/llama.cpp/pull/28243).
+  - `--ple` (an external engram file) landed in #31185 on 2026-11-09. Unsloth says it needs b12233 or newer (https://github.com/ggml-org/llama.cpp/pull/31185, https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/main/engram/README.md).
+  - The Qwen4-35B mapping and template came in #33626 on 2026-12-03 (https://github.com/ggml-org/llama.cpp/pull/33626). qwen4exp work was still merging on 2026-12-05: #33702, #33778, #33786.
+
+**Hparams, Flash-Next vs Qwen4-35B-A3B.** Sources: both HF `config.json` files above, the Flash-Next GGUF header, and `docs/research/qwen4-arch.md` for the 35B GGUF.
+
+| | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
+|---|---|---|
+| layers | 48 (36 DeltaNet + 12 QSA, interval 4) | 40 (30 + 10) |
+| hidden | 2560 | 2048 |
+| full attention | 24 Q / 2 KV, head dim 256, rope dim 64 (partial 0.25), mrope [11,11,10] | 16 Q / 2 KV, same head and rope |
+| DeltaNet | 16 K heads / **48 V heads** × 128; GGUF `ssm.inner_size` 6144, `time_step_rank` 48 | 16 / 32 × 128; inner 4096, rank 32 |
+| experts | **512, top-10**, expert FFN **640** | 256, top-8, FFN 512 |
+| shared expert | 1 × 640 | 1 × 512 |
+| QSA indexer | 4 heads, key length 128, 1 KV head, budget/top_k 2048, compress ratio 4 | identical |
+| PLE / engram | layer 2 (HF, 1-based) = GGUF `ple.layers [1]`, ngram 3, 8 heads per ngram, conv 4. `ngram_vocab_size_base` **20M**, so 320,001,536 rows × **160** (`embedding_length_per_layer_input`; `ple_embed_dim` 2560 / 16 heads) = **51.2B values**. BF16 102.4 GB, Q8_0 54.4, Q5_1 38.4, Q5_0 35.2, Q4_1 32.0, IQ4_NL / Q4_0 **28.8 GB** | 10M base, 160,003,584 rows × 128, IQ4_NL ≈ 11.5 GB |
+| hyper-connections | 4 streams, low rank **320** | 4, rank 256 |
+| MTP | 1 layer (full attention); separate GGUF, Q8_0 4.14 GB (https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/MTP) | 1 layer, separate GGUF |
+| context | 262,144 | 1,048,576 |
+| output gate, rms eps, vocab | sigmoid, 1e-6, 248,320 | same |
+
+Engram sizes come from the Unsloth engram README and from the header byte counts of the bartowski Q4_1 / Q5_0 builds (https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/main/engram/README.md).
+
+**Differences that matter for eomoe's loader and kernels** (from the headers):
+
+1. **Tensor names.** All Flash-Next GGUFs ship the *unmerged* tensors, often in different types:
+   - `hc_{attn,ffn}_down` (Q8_0) next to `hc_{attn,ffn}_inject` (BF16);
+   - `attn_qkv` + `attn_gate`;
+   - `ssm_alpha` + `ssm_beta`.
+
+   llama.cpp accepts either form: `create_merged` falls back to the separate tensors (`src/models/qwen4exp.cpp:241-265` at `db7654f`). eomoe's GPU loader asks only for `attn_qkv_gate`, `ssm_beta_alpha` and `hc_*_down_inject` when `qwen4` is set (`src/qwen3moe.rs:471,497`), so it would reject these files. `src/qwen35.rs:265` already splits merged tensors for the CPU path.
+2. **`ffn_down_exps` and `ffn_down_shexp` have K = 640.** That is not a multiple of 256, so every quant falls back to a 32- or 64-wide block type on those tensors: IQ4_NL, Q2_0, Q5_0, Q5_1, Q4_0 or Q8_0. Gate/up have K = 2560 = 10 × 256, so they take the 256-block IQ and K types.
+3. **PLE head dim 160** instead of 128, and 512-expert top-10 routing (eomoe already routes top-8 of 256).
+
+**GGUF repos and files.** Sizes are totals, with core in brackets. Per-tensor types are listed as gate+up experts | down experts | other. A count after a type means "this many layers".
+
+*Unsloth* (https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF). Every quant from UD-IQ1_S to UD-Q4_K_XL bundles the IQ4_NL engram as its last shard (28,800,138,432 B). Q5 and up bundle the Q8_0 engram. Common to UD-IQ1_S through UD-Q3_K_XL (except where a row says otherwise):
+
+- Full-attention q/k/v/o: Q6_K.
+- Shared expert: Q8_0.
+- hc down/up: Q8_0, hc inject: BF16.
+- Indexer q/k: BF16.
+- Engram: IQ4_NL.
+- Output: Q6_K.
+
+| quant | total (core) | gate+up exps | down exps | DeltaNet qkv/gate/out | token_embd |
+|---|---|---|---|---|---|
+| UD-IQ1_S | 66.38 (37.58) | IQ2_XXS 71, IQ2_S 25 | Q2_0 | Q5_K / Q6_K | IQ4_XS |
+| UD-IQ1_M | 68.01 (39.21) | IQ2_XXS 46, IQ2_S 36, IQ2_XS 14 | Q2_0 46, IQ4_NL 2 | Q5_K / Q6_K / Q8_0 | IQ4_XS |
+| UD-Q2_0 | 70.55 (41.75) | IQ2_S 60, IQ2_XXS 36 | Q2_0 39, IQ4_NL 9 | Q5_K / Q6_K / Q8_0 | IQ4_XS |
+| UD-IQ2_XS | 75.83 (47.03) | IQ2_S 80, IQ2_XXS 16 | IQ4_NL 24, Q2_0 23, Q5_0 1 | Q8_0 / Q6_K | IQ4_XS |
+| UD-Q2_K_XL | 79.58 (50.78) | IQ2_S 52, IQ3_XXS 34, IQ2_XXS 10 | IQ4_NL 31, Q2_0 16, Q5_0 1 | Q8_0 / Q6_K | IQ4_XS |
+| UD-IQ3_XXS | 83.63 (54.83) | IQ2_S 52, IQ3_XXS 42, IQ4_XS 2 | IQ4_NL 45, Q2_0 3 | Q6_K (shexp Q6_K/Q8_0) | Q6_K |
+| UD-Q3_K_XL | 89.46 (60.66) | IQ3_XXS 76, IQ4_XS 12, IQ2_S 8 | IQ4_NL 26, Q5_0 20, Q2_0 2 | Q6_K / Q8_0 | IQ4_XS |
+| UD-IQ4_XS | 93.67 (64.87) | IQ3_XXS 56, IQ4_XS 34, IQ2_S 6 | Q5_0 33, IQ4_NL 13, Q2_0 2 | Q6_K / Q8_0 | IQ4_XS |
+| UD-Q4_K_XL | 111.33 (82.53) | Q4_K 94, Q5_K 2 | Q5_1 43, Q8_0 5 | Q8_0 (attn Q8_0) | Q8_0 |
+| UD-Q5_K_XL | 158.29 | Q5_K 94, Q6_K 2 | Q8_0 | Q8_0 | Q8_0, engram Q8_0 |
+| UD-Q6_K_XL | 169.17 | Q6_K 94, Q8_0 2 | Q8_0 | Q8_0 | Q8_0, engram Q8_0 |
+| Q8_0 | 188.23 | Q8_0 | Q8_0 | Q8_0 | Q8_0 |
+| BF16 | 354.03 | — | — | — | — |
+
+The Unsloth "IQ1" quants contain **no IQ1_S or IQ1_M tensors**: they are IQ2_XXS / IQ2_S experts with Q2_0 down projections. Unsloth also ships separate engram files (IQ4_NL 28.8, Q5_1 38.4, Q8_0 54.4, BF16 102.4 GB) and MTP drafts (Q4_K_M 2.79, Q8_0 4.14, BF16 7.77 GB, plus "shared" variants).
+
+*ISTA-DASLab GSQ-RCO.* These assign a type per tensor, found by gradient search (https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF). Shard 2 is always the IQ4_NL engram (28.8 GB). hc tensors stay BF16.
+
+| quant | total (core) | gate+up exps | down exps | attention / DeltaNet / shexp |
+|---|---|---|---|---|
+| Q2_0 | 66.42 (37.62) | Q2_0 | Q2_0 | Q3_K, IQ4_XS, Q4_K, Q5_K, Q6_K, Q2_0, Q4_0, Q5_0, IQ4_NL, Q8_0 mix; token_embd Q3_K |
+| IQ2_XS | 68.03 (39.23) | IQ2_S 68, IQ2_XXS 22, **IQ1_M 6** | Q2_0 | IQ4_XS, IQ3_S, Q6_K, IQ4_NL, Q8_0, Q2_0 |
+| **IQ3_XXS** | 75.84 (**47.04**: experts 42.91, the rest 4.12) | IQ3_S 26, IQ2_XS 20, IQ2_S 20, IQ2_XXS 18, IQ3_XXS 12 | Q2_0 30, IQ4_NL 18 | Q6_K, IQ4_XS, Q4_K, IQ3_S, Q5_K, IQ4_NL, Q2_0; token_embd IQ3_S, output Q5_K |
+| IQ3_S | 83.62 (54.82) | IQ2_S 40, IQ3_XXS 34, IQ3_S 20, IQ4_XS 2 | IQ4_NL 39, Q2_0 9 | Q6_K, Q5_K, Q4_K, IQ4_XS, IQ4_NL |
+
+- *ISTA-DASLab GSQ-RCO-Coder IQ1_M:* 58.41 GB total, 29.61 GB core. It is **expert-pruned to 256 of 512** (`expert_count 256`) and uses the same type mix as their IQ3_S build. Vendor figures: SWE-bench Verified 79.20 vs 82.80 for BF16, LCB v6 87.43 vs 87.43 (https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF).
+- *bartowski* (llama.cpp b10665, imatrix; https://huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF). These are uniform llama.cpp mixes. Below 3 bits:
+  - Shared expert: Q8_0/Q4_K/Q5_0. Attention: Q4_K/Q6_K. hc: Q4_K/Q5_0. Output: Q5_K.
+  - The DeltaNet projections take the **headline type** (IQ1_S, IQ1_M, IQ2_XXS, ...), so the GPU side would need those kernels too.
+  - The engram is Q4_0 (28.8 GB) on IQ1 to IQ2_XS, Q2_K and Q3_K_S/M/L.
+
+  | quant | total (core) | gate+up | down |
+  |---|---|---|---|
+  | IQ1_S | 70.10 (41.30) | IQ1_S | IQ4_NL |
+  | IQ1_M | 72.01 (43.21) | IQ1_M | IQ4_NL |
+  | IQ2_XXS | 75.19 (46.39) | IQ2_XXS | IQ4_NL |
+  | IQ2_XS | 77.74 (48.94) | IQ2_XS | IQ4_NL |
+  | IQ2_S | 77.83 (49.03) | **IQ2_XS** | IQ4_NL |
+  | IQ2_M | 80.37 (51.57) | IQ2_S | IQ4_NL |
+  | Q2_K | 80.93 (52.12) | Q2_K | Q4_0 |
+  | IQ3_XXS | 88.02 (59.21) | IQ3_XXS | Q5_0 / IQ4_NL |
+  | IQ3_XS / IQ3_M | 91.95 / 93.23 | IQ3_S | Q5_0 or Q5_1 / IQ4_NL |
+  | Q3_K_S / M / L | 89.44 / 91.96 / 93.19 | Q3_K | Q4_0 / Q5_0 / Q5_1 |
+  | IQ4_XS | 97.68 | IQ4_XS | IQ4_NL |
+  | IQ4_NL | 100.29 | IQ4_NL | IQ4_NL |
+  | Q4_0 | 100.60 | Q4_0 | Q4_0 |
+  | Q4_1 | 111.26 | Q4_1 | Q4_1 |
+  | Q4_K_S / M | 113.14 / 119.60 | Q4_K | Q5_0 / Q5_1 / Q8_0 |
+  | Q5_K_S / M | 128.10 / 134.67 | Q5_K | Q5_1 / Q8_0 |
+  | Q6_K | 168.11 | — | — |
+  | Q8_0 | 188.26 | — | — |
+  | bf16 | 354.03 | — | — |
+
+  The `_L` / `_XL` variants (Q2_K_L 107.15, Q3_K_XL 119.35, Q4_K_L 139.27, Q5_K_L 151.06) carry a Q8_0 engram (54.4 GB) and Q8_0 embed/output. MTP drafts: Q4_0 2.20, Q8_0 4.14, bf16 7.77 GB.
+- *AesSedai* (https://huggingface.co/AesSedai/Qwen3.8-Flash-Next-GGUF). These MoE-specific mixes keep a high-precision default. Non-expert tensors are Q6_K/Q8_0. Plain files carry a Q8_0 engram, `-PLEQ4_0` files a Q4_0 engram. All include the MTP layer.
+
+  | quant | total GB (plain / PLEQ4_0) | gate+up | down |
+  |---|---|---|---|
+  | IQ2_S | 111.29 / 85.69 | IQ2_XS | IQ4_NL |
+  | IQ3_S | 113.80 / 88.20 | IQ2_S | IQ4_NL |
+  | IQ4_XS | 123.48 / 97.88 | IQ3_S | IQ4_NL |
+  | Q4_K_M | 141.72 / 116.12 | Q4_K | — |
+  | Q5_K_M | 164.37 / 138.77 | Q5_K | — |
+
+  The card's mixture column lists IQ3_XXS / IQ4_XS / Q6_K for `down`. The headers show IQ4_NL, consistent with the 640-wide fallback above.
+- *lmstudio-community* (https://huggingface.co/lmstudio-community/Qwen3.8-Flash-Next-GGUF): Q4_K_M 119.15 GB (Q4_K experts, Q8_0/Q5_0 down, Q5_0 engram), Q6_K 167.64, Q8_0 188.22.
+- **No official Qwen GGUF.** Qwen ships only BF16 and FP8 (https://huggingface.co/api/models?author=Qwen&sort=createdAt&direction=-1).
+- Many derivative GGUFs exist (abliterated, REAP-pruned, "Strata"/"Basalt" mixes; https://huggingface.co/api/models?search=Qwen3.8-Flash-Next). I did not audit them.
+
+**Quality per quant.** Each vendor uses a different method, so the numbers below are not comparable across vendors.
+
+- Unsloth KLD vs BF16 (mean KLD / top-1 %; https://unsloth.ai/docs/models/qwen3.8-next):
+
+  | quant | mean KLD | top-1 % |
+  |---|---|---|
+  | UD-IQ1_S | 0.396 | 77.3 |
+  | UD-IQ1_M | 0.315 | 79.7 |
+  | UD-Q2_K_XL | 0.225 | 82.7 |
+  | UD-IQ3_XXS | 0.165 | 85.4 |
+  | UD-Q3_K_XL | 0.107 | 88.3 |
+  | UD-IQ4_XS | 0.084 | 89.6 |
+  | UD-Q4_K_XL | 0.047 | 92.3 |
+  | UD-Q5_K_XL | 0.030 | 93.7 |
+  | UD-Q6_K_XL | 0.027 | 94.1 |
+  | Q8_0 | 0.027 | 94.1 |
+
+  UD-Q2_0 and UD-IQ2_XS are not listed. The sizes in that table (e.g. IQ1_S 72.5 GB) do not match the current files (66.38), so the build they measured is **[unverified]**.
+- AesSedai PPL / KLD (https://huggingface.co/AesSedai/Qwen3.8-Flash-Next-GGUF):
+
+  | quant | PPL | KLD |
+  |---|---|---|
+  | Q5_K_M | 4.597 | 0.0202 |
+  | Q4_K_M | 4.614 | 0.0342 |
+  | IQ4_XS | 4.739 | 0.0762 |
+  | IQ3_S | 4.864 | 0.1604 |
+  | IQ2_S | 5.044 | 0.2054 |
+
+  With the Q4_0 engram, KLD rises by about 0.006-0.011.
+- ISTA task scores (AIME25 / GPQA-D / LCB v6 / task average; BF16 = 100 / 91.92 / 87.43 / 93.12):
+
+  | quant | AIME25 | GPQA-D | LCB v6 | task avg |
+  |---|---|---|---|---|
+  | Q2_0 | 96.67 | 89.39 | 81.14 | 89.07 |
+  | IQ2_XS | 96.67 | 87.37 | 83.43 | 89.16 |
+  | IQ3_XXS | 100.00 | 91.41 | 86.29 | **92.57** |
+  | IQ3_S | 100.00 | 92.93 | 86.86 | 93.26 |
+
+  These are the vendor's own figures. ISTA publishes no KLD.
+- No PPL or KLD from bartowski.
+
+**What fits about 50 GB.**
+
+- **No Flash-Next quant fits in RAM together with its engram.** The smallest, UD-IQ1_S, is 66.4 GB.
+- The workable layout is: core experts in RAM, non-expert tensors (4.1-4.7 GB) on the 8 GB GPU, and the 28.8 GB engram left mmapped on NVMe. ISTA's card recommends exactly this ("can stay memory-mapped on disk"; llama.cpp `-lm mmap --lazy-mode on`), and so do Unsloth's docs (https://unsloth.ai/docs/models/qwen3.8-next).
+- Each token gathers one 90-byte IQ4_NL row from each of the 16 PLE heads **[derived from the hparams]**.
+- **Best fit: ISTA GSQ-RCO IQ3_XXS.**
+  - 47.04 GB core, of which **42.91 GB experts in RAM**, about 7 GB under the fence for the page cache.
+  - 99.4% of BF16's task average on the vendor's own evals.
+  - It needs the widest set of new types.
+- **Cheapest to bring up: Unsloth UD-IQ2_XS.**
+  - 47.03 GB core, experts 42.28 GB.
+  - Its only new matmul type for eomoe is **IQ2_S**, plus Q5_0 on one tensor and an IQ4_XS row dequant for token_embd.
+  - No published KLD, but it sits between UD-Q2_0 and UD-Q2_K_XL (KLD 0.225).
+- UD-Q2_K_XL (experts 46.03 GB) is borderline. UD-IQ3_XXS (experts 50.29 GB) does not fit.
+- Expect roughly UD-Q2_K_XL-class quality at this size: KLD around 0.2, top-1 around 83%. That is a large step down from the near-lossless Q4 builds of Qwen4-35B-A3B **[inference from the tables above]**.
+
+### U2. Open-weight releases 2026-11-29 to 2026-12-05 relevant to 8 GB + 64 GB
+
+| Model (date) | Size / arch | llama.cpp | GGUF / fit | Verdict |
+|---|---|---|---|---|
+| **Qwen4-35B-A3B** (12-03) + FP8 | `qwen4exp` (above) | #33626, merged 12-03 | Unsloth UD-Q4_K_XL 36.24 GB, Q8_0 59.99 (https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF). Also ggml-org and bartowski | **Already in eomoe v0.6.0** |
+| Other Qwen4 sizes | **None released.** The Qwen org's newest repos are Qwen4-35B-A3B and its FP8 (https://huggingface.co/api/models?author=Qwen&sort=createdAt&direction=-1) | — | — | Watch |
+| **Flint 1.1** (RecursiveSI, 12-02) | 39.8B / ~2.5B active (https://huggingface.co/RecursiveSI/flint-v1.1). Arch below | `flint`, mainline since #30928 (2026-10-21) for Flint 1.0; same `FlintForCausalLM` (https://github.com/ggml-org/llama.cpp/pull/30928) | Unsloth: UD-IQ1_M 11.40, UD-IQ2_XXS 11.90, UD-Q2_K_XL 13.61, UD-IQ3_XXS 14.58, UD-Q3_K_XL 18.54, **UD-Q4_K_XL 25.11**, UD-Q5_K_XL 29.97, UD-Q6_K_XL 36.37, **Q8_0 42.35** GB (https://huggingface.co/unsloth/flint-v1.1-GGUF). Q4_K_XL is Q4_K gate/up, Q5_K down, Q8_0 attention and shared expert. UD-IQ3_XXS is IQ2_S gate/up, IQ3_XXS down, Q6_K elsewhere | **Vendor claims:** TB 2.1 **64.5** (Terminus 2), SWE-bench Verified **76.6** (mini-swe-agent), Apache-2.0 (same card). If those hold, it beats everything in section 2 that fits. No independent eval found **[unverified]**. Even Q8_0 fits in RAM |
+| MiniCPM5-15B-A2.5B (openbmb; weights 11-18) | `minicpm5_moe` | Support merged **11-29**, #32644 (https://github.com/ggml-org/llama.cpp/pull/32644) | small (official GGUF, https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) | Low: below eomoe's current class |
+| MedGemma 2 26B-A4B (google, 12-01) | `Gemma4ForConditionalGeneration` → `gemma4` (https://huggingface.co/google/medgemma-2-26B-A4B-it) | mainline (`gemma4`) | UD-Q4_K_XL 17.01 GB (https://huggingface.co/unsloth/medgemma-2-26B-A4B-it-GGUF) | Skip: a medical fine-tune of Gemma 4 |
+| Molmo3-8B (allenai, 12-02) | Qwen3-8B + SigLIP2 VLM, `molmo3` (https://huggingface.co/allenai/Molmo3-8B) | No llama.cpp arch or PR found | — | Skip |
+| Ergo (Amazon-FMR; weights 11-23) | `ergo`, ~1.1T params (safetensors total of the derivative https://huggingface.co/OpenUncensored/Ergo-Uncensored) | #33485, merged **12-02** (https://github.com/ggml-org/llama.cpp/pull/33485) | does not fit | Skip |
+| flung-8b (black-forest-labs, 12-04) | flow / diffusion LM, custom `FlungModel`, CC-BY-NC (https://huggingface.co/black-forest-labs/flung-8b) | none | — | Skip |
+| Verre-26B-A3B-Preview (moeru-ai, 11-29) | fine-tune of thinkingmachines/Inkling-2-Mini (base 11-17), `inkling2` (https://huggingface.co/moeru-ai/Verre-26B-A3B-Preview-1129) | `inkling2` mainline | — | Skip: a community fine-tune |
+| WebBrain-RingLoop-16B-A1.4B (11-29) | `LoopedBailingMoeV2ForCausalLM` (https://huggingface.co/webbrain-one/WebBrain-RingLoop-16B-A1.4B) | Not in the llama.cpp converter map at `db7654f` | own GGUF **[unverified whether it loads]** | Skip |
+
+**Flint 1.1 arch** (from config.json and the Unsloth GGUF header):
+
+- 49 layers, hidden 2048, 32 Q / 4 KV heads × 128, with QK-norm.
+- SWA, window 513, in a 3:1 pattern; the full-attention layers are also the **NoPE** layers (`rope_pattern`).
+- **Attention sinks** (`attn_sinks`, `softmax_type: learnable`).
+- First 2 layers dense (FFN 6144). Then 256 experts, top-6, sigmoid router with normalised weights, shared expert 1024.
+- Vocab 150,144, ctx 262K.
+
+eomoe's gpt-oss path already does per-head sinks plus standard SWA (`src/gptoss.rs:194-205`).
+
+### U3. Ranked: what eomoe should support next (revised)
+
+| # | Model | Why | New engine work | New quant kernels | Effort |
+|---|---|---|---|---|---|
+| 1 | **Flint 1.1 40B-A2.5B** (`flint`) | Best vendor coding claims of anything that fits (TB 2.1 64.5, SWE-V 76.6) at 2.5B active, so fast decode on the CPU-expert path. Even Q8_0 (42.35 GB) fits. Apache-2.0. Mainline llama.cpp oracle exists. **Gate on an independent agentic run first** (vendor numbers only) | SWA 3:1 with NoPE full layers (reuse gpt-oss sinks + window). Sigmoid router plus normalisation. Shared expert. 2 leading dense layers. New tokenizer and template | None for Q8_0. **Q5_K** (parsed but `unimplemented!` in `src/quant.rs:143`) for UD-Q4_K_XL `down_exps`. IQ2_S / IQ3_XXS for UD-IQ3_XXS | **S-M** |
+| 2 | **Qwen3.8-Flash-Next 125B-A6B** (`qwen4exp`) | Strongest model that runs at all. Downgraded from XL: it is the arch eomoe already serves | Generalise dims (2560 hidden, 24 heads, 48 V heads, PLE head 160, 512 experts top-10, hc rank 320). Accept unmerged `hc_*_down`/`inject`, `attn_qkv`/`attn_gate`, `ssm_alpha`/`ssm_beta` with mixed types. Keep the 28.8 GB engram mmapped and unprefetched outside the 50G fence's resident budget. MTP GGUF as for Qwen4-35B | Minimum (UD-IQ2_XS): **IQ2_S** matvec + int8 GEMM, Q5_0, IQ4_XS row dequant. For ISTA IQ3_XXS add **IQ2_XS, IQ3_XXS, IQ3_S, IQ4_XS** matmul and Q5_K. IQ1_S / IQ1_M only for bartowski IQ1 or ISTA IQ2_XS | **M-L** |
+| 3 | Nemotron 3.5 Bolt, Qwen3.8-27B, Qwen3-Coder-Next | Unchanged from section 4 | — | Q3_K, IQ3_XXS, NVFP4 as before | — |
+| — | Skip | MiniCPM5-15B-A2.5B, MedGemma 2, Molmo3, Ergo, flung-8b, Inkling-2 fine-tunes, RingLoop | — | — | — |
+
+**Kernel priority across rows 1-2:** IQ2_S, then IQ3_XXS, then Q5_K, then IQ3_S and IQ2_XS, then IQ4_XS. That order unlocks Flint's low-bit builds and every Flash-Next build at about 50 GB. Q5_0 and Q5_1 are cheap 32-block additions, and Flash-Next's 640-wide down projections need them.
