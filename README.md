@@ -13,7 +13,7 @@ Experts live in RAM. The ones in use are cached in VRAM, and misses are streamed
 | Model | eomoe | Best tuned llama.cpp | RustingStrata v1.4.2 |
 |---|---|---|---|
 | Qwen3.8-Flash-Next (125B-A6B qwen4exp, UD-IQ2_XS, 64 GB RAM, 7K-token prompt) | **568** / 21.5 | 363 / 21.2 (tie) | does not load (pre-tokenizer) |
-| Qwen4-35B-A3B (hyper-connections, n-gram engram, QSA sparse attention) | **1023 / 50.6** | 317 / 33.4 | does not load (pre-tokenizer) |
+| Qwen4-35B-A3B (hyper-connections, n-gram engram, QSA sparse attention) | **1085 / 50.5** | 317 / 33.4 | does not load (pre-tokenizer) |
 | Qwen3.6-35B-A3B | **1467 / 69.8** | 990 / 49.9 | 1308 / 62.7 |
 | Qwen3-Coder-30B-A3B | **1325 / 59.5** | 935 / 39.6 | loads, replies empty |
 | gpt-oss-20b | **1881 / 51.4** | 1804 / 44.7 | does not load |

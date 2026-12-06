@@ -2287,7 +2287,7 @@ Plan:
     - `attention_tc` and `attention_dec` take that mask (null means dense) beside the causal and window masks.
     - Result: 0/32 flips, prefill mean 0.2564, token-by-token decode 0.2546, both under the floor (0.2619), gated at 1.0x like the CPU gate. Mutation (dense): 0.2921, red. Prefill 3289 tokens in 10-12 s (~300 tok/s in the gate).
 - Bench (2026-12-05, tools/bench.py, 5214-token prompt so QSA is active, 2 loads x 5 runs):
-  - eomoe (q8_0 KV, `--mem 50G`): **1022.7 prefill (1080 warm) / 50.6 decode**.
+  - eomoe (q8_0 KV, `--mem 50G`): **1022.7 prefill (1080 warm) / 50.6 decode**. Rebench 2026-12-06 after the parallel engram gather: **1084.7 / 50.5**; the cold first run (518) no longer dips.
   - llama.cpp db7654f: `-ot exps=CPU,per_layer_token_embd=CPU` 294.5 / 31.3; `-ncmoe 36 -ot per_layer_token_embd=CPU` 316.7 / 33.4 (best).
   - RustingStrata v1.4.2: does not load ("unsupported pre-tokenizer 'qwen4'").
   - So eomoe is 3.2x the best llama.cpp prefill and 1.5x its decode.
@@ -2388,6 +2388,11 @@ Decode investigation (2026-12-06; experiments not kept):
 - Next-layer expert prediction for hyper-connection models (this layer's normed FFN input fed to layer li+1's router) has a top-5 recall of 82-84%, but decode doesn't move (21.0 vs 21.4 tok/s): its prefetch uploads read the same RAM the CPU experts need.
 - ADMIT (the share of misses uploaded instead of run on the CPU): 1/5 21.4, 2/5 22.1, 3/5 19.3 tok/s, all single runs, so within noise.
 - Both engines are bound by RAM bandwidth for the expert misses. What's left is launch overhead (CUDA graphs per layer segment) and the cache policy (hit rate ~63% of expert uses).
+
+## v0.7.0 (2026-12-06)
+
+- Qwen3.8-Flash-Next 125B-A6B (Phase 23): 568 / 21.5 vs tuned llama.cpp 363 / 21.2. Bolt mamba_scan32: 816 / 33.5. Qwen4 rebench: 1085 / 50.5.
+- Pre-release review: see the next section. gates62 green (43/43), clippy clean.
 
 ## Pre-release review for v0.7.0 (2026-12-06, two-axis since v0.6.0)
 
