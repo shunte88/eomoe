@@ -2462,4 +2462,6 @@ Bench (2 loads x 5 runs):
 
 The Flash-Next decode tie with llama.cpp is now a 1.14x win.
 
-Left: hc_up (k = 320, ~7 us/call over the floor, ~0.7 ms/step), the async `h` readback (~1-2 ms/step), then NVMe expert streaming.
+- **Async `h` readback** (copy the CPU experts' input with the last router logits into pinned memory): it removed the per-layer stream sync and pageable DtoH (4848 -> 101 calls), but cuEventSynchronize grew by the same ~130 ms. The host was waiting on the GPU either way, and decode was unchanged (24.1). Not kept.
+
+Left: hc_up (k = 320, ~7 us/call over the floor, ~0.7 ms/step), then NVMe expert streaming. Host-side trims don't pay on Flash-Next: the step is GPU segment + RAM-bound CPU experts.
