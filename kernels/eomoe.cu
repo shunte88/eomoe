@@ -804,6 +804,7 @@ extern "C" __global__ void mm_q6_k_t4(const uint8_t* w, unsigned long long rb, i
 
 // Q8_0 decode, few long rows (hc_down: 320 x 10240): one block per row, k split over the block
 // (a warp per row was 320 warps, under one wave: ~210 GB/s). Grid (n_rows), block 256.
+// One token only (T must be 1); x is read as float4, so it must be 16-byte aligned.
 extern "C" __global__ void mm_q8_0_wide(const uint8_t* w, unsigned long long rb, int k, const float* x, float* y, int n_rows, int T) {
     const uint8_t* row = w + (size_t)blockIdx.x * rb;
     float acc = 0.0f;

@@ -110,6 +110,10 @@ struct Job {
     forced: std::collections::VecDeque<u32>,
     /// Speculative steps and the drafts they verified / accepted (llama-server's draft acceptance).
     spec: [usize; 3],
+    /// Prompt-lookup drafts to try next: LOOKUP_DRAFTS at first, 1 after a rejected step, then
+    /// 2 * accepted + 1. An 8-token verify costs gpt-oss ~2.7 plain steps (each token routes to its
+    /// own experts), so full-length drafts that miss on prose cost 12% decode.
+    look: usize,
 }
 
 /// One KV sequence: the tokens it holds, and the request using it (if any).
@@ -195,7 +199,7 @@ impl<E: Engine> Batcher<E> {
             if (req.sink)(Event::Started { n_cached: n }) {
                 let rng = req.sampling.seed;
                 let n_think = req.sampling.think.as_ref().and_then(|t| t.open_now.then_some(0));
-                slot.job = Some(Job { req, order: self.tick, n_out: 0, pending: None, text: vec![], rng, n_think, forced: Default::default(), spec: [0; 3] });
+                slot.job = Some(Job { req, order: self.tick, n_out: 0, pending: None, text: vec![], rng, n_think, forced: Default::default(), spec: [0; 3], look: LOOKUP_DRAFTS });
             }
         }
     }
@@ -252,7 +256,8 @@ impl<E: Engine> Batcher<E> {
             self.engine.select(si);
             let mut d = self.engine.draft(t, SPEC_DRAFTS);
             if d.is_empty() && self.lookup > 0 && self.engine.verifies() {
-                d = lookup(&self.slots[si].cached, t, self.lookup);
+                let k = self.slots[si].job.as_ref().map_or(0, |j| j.look).min(self.lookup);
+                d = lookup(&self.slots[si].cached, t, k);
             }
             if !d.is_empty() && self.reserve(si, self.slots[si].cached.len() + 1 + d.len()) {
                 let toks = [vec![t], d].concat();
@@ -270,6 +275,7 @@ impl<E: Engine> Batcher<E> {
                 self.engine.accept(n);
                 if let Some(j) = self.slots[si].job.as_mut() {
                     j.spec = [j.spec[0] + 1, j.spec[1] + toks.len() - 1, j.spec[2] + n - 1];
+                    j.look = (2 * (n - 1) + 1).min(LOOKUP_DRAFTS);
                 }
                 return;
             }
@@ -563,10 +569,11 @@ mod tests {
         drafts: bool,
         spec_p: usize,
         verifies: usize,
+        vlens: Vec<usize>,
     }
 
     fn fake(n_seq: usize) -> Fake {
-        Fake { n_seq, cur: 0, n_past: vec![0; n_seq], computed: vec![vec![]; n_seq], batches: vec![], recurrent: false, ckpt: vec![vec![]; n_seq], drafts: false, spec_p: 0, verifies: 0 }
+        Fake { n_seq, cur: 0, n_past: vec![0; n_seq], computed: vec![vec![]; n_seq], batches: vec![], recurrent: false, ckpt: vec![vec![]; n_seq], drafts: false, spec_p: 0, verifies: 0, vlens: vec![] }
     }
 
     impl Engine for Fake {
@@ -620,6 +627,7 @@ mod tests {
         fn verify(&mut self, t: &[u32]) -> Vec<f32> {
             self.spec_p = self.n_past[self.cur];
             self.verifies += 1;
+            self.vlens.push(t.len());
             self.forward(t)
         }
         fn accept(&mut self, n: usize) {
@@ -800,6 +808,17 @@ mod tests {
         // 3 sampled, verify [3 4 5 6] keeps all four; 7 completes the request.
         assert_eq!(b.engine.verifies, 1);
         assert_eq!(b.engine.computed[0], vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn rejected_lookup_drafts_shrink_the_next_draft() {
+        // 3 follows 0 1 2: the latest earlier 0 1 2 3 drafts 0 0 (fake says 4), then 1 2 3 4
+        // would draft 0 0 too, but after a rejected step only one draft is verified.
+        let mut b = Batcher::new(fake(1), vec![]);
+        b.lookup = 2;
+        let got = run_all(&mut b, vec![req(&[1, 2, 3, 4, 0, 0, 1, 2, 3, 0, 0, 1, 2], 3)]);
+        assert_eq!(got[0].0, vec![3, 4, 5]);
+        assert_eq!(b.engine.vlens, vec![3, 2]);
     }
 
     #[test]

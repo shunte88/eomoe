@@ -1339,6 +1339,7 @@ impl GpuModel {
         }
         // Q8_0 decode under one wave of warps (hc_down: 320 rows): a block per row.
         if m.ty == GgmlType::Q8_0 && ntok == 1 && m.n_rows < 1024 {
+            debug_assert_eq!(x % 16, 0, "mm_q8_0_wide reads x as float4");
             return launch!(self, self.k.mm_q8_0_wide, (m.n_rows as u32, 1, 1), 256, [p, rb, k, x, y, n, ti]);
         }
         let (f, gx, gy) = match (m.ty, ntok) {
@@ -2469,27 +2470,34 @@ fn meta_bytes(t: usize, b: usize, kk: usize, n_expert: usize, half: usize) -> us
 }
 
 /// RAM kept free beside the pinned experts: anon allocations, plus page cache for the
-/// unpinned experts and mmapped tables. ponytail: fixed; the server's --cache-ram is not counted.
+/// unpinned experts and mmapped tables. ponytail: fixed, and the server's --cache-ram is not
+/// counted; derive it from --cache-ram and the KV/staging sizes if a tight fence OOMs.
 const PIN_HEADROOM: usize = 4 << 30;
 
-/// Bytes of experts to pin: all of them when they fit beside PIN_HEADROOM, else half of what
-/// does. Unpinned layers are read from the mmap; the page cache keeps each layer's hot experts,
-/// pinning keeps whole layers, so splitting the RAM beats pinning it all: cold-cache Flash-Next
-/// at a 30G fence decodes 16.4 tok/s pinning half, 13.4 pinning all, 15.3 pinning none.
+/// Below this, pinning is not worth its setup time: all experts use pageable copies.
+const MIN_PIN: usize = 1 << 30;
+
+/// Bytes of experts to pin: all of them when they fit beside PIN_HEADROOM (or when free RAM
+/// is unknown: pinning steps down on failure), else half of what fits. Unpinned layers are
+/// read from the mmap; the page cache keeps each layer's hot experts, pinning keeps whole
+/// layers, so splitting the RAM beats either: cold-cache Flash-Next at a 30G fence decodes
+/// 17.7 tok/s pinning half, 13.4 pinning all, 15.3 pinning none (STATUS 2026-12-08).
 fn pin_budget(total: usize, free: Option<usize>) -> usize {
     let fits = |f: usize| f.saturating_sub(PIN_HEADROOM);
     free.map_or(total, |f| if total <= fits(f) { total } else { fits(f) / 2 })
 }
 
-/// RAM this process may still lock: MemAvailable, capped by its cgroup v2 memory.max
-/// (the tightest ancestor) less the cgroup's anon use (page cache is reclaimable).
+/// RAM this process may still lock: MemAvailable, capped by each cgroup v2 ancestor's
+/// memory.max less this scope's anon use (page cache is reclaimable). ponytail: siblings
+/// under a limited ancestor are not counted, so this can overestimate; a failed pin steps
+/// down. Read memory.current per level if that bites.
 fn host_ram_free() -> Option<usize> {
-    let kb = |f: &str, key: &str| std::fs::read_to_string(f).ok()?.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse::<usize>().ok());
-    let mut free = kb("/proc/meminfo", "MemAvailable:")? << 10;
+    let field = |f: &std::path::Path, key: &str| std::fs::read_to_string(f).ok()?.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse::<usize>().ok());
+    let mut free = field("/proc/meminfo".as_ref(), "MemAvailable:")? << 10; // kB
     let cg = std::fs::read_to_string("/proc/self/cgroup").ok();
     if let Some(path) = cg.as_deref().and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::"))) {
         let mut dir = std::path::PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/'));
-        let anon = kb(dir.join("memory.stat").to_str()?, "anon ").unwrap_or(0);
+        let anon = field(&dir.join("memory.stat"), "anon ").unwrap_or(0); // bytes
         loop {
             if let Some(max) = std::fs::read_to_string(dir.join("memory.max")).ok().and_then(|m| m.trim().parse::<usize>().ok()) {
                 free = free.min(max.saturating_sub(anon));
@@ -2506,29 +2514,38 @@ fn host_ram_free() -> Option<usize> {
 /// (pageable fallback) if pinning fails.
 fn pin_experts(ctx: &Arc<CudaContext>, w: &Weights, total: usize, budget: usize) -> Option<HostExperts> {
     let t0 = std::time::Instant::now();
-    if budget < 1 << 30 {
+    if budget < MIN_PIN {
         log::warn!("gpu: {} MiB of RAM to pin experts, using pageable copies", budget >> 20);
         return None;
     }
+    let lbytes = |l| w.expert(l, 0).iter().map(|b| b.len()).sum::<usize>() * w.hp.n_expert;
+    // Whole layers that fit in `want`, and the bytes they take.
+    let pack = |want: usize| {
+        let (mut base, mut off) = (vec![], 0);
+        for l in &w.layers {
+            let fits = off + lbytes(l) <= want;
+            base.push(fits.then_some(off));
+            off += if fits { lbytes(l) } else { 0 };
+        }
+        (base, off)
+    };
     let mut want = budget;
-    let mut buf = loop {
-        match unsafe { ctx.alloc_pinned_with_flags::<u8>(want, 0) } {
-            Ok(b) => break b,
+    let (mut buf, base, off) = loop {
+        let (base, off) = pack(want);
+        if off == 0 {
+            log::warn!("gpu: no expert layer fits in {} MiB, using pageable copies", want >> 20);
+            return None;
+        }
+        match unsafe { ctx.alloc_pinned_with_flags::<u8>(off, 0) } {
+            Ok(b) => break (b, base, off),
             // Step down by a quarter (Windows caps page-locked memory well below free RAM).
-            Err(e) if want * 3 / 4 < 1 << 30 => {
-                log::warn!("gpu: pinning {} MiB of experts failed ({e:?}), using pageable copies", want >> 20);
+            Err(e) if want * 3 / 4 < MIN_PIN => {
+                log::warn!("gpu: pinning {} MiB of experts failed ({e:?}), using pageable copies", off >> 20);
                 return None;
             }
             Err(_) => want = want * 3 / 4,
         }
     };
-    let lbytes = |l| w.expert(l, 0).iter().map(|b| b.len()).sum::<usize>() * w.hp.n_expert;
-    let (mut base, mut off) = (vec![], 0);
-    for l in &w.layers {
-        let fits = off + lbytes(l) <= want;
-        base.push(fits.then_some(off));
-        off += if fits { lbytes(l) } else { 0 };
-    }
     let dst = buf.as_mut_slice().expect("pinned");
     let mut chunks = vec![];
     let mut rest = &mut dst[..];
@@ -2763,16 +2780,16 @@ impl Engine for GpuModel {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn pin_budget_pins_all_or_half_of_free() {
         const G: usize = 1 << 30;
-        assert_eq!(super::pin_budget(40 * G, None), 40 * G); // unknown RAM: try all (steps down on failure)
-        assert_eq!(super::pin_budget(40 * G, Some(50 * G)), 40 * G);
-        assert_eq!(super::pin_budget(40 * G, Some(30 * G)), 13 * G); // Flash-Next under a 30G fence: half of 26G
-        assert_eq!(super::pin_budget(40 * G, Some(2 * G)), 0);
+        assert_eq!(pin_budget(40 * G, None), 40 * G); // unknown RAM: try all (steps down on failure)
+        assert_eq!(pin_budget(40 * G, Some(50 * G)), 40 * G);
+        assert_eq!(pin_budget(40 * G, Some(30 * G)), 13 * G); // Flash-Next under a 30G fence: half of 26G
+        assert_eq!(pin_budget(40 * G, Some(2 * G)), 0);
     }
-
-    use super::*;
 
     /// gemma4's ring: window 1024, 7 pages of 256.
     #[test]

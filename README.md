@@ -8,7 +8,7 @@ A single-binary Rust server that runs mixture-of-experts and hybrid models (Q4_K
 
 NVIDIA GPUs only (CUDA, sm_80 and newer); there is no AMD, Vulkan or ROCm backend. Hardware, coding ability and long-session questions: [docs/faq.md](docs/faq.md).
 
-Experts live in RAM. The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 20 of the 22 numbers:
+Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 20 of the 22 numbers:
 
 | Model | eomoe | Best tuned llama.cpp | RustingStrata v1.4.2 |
 |---|---|---|---|
@@ -135,6 +135,7 @@ Open `/` in a browser for a minimal chat page. It streams `/v1/chat/completions`
 
 Main techniques:
 - **Expert cache:** experts are cached per layer group in VRAM. Uploads come from pinned RAM on a copy stream that overlaps compute.
+- **NVMe tier:** when the experts don't fit in RAM (or under a cgroup memory limit), half of the free RAM is pinned, in whole layers, and the other layers are read from the mmap: the page cache keeps their hot experts, the rest come from disk. Flash-Next (40 GB of experts) decodes at 17.8 tok/s in a 30 GB limit and 12.2 in 20 GB, instead of failing to start.
 - **Decode prefetch:** during decode, each layer runs the next layer's router on its own output to predict that layer's experts (84% recall) and prefetches them.
 - **Prefill matrix multiplies:** tensor-core GEMM working directly on the Q4_K/Q6_K integers (MMQ-style), with exact weights and ~f32 activations.
 - **Attention:** tensor-core FlashAttention-2 for prefill; split-K attention for long-context decode.
