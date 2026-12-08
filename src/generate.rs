@@ -68,23 +68,24 @@ pub struct Request {
 
 /// Draft tokens per speculative step (llama.cpp's draft-mtp default n_max).
 const SPEC_DRAFTS: usize = 3;
-/// Prompt-lookup drafts per step: a code rewrite (2443 tokens on Coder-30B) decodes 37.4 -> 66.0
+/// Prompt-lookup drafts per step: a code rewrite (2433 tokens on Coder-30B) decodes 37.4 -> 66.0
 /// tok/s, prose (few 4-gram repeats) is unchanged; both byte-identical to lookup off.
 pub const LOOKUP_DRAFTS: usize = 7;
-/// Tokens that must repeat (the last LOOKUP_N - 1 plus the new one) before drafting; at 3,
-/// prose drafts were mostly rejected and decode fell 7%.
-const LOOKUP_N: usize = 4;
+/// Tokens that must repeat (the last LOOKUP_N - 1 plus the new one) before drafting. At 4, prose
+/// matched by chance: Bonsai (each verify ~4 plain steps) decoded 21.1 tok/s vs 27.5 with lookup
+/// off; at 8 prose rarely drafts (27.5) and a Coder-30B rewrite keeps 95% of drafts (72 -> 90).
+const LOOKUP_N: usize = 8;
 
 /// Prompt-lookup drafts (llama.cpp's ngram-simple): with `hist` then `t` as the sequence so far,
-/// up to `k` tokens that followed the latest earlier occurrence of its last LOOKUP_N tokens.
+/// up to `k` tokens that followed the latest earlier occurrence of its last `n` tokens.
 /// Agents' edits and rewrites repeat their prompt, so these verify several tokens a step.
-fn lookup(hist: &[u32], t: u32, k: usize) -> Vec<u32> {
-    let Some(head) = hist.len().checked_sub(LOOKUP_N - 1) else { return vec![] };
+fn lookup(hist: &[u32], t: u32, n: usize, k: usize) -> Vec<u32> {
+    let Some(head) = hist.len().checked_sub(n - 1) else { return vec![] };
     let key = &hist[head..];
     // Occurrence i: hist[i..i + n] == key + [t], with at least one token after it.
-    (0..hist.len().saturating_sub(LOOKUP_N)).rev()
-        .find(|&i| hist[i..i + LOOKUP_N - 1] == *key && hist[i + LOOKUP_N - 1] == t)
-        .map_or(vec![], |i| hist[i + LOOKUP_N..].iter().take(k).copied().collect())
+    (0..hist.len().saturating_sub(n)).rev()
+        .find(|&i| hist[i..i + n - 1] == *key && hist[i + n - 1] == t)
+        .map_or(vec![], |i| hist[i + n..].iter().take(k).copied().collect())
 }
 
 /// Prefill chunk while other streams are decoding, so they keep getting tokens.
@@ -145,6 +146,8 @@ pub struct Batcher<E: Engine> {
     /// Prompt-lookup drafts per speculative step where the engine has no drafter of its own
     /// (and `verifies`); 0: off.
     pub lookup: usize,
+    /// Tokens that must repeat before a lookup draft (LOOKUP_N; tests use 4).
+    lookup_n: usize,
 }
 
 /// A displaced sequence's KV, kept in host RAM until a prompt that shares its prefix returns.
@@ -156,7 +159,7 @@ struct Snap {
 impl<E: Engine> Batcher<E> {
     pub fn new(engine: E, eog: Vec<u32>) -> Self {
         let slots = (0..engine.n_seq()).map(|_| Slot::default()).collect();
-        Self { engine, eog, slots, queue: Default::default(), tick: 0, ram_cache: 0, token_bytes: vec![], snaps: Default::default(), lookup: 0 }
+        Self { engine, eog, slots, queue: Default::default(), tick: 0, ram_cache: 0, token_bytes: vec![], snaps: Default::default(), lookup: 0, lookup_n: LOOKUP_N }
     }
 
     pub fn submit(&mut self, r: Request) {
@@ -257,7 +260,7 @@ impl<E: Engine> Batcher<E> {
             let mut d = self.engine.draft(t, SPEC_DRAFTS);
             if d.is_empty() && self.lookup > 0 && self.engine.verifies() {
                 let k = self.slots[si].job.as_ref().map_or(0, |j| j.look).min(self.lookup);
-                d = lookup(&self.slots[si].cached, t, k);
+                d = lookup(&self.slots[si].cached, t, self.lookup_n, k);
             }
             if !d.is_empty() && self.reserve(si, self.slots[si].cached.len() + 1 + d.len()) {
                 let toks = [vec![t], d].concat();
@@ -790,12 +793,12 @@ mod tests {
     #[test]
     fn lookup_drafts_what_followed_the_last_match() {
         // ... 4 5 6 7 | 4 5 6 then t = 7: the latest earlier "4 5 6 7" is followed by 9 1 4.
-        assert_eq!(lookup(&[4, 5, 6, 7, 2, 4, 5, 6, 7, 9, 1, 4, 5, 6], 7, 3), vec![9, 1, 4]);
-        assert_eq!(lookup(&[4, 5, 6, 7, 9, 4, 5, 6], 7, 2), vec![9, 4]);
-        assert!(lookup(&[4, 5, 6, 7, 9, 4, 5, 6], 8, 3).is_empty(), "no match");
-        assert!(lookup(&[3, 5, 6, 7, 9, 4, 5, 6], 7, 3).is_empty(), "only three tokens repeat");
-        assert!(lookup(&[4, 5, 6], 7, 3).is_empty(), "nothing after the only occurrence");
-        assert!(lookup(&[], 7, 3).is_empty());
+        assert_eq!(lookup(&[4, 5, 6, 7, 2, 4, 5, 6, 7, 9, 1, 4, 5, 6], 7, 4, 3), vec![9, 1, 4]);
+        assert_eq!(lookup(&[4, 5, 6, 7, 9, 4, 5, 6], 7, 4, 2), vec![9, 4]);
+        assert!(lookup(&[4, 5, 6, 7, 9, 4, 5, 6], 8, 4, 3).is_empty(), "no match");
+        assert!(lookup(&[3, 5, 6, 7, 9, 4, 5, 6], 7, 4, 3).is_empty(), "only three tokens repeat");
+        assert!(lookup(&[4, 5, 6], 7, 4, 3).is_empty(), "nothing after the only occurrence");
+        assert!(lookup(&[], 7, 4, 3).is_empty());
     }
 
     #[test]
@@ -803,6 +806,7 @@ mod tests {
         // The fake continues x -> x + 1 (mod 8): the prompt's own 0..7 run predicts the output.
         let mut b = Batcher::new(fake(1), vec![]);
         b.lookup = 3;
+        b.lookup_n = 4;
         let got = run_all(&mut b, vec![req(&[0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2], 5)]);
         assert_eq!(got[0].0, vec![3, 4, 5, 6, 7]);
         // 3 sampled, verify [3 4 5 6] keeps all four; 7 completes the request.
@@ -816,6 +820,7 @@ mod tests {
         // would draft 0 0 too, but after a rejected step only one draft is verified.
         let mut b = Batcher::new(fake(1), vec![]);
         b.lookup = 2;
+        b.lookup_n = 4;
         let got = run_all(&mut b, vec![req(&[1, 2, 3, 4, 0, 0, 1, 2, 3, 0, 0, 1, 2], 3)]);
         assert_eq!(got[0].0, vec![3, 4, 5]);
         assert_eq!(b.engine.vlens, vec![3, 2]);

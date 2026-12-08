@@ -24,7 +24,7 @@ Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones i
 | Ternary-Bonsai-2.5-27B (dense, Q2_0) | **811 / 23.6** | 793 / 23.3 | not tested |
 | Qwen3.8-27B (dense, MTP drafts on both) | **371** / 6.2 | 306 / **7.3** | not tested |
 
-Models without an MTP head draft from the conversation itself (prompt lookup, as llama.cpp's n-gram drafts): when the last four tokens appeared earlier, the seven after them are verified in one step. Code rewrites decode up to 1.8x faster (Coder-30B 37 → 66 tok/s), with output identical to plain decoding; prose is unchanged. Drafting runs while one reply is being written; with several at once each decodes plainly.
+Models without an MTP head draft from the conversation itself (prompt lookup, as llama.cpp's n-gram drafts): when the last eight tokens appeared earlier, the tokens after them are verified in one step (seven at first, fewer after a miss). Code rewrites decode 2x faster (Coder-30B 45 → 90 tok/s, 95% of drafts kept), with the same output as plain decoding up to batched-numerics near-ties (gated: top-5 logprobs within 0.01); prose rarely drafts, so it runs at plain speed. Drafting runs while one reply is being written; with several at once each decodes plainly.
 
 The KV cache is q8_0 by default (`--kv-type`): half the VRAM of f16, within 1.2x of the f16 oracle floor on every gated model, and the freed VRAM goes to the expert cache (Coder-30B at 32K: 54 → 65 tok/s decode, same output). It also makes 64K context fit on Coder-30B, where f16 runs out of VRAM. `q4_0` is lossier and opt-in.
 
