@@ -2509,3 +2509,35 @@ What's left on this tier: reads arrive at only ~0.8 GB/s effective (the drive do
 - **Bench** (`tools/bench.py`, 8K ctx, 16000 chars (21000 Flash-Next), 2 loads x 3 runs; script ~/hb-logs/scripts/benchall.sh, Bonsai and Qwen3.8 `--parallel 1 --cache-mib 4300`): Flash-Next 570/23.7, Qwen4 1088/51.5, Qwen3.6 1539/70.1, Coder-30B 1455/64.4, gpt-oss 2291/48.9, GLM 1093/34.8, Coder-Next 1046/43.1, Bolt 812/33.8, Flint 1423/49.9, Bonsai 796/27.4, Qwen3.8 374/6.7, gemma4 615/30.9. llama.cpp columns are the recorded tuned runs (build e6443bd).
 - **gemma4 vs llama.cpp (new, same day):** `-ot exps=CPU` 390.5/27.6, `-ncmoe 24` 460.9/32.6, **`-ncmoe 20` 536.6/36.9** (best; 14, 17-19 fail to create the context in 8 GB). eomoe leads prefill 1.15x and trails decode 0.84x. Suspect: llama.cpp computes 20 layers' experts on the CPU from RAM (31 GB/s), eomoe streams misses over PCIe gen4 x8. Next speed target, with the shadow-copy expert cache.
 - Dashboard screenshots: assets/top-one.png, assets/top-busy.png (Coder-30B, `--parallel 4`, ~/hb-logs/scripts/tuishot.py).
+
+## gemma4: head-dim-512 attention kernels, 2-row Q4_0 matvec (2026-12-08)
+
+gemma4 trailed llama.cpp `-ncmoe 20` on decode (30.9 vs 36.9). Profiling (nsys plus temporary
+per-stage timers) showed the gap was GPU kernels, not the CPU/GPU expert split: a sweep of the
+miss admission ratio (0 to 1/1) moved decode by only 48 to 50 tok/s.
+
+1. The 5 global layers (head dim 512) fell back to the generic attention kernel: 52% of decode
+   GPU time. `attention_dec512*` (attention_dec_impl with dynamic shared memory): 30 -> 20
+   ms/token.
+2. Q4_0 decode matvecs ran at ~250 GB/s. `mm_q4_0` / `mm_q4_0_ids` now do 2 rows per warp with a
+   4x unrolled block loop (`rows_q4_0`): 25-31% faster per matvec, bit-identical (gemma4 gates
+   unchanged to 4 decimals). 20 -> 18 ms/token.
+3. Prefill: the generic kernel took 57% of prefill GPU time (78 ms per call). `attention_tc512*`:
+   attention_tc_impl with CH = 2, each block owns half the 512 output columns (o would not fit
+   the registers whole), Q read from global as f32 and split hi + lo every tile (KT 16, 25 KB
+   static shared, 254 registers, no spills). Plain f16 Q (held in shared memory) failed the long
+   gate (0.1934 vs floor 0.1902); hi + lo gives 0.1851 (generic kernel: 0.1855). The other 12 tc
+   kernels compile to identical SASS.
+
+Gates: gemma4 decode 0.2285 (floor 0.2366), long 0.1851 / 0.1970 (floors 0.1902 / 0.1997),
+prefill 0.2205, q8 KV 0.2187 / 0.2036 (floor 0.2282). Mutations: decode scores x1.05 in
+dec512 -> decode gate red (0.2534); one tc512 score x1.05 -> long gate red (0.2035).
+gates67 (after 1 + 2) and gates68 (after 3) green, 43/43.
+
+| gemma-4-26B-A4B Q4_0 | prefill | decode |
+|---|---|---|
+| eomoe v0.8.0 | 615 | 30.9 |
+| eomoe now | **1425** | **55.8** |
+| llama.cpp -ncmoe 20 (best tuned) | 537 | 36.9 |
+
+eomoe now leads 22 of 24 numbers. The one remaining loss is Qwen3.8-27B dense decode (6.7 vs 7.3).

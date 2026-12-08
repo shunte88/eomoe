@@ -2500,14 +2500,19 @@ __device__ __forceinline__ void ldsm2t(uint32_t* r, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
                  : "=r"(r[0]), "=r"(r[1]) : "r"((unsigned)__cvta_generic_to_shared(p)));
 }
-template <int HD, int KT, int KQ, bool LO>
+template <int HD, int KT, int KQ, bool LO, int CH = 1>
 __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc, const char* vc, const int* pt, float* out,
                                                   int nh, int nkv, int n_past, int T, float scale, float* part,
                                                   const float* sinks, int window, const uint8_t* sel, int selw) {
-    constexpr int NK = HD / 16, NO = HD / 8, NS = KT / 8;
+    // CH > 1 (HD 512): block x = hk * CH + ch owns output columns ch * HO.. (o would not fit the
+    // registers whole), and Q is read (f32, split hi + lo) from global each tile instead of
+    // held in registers. Plain f16 Q misses gemma4's long-prompt gate floor at HD 512.
+    constexpr int NK = HD / 16, HO = HD / CH, NO = HO / 8, NS = KT / 8;
+    constexpr bool QS = CH > 1;
+    static_assert(!QS || LO, "global Q is hi + lo");
     __shared__ __align__(16) __half sk[KT][HD + 8];
-    __shared__ __align__(16) __half sv[KT][HD + 8];
-    const int G = nh / nkv, QT = 64 / G, hk = blockIdx.x, t0 = blockIdx.y * QT;
+    __shared__ __align__(16) __half sv[KT][HO + 8];
+    const int G = nh / nkv, QT = 64 / G, hk = blockIdx.x / CH, cb = blockIdx.x % CH * HO, t0 = blockIdx.y * QT;
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, g = lane >> 2, tq = lane & 3;
     const int rr[2] = {16 * w + g, 16 * w + g + 8};
     int tr[2];
@@ -2519,9 +2524,9 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc
         sr[i] = sel ? sel + (size_t)t * selw : nullptr;
         qp[i] = q + ((size_t)t * nh + hk * G + rr[i] % G) * HD;
     }
-    uint32_t qh[NK][4], ql[LO ? NK : 1][4];
+    uint32_t qh[QS ? 1 : NK][4], ql[LO && !QS ? NK : 1][4];
 #pragma unroll
-    for (int kk = 0; kk < NK; kk++) {
+    for (int kk = 0; kk < (QS ? 0 : NK); kk++) {
         const int c = 16 * kk + 2 * tq;
         if constexpr (LO) {
             split_h2(qp[0][c], qp[0][c + 1], qh[kk][0], ql[kk][0]);
@@ -2550,16 +2555,38 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc
             const size_t rb = kv_slot(pt, min(p, pe - 1)) * kv_row_bytes<KQ>(nkv * HD);
             if constexpr (KQ == 16) {
                 cp16(&sk[j][8 * c], kc + rb + 2 * (hk * HD + 8 * c), p < pe ? 16 : 0);
-                cp16(&sv[j][8 * c], vc + rb + 2 * (hk * HD + 8 * c), p < pe ? 16 : 0);
+                if (8 * c < HO) cp16(&sv[j][8 * c], vc + rb + 2 * (hk * HD + cb + 8 * c), p < pe ? 16 : 0);
             } else {  // dequantized on the way in (zeros past pe, as cp16's zero fill)
                 const uint4 z = make_uint4(0, 0, 0, 0);
                 *(uint4*)&sk[j][8 * c] = p < pe ? kv_load8<KQ>(kc + rb, nkv * HD, hk * HD + 8 * c) : z;
-                *(uint4*)&sv[j][8 * c] = p < pe ? kv_load8<KQ>(vc + rb, nkv * HD, hk * HD + 8 * c) : z;
+                if (8 * c < HO) *(uint4*)&sv[j][8 * c] = p < pe ? kv_load8<KQ>(vc + rb, nkv * HD, hk * HD + cb + 8 * c) : z;
             }
         }
         cp_wait();
         __syncthreads();
         float sc[NS][4];
+        if constexpr (QS) {  // same per-score mma order as below: kk ascending, hi then lo
+#pragma unroll
+            for (int n = 0; n < NS; n++) sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+#pragma unroll 4
+            for (int kk = 0; kk < NK; kk++) {
+                const int c = 16 * kk + 2 * tq;
+                const float2 x0 = *(const float2*)(qp[0] + c), x1 = *(const float2*)(qp[1] + c);
+                const float2 x2 = *(const float2*)(qp[0] + c + 8), x3 = *(const float2*)(qp[1] + c + 8);
+                uint32_t ah[4], al[4];
+                split_h2(x0.x, x0.y, ah[0], al[0]);
+                split_h2(x1.x, x1.y, ah[1], al[1]);
+                split_h2(x2.x, x2.y, ah[2], al[2]);
+                split_h2(x3.x, x3.y, ah[3], al[3]);
+#pragma unroll
+                for (int n = 0; n < NS; n++) {
+                    const __half* kr = &sk[8 * n + g][c];
+                    const uint32_t b0 = *(const uint32_t*)kr, b1 = *(const uint32_t*)(kr + 8);
+                    mma16816(sc[n], ah, b0, b1);
+                    mma16816(sc[n], al, b0, b1);
+                }
+            }
+        } else
 #pragma unroll
         for (int n = 0; n < NS; n++) {
             sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
@@ -2632,11 +2659,11 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc
         if (gridDim.z > 1) {
             float* pp = part + ((size_t)blockIdx.z * T * nh + row) * (HD + 2);
             if (tq == 0) { pp[0] = m[i]; pp[1] = l[i]; }
-            for (int n = 0; n < NO; n++) { pp[2 + 8 * n + 2 * tq] = o[n][2 * i]; pp[3 + 8 * n + 2 * tq] = o[n][2 * i + 1]; }
+            for (int n = 0; n < NO; n++) { pp[2 + cb + 8 * n + 2 * tq] = o[n][2 * i]; pp[3 + cb + 8 * n + 2 * tq] = o[n][2 * i + 1]; }
             continue;
         }
         for (int n = 0; n < NO; n++)
-            *(float2*)(out + row * HD + 8 * n + 2 * tq) = make_float2(o[n][2 * i] / l[i], o[n][2 * i + 1] / l[i]);
+            *(float2*)(out + row * HD + cb + 8 * n + 2 * tq) = make_float2(o[n][2 * i] / l[i], o[n][2 * i + 1] / l[i]);
     }
 }
 #define ATT_TC(NAME, HD, KT, KQ, LO)                                                                                 \
@@ -2649,6 +2676,15 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc
 ATT_TC(attention_tc, 128, 64, 16, true) ATT_TC(attention_tc64, 64, 64, 16, true) ATT_TC(attention_tc256, 256, 32, 16, false)
 ATT_TC(attention_tc_q8, 128, 64, 8, true) ATT_TC(attention_tc64_q8, 64, 64, 8, true) ATT_TC(attention_tc256_q8, 256, 32, 8, false)
 ATT_TC(attention_tc_q4, 128, 64, 4, true) ATT_TC(attention_tc64_q4, 64, 64, 4, true) ATT_TC(attention_tc256_q4, 256, 32, 4, false)
+// HD 512 (gemma4 global layers): 2 column halves, K and half-V tiles of 16 (25 KB shared).
+#define ATT_TC512(NAME, KQ)                                                                                          \
+    extern "C" __global__ void __launch_bounds__(128) NAME(const float* q, const char* kc, const char* vc, const int* pt,  \
+                                                           float* out, int nh, int nkv, int n_past, int T, float scale,    \
+                                                           float* part, const float* sinks, int window,                    \
+                                                           const uint8_t* sel, int selw) {                                 \
+        attention_tc_impl<512, 16, KQ, true, 2>(q, kc, vc, pt, out, nh, nkv, n_past, T, scale, part, sinks, window, sel, selw); \
+    }
+ATT_TC512(attention_tc512, 16) ATT_TC512(attention_tc512_q8, 8) ATT_TC512(attention_tc512_q4, 4)
 ATT_TC(attention_tc256_hl, 256, 32, 16, true) ATT_TC(attention_tc256_hl_q8, 256, 32, 8, true) ATT_TC(attention_tc256_hl_q4, 256, 32, 4, true)
 #define ATT_GEN(NAME, KQ)                                                                                          \
     extern "C" __global__ void NAME(const float* q, const char* kc, const char* vc, const int* pt, float* out, int nh, \

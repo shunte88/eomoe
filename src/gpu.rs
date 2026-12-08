@@ -125,12 +125,12 @@ pub struct CacheStats {
     pub bytes: u64,
 }
 
-/// One KV format's attention kernels: generic, then decode and tensor-core by head dim 64/128/256
-/// (tc[3]: 256 with hi + lo Q, for hyper-connection models; kernels/eomoe.cu attention_tc_impl).
+/// One KV format's attention kernels: generic, then decode and tensor-core by head dim 64/128/256/512
+/// (tc[4]: 256 with hi + lo Q, for hyper-connection models; kernels/eomoe.cu attention_tc_impl).
 struct AttK {
     gen: CudaFunction,
     dec: [CudaFunction; 4],
-    tc: [CudaFunction; 4],
+    tc: [CudaFunction; 5],
 }
 
 /// attention_dec_impl's dynamic shared memory for head dim `hd`: q rows, padded K tile, V tile, scores.
@@ -148,7 +148,7 @@ impl AttK {
                 f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, att_dec_smem(512) as i32).map_err(|e| format!("attention_dec512 shared memory: {e}"))?;
                 f
             }],
-            tc: [g("attention_tc64")?, g("attention_tc")?, g("attention_tc256")?, g("attention_tc256_hl")?],
+            tc: [g("attention_tc64")?, g("attention_tc")?, g("attention_tc256")?, g("attention_tc512")?, g("attention_tc256_hl")?],
         })
     }
 }
@@ -2013,7 +2013,7 @@ impl GpuModel {
                   let small = tc <= 4 && gq <= 8;
                   // Tensor cores (prefill) and the dec kernels (decode), hd 64/128/256 with sinks
                   // and window.
-                  let tc_ok = !small && matches!(hd, 64 | 128 | 256) && gq <= 64;
+                  let tc_ok = !small && matches!(hd, 64 | 128 | 256 | 512) && gq <= 64;
                   let dec_ok = small && matches!(hd, 64 | 128 | 256 | 512) && gq <= 8;
                   assert!(selp == 0 || tc_ok || dec_ok, "QSA needs the tc / dec attention kernels");
                   if tc_ok || dec_ok {
@@ -2026,21 +2026,23 @@ impl GpuModel {
                         64 => 0,
                         128 => 1,
                         256 => 2,
-                        _ => 3, // 512: decode only (tc_ok excludes it)
+                        _ => 3,
                     };
-                    let tci = if hi == 2 && l.hc.is_some() { 3 } else { hi.min(2) };
+                    let tci = if hi == 2 && l.hc.is_some() { 4 } else { hi };
                     let (tcf, decf) = (&ak.tc[tci], &ak.dec[hi]);
                     // A block holds 8 (64) / gq whole tokens; leftover rows idle when gq doesn't divide.
                     let (f, gy, bs) = if small { (decf, tc.div_ceil(8 / gq), 256) }
                         else { (tcf, tc.div_ceil(64 / gq), 128) };
                     let smem = if small { att_dec_smem(hd) } else { 0 };
+                    // attention_tc512 splits the output columns over 2 blocks per KV head.
+                    let gx = if !small && hd == 512 { 2 * nkv } else { nkv };
                     // Fill the GPU: split positions until ~240 blocks (decode: every ATT_SPLIT).
-                    let want = if small { usize::MAX } else { (240 / (nkv * gy)).max(1) };
+                    let want = if small { usize::MAX } else { (240 / (gx * gy)).max(1) };
                     // A windowed block sees at most window + its 64 rows' positions.
                     let vis = if l.window > 0 { (pos + tc).min(l.window as usize + 64) } else { pos + tc };
                     let sk = vis.div_ceil(if small { ATT_SPLIT } else { 512 }).min(want).min(cap).max(1);
                     let (part, ski, sinks, win) = (s.gu, sk as i32, l.sinks, l.window);
-                    launch!(self, *f, (nkv as u32, gy as u32, sk as u32), bs, smem, [q, kc, vc, pt, attn, nhi, nkvi, pos0, ti, scale, part, sinks, win, selp, selw]);
+                    launch!(self, *f, (gx as u32, gy as u32, sk as u32), bs, smem, [q, kc, vc, pt, attn, nhi, nkvi, pos0, ti, scale, part, sinks, win, selp, selw]);
                     if sk > 1 {
                         let rows = (tc * nh) as i32;
                         launch!(self, self.k.attn_merge, ((tc * nh) as u32, 1, 1), hd as u32, [part, attn, rows, ski]);

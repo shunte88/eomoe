@@ -8,7 +8,7 @@ A single-binary Rust server that runs mixture-of-experts and hybrid models (Q4_K
 
 NVIDIA GPUs only (CUDA, sm_80 and newer); there is no AMD, Vulkan or ROCm backend. Hardware, coding ability and long-session questions: [docs/faq.md](docs/faq.md).
 
-Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 21 of the 24 numbers, ties one and trails on two (decode on dense Qwen3.8 and on gemma4):
+Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 22 of the 24 numbers, ties one and trails on one (decode on dense Qwen3.8):
 
 | Model | eomoe | Best tuned llama.cpp | RustingStrata v1.4.2 |
 |---|---|---|---|
@@ -23,7 +23,7 @@ Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones i
 | Recursive Flint 1.1 (40B-A2.5B, sliding window + sinks) | **1423 / 49.9** | 293 / 44.2 | not tested |
 | Ternary-Bonsai-2.5-27B (dense, Q2_0) | 796 / **27.4** | 793 (tie) / 23.3 | not tested |
 | Qwen3.8-27B (dense, MTP drafts on both) | **374** / 6.7 | 306 / **7.3** | not tested |
-| gemma-4-26B-A4B (Q4_0, dense MLP + 128 experts) | **615** / 30.9 | 537 / **36.9** | not tested |
+| gemma-4-26B-A4B (Q4_0, dense MLP + 128 experts) | **1425 / 55.8** | 537 / 36.9 | not tested |
 
 Models without an MTP head draft from the conversation itself (prompt lookup, as llama.cpp's n-gram drafts): when the last eight tokens appeared earlier, the tokens after them are verified in one step (seven at first, fewer after a miss). Code rewrites decode 2x faster (Coder-30B 45 → 90 tok/s, 95% of drafts kept), with the same output as plain decoding up to batched-numerics near-ties (gated: top-5 logprobs within 0.01); prose rarely drafts, so it runs at plain speed. Drafting runs while one reply is being written; with several at once each decodes plainly.
 
