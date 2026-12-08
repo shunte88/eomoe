@@ -68,8 +68,8 @@ pub struct Request {
 
 /// Draft tokens per speculative step (llama.cpp's draft-mtp default n_max).
 const SPEC_DRAFTS: usize = 3;
-/// Prompt-lookup drafts per step: a code rewrite (2433 tokens on Coder-30B) decodes 37.4 -> 66.0
-/// tok/s, prose (few 4-gram repeats) is unchanged; both byte-identical to lookup off.
+/// Most prompt-lookup drafts per step: a code rewrite (2433 tokens on Coder-30B) decodes 45 -> 90
+/// tok/s; prose rarely drafts (see LOOKUP_N).
 pub const LOOKUP_DRAFTS: usize = 7;
 /// Tokens that must repeat (the last LOOKUP_N - 1 plus the new one) before drafting. At 4, prose
 /// matched by chance: Bonsai (each verify ~4 plain steps) decoded 21.1 tok/s vs 27.5 with lookup

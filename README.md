@@ -8,21 +8,22 @@ A single-binary Rust server that runs mixture-of-experts and hybrid models (Q4_K
 
 NVIDIA GPUs only (CUDA, sm_80 and newer); there is no AMD, Vulkan or ROCm backend. Hardware, coding ability and long-session questions: [docs/faq.md](docs/faq.md).
 
-Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 20 of the 22 numbers:
+Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 21 of the 24 numbers, ties one and trails on two (decode on dense Qwen3.8 and on gemma4):
 
 | Model | eomoe | Best tuned llama.cpp | RustingStrata v1.4.2 |
 |---|---|---|---|
-| Qwen3.8-Flash-Next (125B-A6B qwen4exp, UD-IQ2_XS, 64 GB RAM, 7K-token prompt) | **568** / 21.5 | 363 / 21.2 (tie) | does not load (pre-tokenizer) |
-| Qwen4-35B-A3B (hyper-connections, n-gram engram, QSA sparse attention) | **1085 / 50.5** | 317 / 33.4 | does not load (pre-tokenizer) |
-| Qwen3.6-35B-A3B | **1467 / 69.8** | 990 / 49.9 | 1308 / 62.7 |
-| Qwen3-Coder-30B-A3B | **1325 / 59.5** | 935 / 39.6 | loads, replies empty |
-| gpt-oss-20b | **1881 / 51.4** | 1804 / 44.7 | does not load |
-| GLM-4.7-Flash | **977 / 35.6** | 863 / 29.2 | does not load |
-| Qwen3-Coder-Next (80B-A3B, 64 GB RAM) | **909 / 42.8** | 389 / 26.1 | does not load |
-| Nemotron 3.5 Bolt (74B-A9B Mamba-2 hybrid, 24 GB GGUF) | **816 / 33.5** | 480 / 32.2 | not tested |
-| Recursive Flint 1.1 (40B-A2.5B, sliding window + sinks) | **1463 / 50.5** | 293 / 44.2 | not tested |
-| Ternary-Bonsai-2.5-27B (dense, Q2_0) | **811 / 23.6** | 793 / 23.3 | not tested |
-| Qwen3.8-27B (dense, MTP drafts on both) | **371** / 6.2 | 306 / **7.3** | not tested |
+| Qwen3.8-Flash-Next (125B-A6B qwen4exp, UD-IQ2_XS, 64 GB RAM, 7K-token prompt) | **570 / 23.7** | 363 / 21.2 | does not load (pre-tokenizer) |
+| Qwen4-35B-A3B (hyper-connections, n-gram engram, QSA sparse attention) | **1088 / 51.5** | 317 / 33.4 | does not load (pre-tokenizer) |
+| Qwen3.6-35B-A3B | **1539 / 70.1** | 990 / 49.9 | 1308 / 62.7 |
+| Qwen3-Coder-30B-A3B | **1455 / 64.4** | 935 / 39.6 | loads, replies empty |
+| gpt-oss-20b | **2291 / 48.9** | 1804 / 44.7 | does not load |
+| GLM-4.7-Flash | **1093 / 34.8** | 863 / 29.2 | does not load |
+| Qwen3-Coder-Next (80B-A3B, 64 GB RAM) | **1046 / 43.1** | 389 / 26.1 | does not load |
+| Nemotron 3.5 Bolt (74B-A9B Mamba-2 hybrid, 24 GB GGUF) | **812 / 33.8** | 480 / 32.2 | not tested |
+| Recursive Flint 1.1 (40B-A2.5B, sliding window + sinks) | **1423 / 49.9** | 293 / 44.2 | not tested |
+| Ternary-Bonsai-2.5-27B (dense, Q2_0) | 796 / **27.4** | 793 (tie) / 23.3 | not tested |
+| Qwen3.8-27B (dense, MTP drafts on both) | **374** / 6.7 | 306 / **7.3** | not tested |
+| gemma-4-26B-A4B (Q4_0, dense MLP + 128 experts) | **615** / 30.9 | 537 / **36.9** | not tested |
 
 Models without an MTP head draft from the conversation itself (prompt lookup, as llama.cpp's n-gram drafts): when the last eight tokens appeared earlier, the tokens after them are verified in one step (seven at first, fewer after a miss). Code rewrites decode 2x faster (Coder-30B 45 → 90 tok/s, 95% of drafts kept), with the same output as plain decoding up to batched-numerics near-ties (gated: top-5 logprobs within 0.01); prose rarely drafts, so it runs at plain speed. Drafting runs while one reply is being written; with several at once each decodes plainly.
 
@@ -44,6 +45,8 @@ cargo build --release
 ./target/release/eomoe top              # live dashboard: requests, cache hits, tok/s, memory
 ./target/release/eomoe check            # streamed smoke test of both APIs
 ```
+
+![eomoe top: five replies being written at once on Qwen3-Coder-30B](assets/top-busy.png)
 
 `install` also installs Hermes Agent from its lockfile if `git` and `uv` are on PATH; otherwise `eomoe hermes` runs a `hermes` already on PATH. A Hermes bug-fix session on Qwen3.6 at 64K takes 35 s.
 
