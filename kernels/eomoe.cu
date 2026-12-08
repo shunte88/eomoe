@@ -84,7 +84,18 @@ extern "C" __global__ void mm_bf16(const uint8_t* w, unsigned long long row_byte
     const uint16_t* row = (const uint16_t*)(w + (size_t)r * row_bytes);
     const float* xt = x + (size_t)t * k;
     float acc = 0.0f;
-    for (int i = threadIdx.x; i < k; i += blockDim.x) acc += ld_bf16(row, i) * xt[i];
+    if ((((size_t)row | (size_t)xt) & 15) == 0 && (k & 7) == 0) {
+        // 8 weights per 16-byte load (scalar: 13.8 us for the 80 KB 4-row hc injects).
+        for (int i = threadIdx.x; i < k / 8; i += blockDim.x) {
+            const uint4 q = ((const uint4*)row)[i];
+            const float4 a = ((const float4*)xt)[2 * i], c = ((const float4*)xt)[2 * i + 1];
+            acc += __uint_as_float(q.x << 16) * a.x + __uint_as_float(q.x & 0xffff0000u) * a.y + __uint_as_float(q.y << 16) * a.z +
+                   __uint_as_float(q.y & 0xffff0000u) * a.w + __uint_as_float(q.z << 16) * c.x + __uint_as_float(q.z & 0xffff0000u) * c.y +
+                   __uint_as_float(q.w << 16) * c.z + __uint_as_float(q.w & 0xffff0000u) * c.w;
+        }
+    } else {
+        for (int i = threadIdx.x; i < k; i += blockDim.x) acc += ld_bf16(row, i) * xt[i];
+    }
     acc = block_sum(acc);
     if (threadIdx.x == 0) y[(size_t)t * n_rows + r] = acc;
 }
@@ -178,33 +189,47 @@ __device__ __forceinline__ void dot_q4_k(const uint8_t* row, const float* xt, in
     for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
 }
 
-// Q6_K: 210 bytes: ql[128], qh[64], scales[16] i8, d f16 at 208. Lane l takes position l
-// of each of the 4 quadrants (32 elements) in both 128-element halves.
+// Q6_K: 210 bytes: ql[128], qh[64], scales[16] i8, d f16 at 208. A warp takes two super-blocks
+// per step: lane l works on half h2 = (l >> 3) & 1 of super-block sb + (l >> 4), elements
+// i = 4(l & 7)..+3 of each 32-element quadrant, so three word loads give 16 weights (per-lane
+// byte loads were issue-bound at ~300 GB/s). 210 is even, not a multiple of 4: 2-byte loads.
+__device__ __forceinline__ unsigned ld_u32_a2(const uint8_t* p) {
+    const unsigned short* q = (const unsigned short*)p;
+    return q[0] | ((unsigned)q[1] << 16);
+}
+// w[4q + j] = weight of element 128 h2 + 32q + i + j.
+__device__ __forceinline__ void q6_k_w16(const uint8_t* b, int h2, int i, float* w) {
+    const float d = ld_f16(b + 208);
+    const unsigned qa = ld_u32_a2(b + 64 * h2 + i), qc = ld_u32_a2(b + 64 * h2 + 32 + i);
+    const unsigned qh = ld_u32_a2(b + 128 + 32 * h2 + i);
+    const int8_t* sc = (const int8_t*)(b + 192 + 8 * h2) + (i >> 4);
+    const float d0 = d * sc[0], d1 = d * sc[2], d2 = d * sc[4], d3 = d * sc[6];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const unsigned a = qa >> (8 * j), c = qc >> (8 * j), h = qh >> (8 * j);
+        w[j] = d0 * (float)((int)((a & 0xF) | ((h & 3) << 4)) - 32);
+        w[4 + j] = d1 * (float)((int)((c & 0xF) | (((h >> 2) & 3) << 4)) - 32);
+        w[8 + j] = d2 * (float)((int)(((a >> 4) & 0xF) | (((h >> 4) & 3) << 4)) - 32);
+        w[12 + j] = d3 * (float)((int)(((c >> 4) & 0xF) | (((h >> 6) & 3) << 4)) - 32);
+    }
+}
+__device__ __forceinline__ float dot16(const float* w, const float* x) {
+    const float4 x0 = *(const float4*)x, x1 = *(const float4*)(x + 32), x2 = *(const float4*)(x + 64), x3 = *(const float4*)(x + 96);
+    return w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w + w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w +
+           w[8] * x2.x + w[9] * x2.y + w[10] * x2.z + w[11] * x2.w + w[12] * x3.x + w[13] * x3.y + w[14] * x3.z + w[15] * x3.w;
+}
 template <int TT>
 __device__ __forceinline__ void dot_q6_k(const uint8_t* row, const float* xt, int k, int l, int n, float* out) {
     float acc[TT];
 #pragma unroll
     for (int j = 0; j < TT; j++) acc[j] = 0.0f;
-    for (int sb = 0; sb < k / 256; sb++) {
-        const uint8_t* b = row + sb * 210;
-        const float d = ld_f16(b + 208);
-        for (int h2 = 0; h2 < 2; h2++) {
-            const uint8_t* ql = b + 64 * h2;
-            const int h = b[128 + 32 * h2 + l];
-            const int8_t* sc = (const int8_t*)(b + 192 + 8 * h2) + (l >> 4);
-            const int a = ql[l], c = ql[l + 32];
-            const float w0 = d * sc[0] * (float)(((a & 0xF) | ((h & 3) << 4)) - 32);
-            const float w1 = d * sc[2] * (float)(((c & 0xF) | (((h >> 2) & 3) << 4)) - 32);
-            const float w2 = d * sc[4] * (float)(((a >> 4) | (((h >> 4) & 3) << 4)) - 32);
-            const float w3 = d * sc[6] * (float)(((c >> 4) | (((h >> 6) & 3) << 4)) - 32);
+    const int h2 = (l >> 3) & 1, i = 4 * (l & 7);
+    for (int sb = l >> 4; sb < k / 256; sb += 2) {
+        float w[16];
+        q6_k_w16(row + sb * 210, h2, i, w);
 #pragma unroll
-            for (int j = 0; j < TT; j++) {
-                if (j < n) {
-                    const float* xv = xt + (size_t)j * k + sb * 256 + 128 * h2 + l;
-                    acc[j] += w0 * xv[0] + w1 * xv[32] + w2 * xv[64] + w3 * xv[96];
-                }
-            }
-        }
+        for (int j = 0; j < TT; j++)
+            if (j < n) acc[j] += dot16(w, xt + (size_t)j * k + sb * 256 + 128 * h2 + i);
     }
 #pragma unroll
     for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
@@ -742,32 +767,15 @@ __device__ __forceinline__ void dot_q6_k_r(const uint8_t* w, unsigned long long 
     for (int r = 0; r < MV_R; r++)
 #pragma unroll
         for (int j = 0; j < TT; j++) acc[r][j] = 0.0f;
-    for (int sb = 0; sb < k / 256; sb++) {
-        for (int h2 = 0; h2 < 2; h2++) {
-            float xv[TT][4];
+    const int h2 = (l >> 3) & 1, i = 4 * (l & 7);
+    for (int sb = l >> 4; sb < k / 256; sb += 2) {
 #pragma unroll
-            for (int j = 0; j < TT; j++) {
-                if (j < n) {
-                    const float* p = xt + (size_t)j * k + sb * 256 + 128 * h2 + l;
-                    xv[j][0] = p[0], xv[j][1] = p[32], xv[j][2] = p[64], xv[j][3] = p[96];
-                }
-            }
+        for (int r = 0; r < MV_R; r++) {
+            float wv[16];
+            q6_k_w16(w + min(r, nr - 1) * rb + sb * 210, h2, i, wv);
 #pragma unroll
-            for (int r = 0; r < MV_R; r++) {
-                const uint8_t* b = w + min(r, nr - 1) * rb + sb * 210;
-                const float d = ld_f16(b + 208);
-                const uint8_t* ql = b + 64 * h2;
-                const int h = b[128 + 32 * h2 + l];
-                const int8_t* sc = (const int8_t*)(b + 192 + 8 * h2) + (l >> 4);
-                const int a = ql[l], c = ql[l + 32];
-                const float w0 = d * sc[0] * (float)(((a & 0xF) | ((h & 3) << 4)) - 32);
-                const float w1 = d * sc[2] * (float)(((c & 0xF) | (((h >> 2) & 3) << 4)) - 32);
-                const float w2 = d * sc[4] * (float)(((a >> 4) | (((h >> 4) & 3) << 4)) - 32);
-                const float w3 = d * sc[6] * (float)(((c >> 4) | (((h >> 6) & 3) << 4)) - 32);
-#pragma unroll
-                for (int j = 0; j < TT; j++)
-                    if (j < n) acc[r][j] += w0 * xv[j][0] + w1 * xv[j][1] + w2 * xv[j][2] + w3 * xv[j][3];
-            }
+            for (int j = 0; j < TT; j++)
+                if (j < n) acc[r][j] += dot16(wv, xt + (size_t)j * k + sb * 256 + 128 * h2 + i);
         }
     }
 #pragma unroll
@@ -792,6 +800,25 @@ extern "C" __global__ void mm_q4_k_t4(const uint8_t* w, unsigned long long rb, i
 }
 extern "C" __global__ void mm_q6_k_t4(const uint8_t* w, unsigned long long rb, int k, const float* x, float* y, int n_rows, int T) {
     mm_tile_r<4, dot_q6_k_r<4>>(w, rb, k, x, y, n_rows, T);
+}
+
+// Q8_0 decode, few long rows (hc_down: 320 x 10240): one block per row, k split over the block
+// (a warp per row was 320 warps, under one wave: ~210 GB/s). Grid (n_rows), block 256.
+extern "C" __global__ void mm_q8_0_wide(const uint8_t* w, unsigned long long rb, int k, const float* x, float* y, int n_rows, int T) {
+    const uint8_t* row = w + (size_t)blockIdx.x * rb;
+    float acc = 0.0f;
+    for (int c = threadIdx.x; c < k / 8; c += blockDim.x) {
+        const uint8_t* blk = row + (c >> 2) * 34;
+        const float d = ld_f16(blk);
+        const unsigned short* p = (const unsigned short*)(blk + 2 + 8 * (c & 3));
+        const float4 a = *(const float4*)(x + 8 * c), b = *(const float4*)(x + 8 * c + 4);
+        const unsigned short u0 = p[0], u1 = p[1], u2 = p[2], u3 = p[3];
+        acc += d * ((float)(int8_t)(u0 & 0xFF) * a.x + (float)(int8_t)(u0 >> 8) * a.y + (float)(int8_t)(u1 & 0xFF) * a.z +
+                    (float)(int8_t)(u1 >> 8) * a.w + (float)(int8_t)(u2 & 0xFF) * b.x + (float)(int8_t)(u2 >> 8) * b.y +
+                    (float)(int8_t)(u3 & 0xFF) * b.z + (float)(int8_t)(u3 >> 8) * b.w);
+    }
+    acc = block_sum(acc);
+    if (threadIdx.x == 0) y[blockIdx.x] = acc;
 }
 
 // Q2_0 decode: each warp does Q2R rows so every x element it reads feeds Q2R weights (the 2-bit

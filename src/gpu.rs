@@ -189,6 +189,7 @@ struct Kernels {
     mm_q6_k_t8: CudaFunction,
     mm_q4_k_t4: CudaFunction,
     mm_q6_k_t4: CudaFunction,
+    mm_q8_0_wide: CudaFunction,
     mm_q4_k_ids_t8: CudaFunction,
     mm_q6_k_ids_t8: CudaFunction,
     gemm_q4_k: CudaFunction,
@@ -661,6 +662,7 @@ impl GpuModel {
             mm_q6_k_t8: f("mm_q6_k_t8")?,
             mm_q4_k_t4: f("mm_q4_k_t4")?,
             mm_q6_k_t4: f("mm_q6_k_t4")?,
+            mm_q8_0_wide: f("mm_q8_0_wide")?,
             mm_q4_k_ids_t8: f("mm_q4_k_ids_t8")?,
             mm_q6_k_ids_t8: f("mm_q6_k_ids_t8")?,
             gemm_q4_k: f("gemm_q4_k")?,
@@ -1323,7 +1325,9 @@ impl GpuModel {
             return launch!(self, self.k.gemm_bf16, (m.n_rows.div_ceil(64) as u32, ntok.div_ceil(64) as u32, 1), 256, [p, rb, k, x, y, n, ti]);
         }
         if m.ty == GgmlType::BF16 {
-            return launch!(self, self.k.mm_bf16, (m.n_rows as u32, ntok as u32, 1), 256, [p, rb, k, x, y, n]);
+            // Few rows (the hc injects: 4 x 10240): wide blocks, so a row is one or two loads per thread.
+            let bs = if m.n_rows * ntok <= 16 { 1024 } else { 256 };
+            return launch!(self, self.k.mm_bf16, (m.n_rows as u32, ntok as u32, 1), bs, [p, rb, k, x, y, n]);
         }
         // Q4_K: int8 tensor cores with per-32 x sums for the mins. The dense FFN takes x at one
         // level (as llama.cpp's MMQ); elsewhere that is too coarse (GLM long prefill p50 0.008 ->
@@ -1332,6 +1336,10 @@ impl GpuModel {
             let (f, qb, smem) = if q4l1 { (&self.k.gemm8_q4_k_l1, 1, G8_SMEM_Q4K_L1) } else { (&self.k.gemm8_q4_k, 2, G8_SMEM_Q4K) };
             let x = self.quant_x8(x, m.k, ntok, qb);
             return launch!(self, f, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_T) as u32, 1), 256, smem, [p, rb, k, x, y, n, ti]);
+        }
+        // Q8_0 decode under one wave of warps (hc_down: 320 rows): a block per row.
+        if m.ty == GgmlType::Q8_0 && ntok == 1 && m.n_rows < 1024 {
+            return launch!(self, self.k.mm_q8_0_wide, (m.n_rows as u32, 1, 1), 256, [p, rb, k, x, y, n, ti]);
         }
         let (f, gx, gy) = match (m.ty, ntok) {
             (GgmlType::Q4_K, 1) => (&self.k.mm_q4_k, m.n_rows.div_ceil(4), 1),

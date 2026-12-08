@@ -2431,3 +2431,35 @@ Decode investigation (2026-12-06; experiments not kept):
 
 - ~~MTP gate P2 is half done~~ Closed 2026-12-02: `phase18_qwen38::gpu_accept_matches_plain_decode`. verify([a, b, x, y]) / accept(2) vs decoding a, b, c one at a time: the verify row for b and the next decode step after accept are both within top-5 |dlogprob| 0.002 (measured max 0.00014). **Red check:** with accept replaying n - 1 rows of the DeltaNet stash, the next decode is off by 4.2-9.8, and the gate fails. It runs in the gate chain (phase18 `gpu_` filter).
 - Update `auto` checks the archive against the release's SHA256SUMS: integrity (a corrupt or truncated download), not origin (both come from the same GitHub release). Signed releases would close that.
+
+## Decode matvecs at the bandwidth floor; CUDA graphs falsified (2026-12-07)
+
+CUDA graphs were the planned next lever. An nsys trace of a Flash-Next decode step showed they would gain almost nothing:
+- The ~1830 launches per step (~4 us of cuLaunchKernel each) are hidden behind GPU-bound attention / DeltaNet segments.
+- The critical path per layer is: the GPU segment (~340 us), the router readback, the CPU experts (~440 us, RAM-bound), then ~100-130 us of exposed host time. That host time is the sync `h` readback, the CPU-output htod and a memset; it is the remaining small lever (~1-2 ms/step).
+
+The kernel time was the real headroom. Dense weights are 4.4 GB per step, a 10.6 ms floor at the ~415 GB/s this card reads (probe: large reads plateau at 410-419 GB/s). The kernels took ~15.8 ms. Fixes, all decode (T = 1) matvecs:
+
+| kernel / shape | before | after | change |
+|---|---|---|---|
+| `mm_q6_k` output.weight (248320 x 2560) | 1746 us (~300 GB/s) | 1256 us (~414 GB/s) | word loads |
+| `mm_q6_k` attn_q (12288 x 2560) | 86.7 us | 65.9 us | |
+| `mm_q6_k` attn_gate (6144 x 2560) | 45.3 us | 34.6 us | |
+| `mm_bf16` hc injects (4 x 10240) | 13.8 us | 2.0 us | 16-byte loads, 1024-thread block |
+| `mm_q8_0_wide` hc_down (320 x 10240) | 16.5 us | 10.0 us | block per row |
+
+- **Q6_K.** The old dot did per-lane byte loads, ~15 load instructions per 4 weights, so it was issue-bound. Unrolling it made every shape *slower*. Now a lane decodes 16 weights from three 32-bit loads (2-byte aligned, because the 210-byte blocks are not a multiple of 4). `q6_k_w16` is shared by `dot_q6_k` and the MTP `dot_q6_k_r`, so verify and decode stay bit-identical.
+- **bf16.** The 1024-thread block only pays at ≤ 16 rows. At 96 rows it was slower (4.3 -> 5.3 us); 256 threads with 16-byte loads gives 2.5 us.
+- **Q8_0, 4 rows per warp** (hc_up 10240 x 320, ~15.9 us at ~220 GB/s): no gain, and it was slower on 1280-row shapes. Not kept.
+- **Q8_0, block per row** pays only under one wave of warps (< 1024 rows). At 1280 rows it was slightly slower (11.4 vs 10.9 us).
+
+Bench (2 loads x 5 runs):
+
+| model | v0.7.0 | now | llama.cpp best |
+|---|---|---|---|
+| Qwen3.8-Flash-Next decode | 21.5 | **24.1** | 21.2 |
+| Qwen4-35B-A3B decode | 50.5 | **52.2** | |
+
+The Flash-Next decode tie with llama.cpp is now a 1.14x win.
+
+Left: hc_up (k = 320, ~7 us/call over the floor, ~0.7 ms/step), the async `h` readback (~1-2 ms/step), then NVMe expert streaming.
