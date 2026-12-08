@@ -1054,7 +1054,7 @@ impl GpuModel {
         }
         let host_bytes: usize = w.layers.iter().map(|l| ebytes(l) * hp.n_expert).sum();
         let stage_bytes = layouts.iter().map(|l| l.3).max().unwrap_or(0);
-        let host = pin_experts(&ctx, &w, host_bytes);
+        let host = pin_experts(&ctx, &w, host_bytes, pin_budget(host_bytes, host_ram_free()));
         // A wave is at most a layer's experts (one for a dense FFN).
         let half = (STAGE / 2).min(STAGE_BYTES / (2 * stage_bytes.max(1))).min(hp.n_expert).max(1);
         // A layer's misses fill half 1 only from their second wave on: never for a dense FFN.
@@ -2105,6 +2105,8 @@ impl GpuModel {
                 // (top-8 recall ~84%). Read back with the router logits; prefetched below.
                 let next = self.layers.get(li + 1).and_then(|n| n.router.as_ref().map(|r| (n, r)));
                 // ponytail: not for hyper-connections (the next mix, not one norm, makes its input).
+                // Nor as NVMe readahead of an unpinned next layer (MADV_WILLNEED): bimodal at a 20G
+                // fence (+12% / -14%), mispredicted reads evict useful page cache.
                 let predict = t == 1 && next.is_some() && l.hc.is_none();
                 if let (true, Some((nl, nr))) = (predict, next) {
                     let wn = if nl.router_norm != 0 { nl.router_norm } else { nl.ffn_norm };
@@ -2466,10 +2468,49 @@ fn meta_bytes(t: usize, b: usize, kk: usize, n_expert: usize, half: usize) -> us
     t * kk * 20 + passes * (4 * (t + 1) + 8)
 }
 
-/// Copy every expert into pinned RAM in slot layout; None (pageable fallback) if pinning fails.
-fn pin_experts(ctx: &Arc<CudaContext>, w: &Weights, total: usize) -> Option<HostExperts> {
+/// RAM kept free beside the pinned experts: anon allocations, plus page cache for the
+/// unpinned experts and mmapped tables. ponytail: fixed; the server's --cache-ram is not counted.
+const PIN_HEADROOM: usize = 4 << 30;
+
+/// Bytes of experts to pin: all of them when they fit beside PIN_HEADROOM, else half of what
+/// does. Unpinned layers are read from the mmap; the page cache keeps each layer's hot experts,
+/// pinning keeps whole layers, so splitting the RAM beats pinning it all: cold-cache Flash-Next
+/// at a 30G fence decodes 16.4 tok/s pinning half, 13.4 pinning all, 15.3 pinning none.
+fn pin_budget(total: usize, free: Option<usize>) -> usize {
+    let fits = |f: usize| f.saturating_sub(PIN_HEADROOM);
+    free.map_or(total, |f| if total <= fits(f) { total } else { fits(f) / 2 })
+}
+
+/// RAM this process may still lock: MemAvailable, capped by its cgroup v2 memory.max
+/// (the tightest ancestor) less the cgroup's anon use (page cache is reclaimable).
+fn host_ram_free() -> Option<usize> {
+    let kb = |f: &str, key: &str| std::fs::read_to_string(f).ok()?.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse::<usize>().ok());
+    let mut free = kb("/proc/meminfo", "MemAvailable:")? << 10;
+    let cg = std::fs::read_to_string("/proc/self/cgroup").ok();
+    if let Some(path) = cg.as_deref().and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::"))) {
+        let mut dir = std::path::PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+        let anon = kb(dir.join("memory.stat").to_str()?, "anon ").unwrap_or(0);
+        loop {
+            if let Some(max) = std::fs::read_to_string(dir.join("memory.max")).ok().and_then(|m| m.trim().parse::<usize>().ok()) {
+                free = free.min(max.saturating_sub(anon));
+            }
+            if !dir.pop() || dir.as_os_str() == "/sys/fs" {
+                break;
+            }
+        }
+    }
+    Some(free)
+}
+
+/// Copy experts into pinned RAM in slot layout, whole layers up to `budget` bytes; None
+/// (pageable fallback) if pinning fails.
+fn pin_experts(ctx: &Arc<CudaContext>, w: &Weights, total: usize, budget: usize) -> Option<HostExperts> {
     let t0 = std::time::Instant::now();
-    let mut want = total;
+    if budget < 1 << 30 {
+        log::warn!("gpu: {} MiB of RAM to pin experts, using pageable copies", budget >> 20);
+        return None;
+    }
+    let mut want = budget;
     let mut buf = loop {
         match unsafe { ctx.alloc_pinned_with_flags::<u8>(want, 0) } {
             Ok(b) => break b,
@@ -2722,6 +2763,15 @@ impl Engine for GpuModel {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pin_budget_pins_all_or_half_of_free() {
+        const G: usize = 1 << 30;
+        assert_eq!(super::pin_budget(40 * G, None), 40 * G); // unknown RAM: try all (steps down on failure)
+        assert_eq!(super::pin_budget(40 * G, Some(50 * G)), 40 * G);
+        assert_eq!(super::pin_budget(40 * G, Some(30 * G)), 13 * G); // Flash-Next under a 30G fence: half of 26G
+        assert_eq!(super::pin_budget(40 * G, Some(2 * G)), 0);
+    }
+
     use super::*;
 
     /// gemma4's ring: window 1024, 7 pages of 256.

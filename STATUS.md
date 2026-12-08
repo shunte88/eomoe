@@ -2465,3 +2465,34 @@ The Flash-Next decode tie with llama.cpp is now a 1.14x win.
 - **Async `h` readback** (copy the CPU experts' input with the last router logits into pinned memory): it removed the per-layer stream sync and pageable DtoH (4848 -> 101 calls), but cuEventSynchronize grew by the same ~130 ms. The host was waiting on the GPU either way, and decode was unchanged (24.1). Not kept.
 
 Left: hc_up (k = 320, ~7 us/call over the floor, ~0.7 ms/step), then NVMe expert streaming. Host-side trims don't pay on Flash-Next: the step is GPU segment + RAM-bound CPU experts.
+
+## hc_up at its floor; NVMe tier: RAM-budgeted pinning (2026-12-08)
+
+**hc_up** (Q8_0, 10240 x 320): 11.1 us in isolation (~313 GB/s). In the model it takes ~15 us, because the expert uploads over PCIe compete for VRAM bandwidth. A microbench of other layouts (8 lanes per row, 4 rows per warp, block per row) found at most 3%, so the current kernel stays as it is.
+
+**NVMe tier.** Before this change, a model whose experts don't fit in RAM failed or slowed down. eomoe pinned *every* expert, so Flash-Next (40.3 GB of experts) was OOM-killed under a 30G fence. Now:
+
+- `host_ram_free()` reads MemAvailable, capped by the tightest cgroup v2 `memory.max` minus the scope's anon use.
+- `pin_budget()` pins all the experts when they fit beside 4 GiB of headroom. Otherwise it pins **half** of what fits, in whole layers. The other layers run from the mmap, through the page cache and then the NVMe.
+- Unit test: `pin_budget_pins_all_or_half_of_free`.
+
+**Why half.** Pinning keeps whole layers, while the page cache keeps each layer's *hot* experts, so splitting the RAM between them beats either extreme.
+
+**How these were measured.** Cold cache: the model's pages were evicted with `posix_fadvise(DONTNEED)` before each run. Without that, page cache charged to earlier cgroups escapes the fence and flatters the numbers. Each run is Flash-Next decoding 200 tokens; the NVMe column is reads per request, from `/proc/diskstats`.
+
+| fence | pinned | decode tok/s | NVMe read |
+|---|---|---|---|
+| 20G | all that fits (16012 MiB) | 6.71 | 28128 MiB |
+| 20G | none | 10.2 | 9.1 GiB |
+| 20G | **half (7812 MiB)** | **11.9 / 12.5** | ~10 GiB |
+| 30G | all that fits (25700 MiB) | 13.4 | 8.0 GiB |
+| 30G | none | 15.3 | 5.5 GiB |
+| 30G | **half (13125 MiB)** | **17.7 / 17.8** | 4.1 GiB |
+
+Tried and not kept (all measured with this setup):
+
+- **Synchronous `MADV_WILLNEED`** on a layer's routed experts before the CPU reads them. It was 15.5 tok/s against 17.7 without it at a 30G fence, because madvise submits the reads on the decode thread.
+- **Parallel WILLNEED** (rayon, one call per expert): slower again (9.2 at 20G), with more bytes read.
+- **Next-layer WILLNEED.** The router predicts layer li+1's experts, including hc layers via this layer's normed FFN input; a background thread then hints the top-k. This was **bimodal** at a 20G fence: 11.4 or 8.8 tok/s from run to run, against a steady 10.2 without it. In the slow mode, mispredicted reads (+2.5 GiB) evict useful page cache. Keeping only the newest batch put every run in the slow mode.
+
+What's left on this tier: reads arrive at only ~0.8 GB/s effective (the drive does 7.4 GB/s at high queue depth), because the CPU experts fault 128 KB readahead at a time. The next step is O_DIRECT/io_uring reads of a layer's routed experts into a pinned staging ring, which would replace page faults on unpinned layers. With 64 GB of RAM the gated models all fit, so this only matters for bigger models or tighter fences.
