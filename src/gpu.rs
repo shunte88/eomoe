@@ -129,8 +129,13 @@ pub struct CacheStats {
 /// (tc[3]: 256 with hi + lo Q, for hyper-connection models; kernels/eomoe.cu attention_tc_impl).
 struct AttK {
     gen: CudaFunction,
-    dec: [CudaFunction; 3],
+    dec: [CudaFunction; 4],
     tc: [CudaFunction; 4],
+}
+
+/// attention_dec_impl's dynamic shared memory for head dim `hd`: q rows, padded K tile, V tile, scores.
+const fn att_dec_smem(hd: usize) -> usize {
+    8 * hd * 4 + 32 * (hd / 2 + 1) * 4 + 32 * hd * 2 + 8 * 32 * 4
 }
 
 impl AttK {
@@ -138,7 +143,11 @@ impl AttK {
         let g = |n: &str| f(&format!("{n}{sfx}"));
         Ok(Self {
             gen: g("attention")?,
-            dec: [g("attention_dec64")?, g("attention_dec")?, g("attention_dec256")?],
+            dec: [g("attention_dec64")?, g("attention_dec")?, g("attention_dec256")?, {
+                let f = g("attention_dec512")?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, att_dec_smem(512) as i32).map_err(|e| format!("attention_dec512 shared memory: {e}"))?;
+                f
+            }],
             tc: [g("attention_tc64")?, g("attention_tc")?, g("attention_tc256")?, g("attention_tc256_hl")?],
         })
     }
@@ -1352,7 +1361,7 @@ impl GpuModel {
             (GgmlType::Q4_K, _) => (&self.k.gemm_q4_k, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
             (GgmlType::Q6_K, _) => (&self.k.gemm_q6_k, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
             (GgmlType::Q8_0, 1) => (&self.k.mm_q8_0, m.n_rows.div_ceil(4), 1),
-            (GgmlType::Q4_0, 1) => (&self.k.mm_q4_0, m.n_rows.div_ceil(4), 1),
+            (GgmlType::Q4_0, 1) => (&self.k.mm_q4_0, m.n_rows.div_ceil(8), 1), // Q40R (2) rows per warp
             (GgmlType::Q4_0, ..GEMM_MIN) => (&self.k.mm_q4_0_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q4_0, _) => (&self.k.gemm_q4_0, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
             (GgmlType::Q2_0, 1) => (&self.k.mm8_q2_0, m.n_rows.div_ceil(16), 1), // Q2R (4) rows per warp, int8 x
@@ -1411,7 +1420,7 @@ impl GpuModel {
             (GgmlType::Q4_K, _) => (&self.k.gemm_q4_k_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
             (GgmlType::Q6_K, _) => (&self.k.gemm_q6_k_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
             (GgmlType::Q8_0, ..4) => (&self.k.mm_q8_0_ids, n_rows.div_ceil(4), ntok),
-            (GgmlType::Q4_0, ..4) => (&self.k.mm_q4_0_ids, n_rows.div_ceil(4), ntok),
+            (GgmlType::Q4_0, ..4) => (&self.k.mm_q4_0_ids, n_rows.div_ceil(8), ntok), // Q40R (2) rows per warp
             (GgmlType::Q4_0, ..GEMM_MIN) => (&self.k.mm_q4_0_ids_t8, n_rows.div_ceil(4), ntok.div_ceil(8)),
             (GgmlType::Q4_0, _) => (&self.k.gemm_q4_0_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
             (GgmlType::Q2_0, ..4) => (&self.k.mm8_q2_0_ids, n_rows.div_ceil(16), ntok), // Q2R (4) rows per warp, int8 x
@@ -2005,7 +2014,7 @@ impl GpuModel {
                   // Tensor cores (prefill) and the dec kernels (decode), hd 64/128/256 with sinks
                   // and window.
                   let tc_ok = !small && matches!(hd, 64 | 128 | 256) && gq <= 64;
-                  let dec_ok = small && matches!(hd, 64 | 128 | 256) && gq <= 8;
+                  let dec_ok = small && matches!(hd, 64 | 128 | 256 | 512) && gq <= 8;
                   assert!(selp == 0 || tc_ok || dec_ok, "QSA needs the tc / dec attention kernels");
                   if tc_ok || dec_ok {
                     // Decode (<= 4 tokens): attention_dec, one row per warp. Prefill: tensor-core
@@ -2016,20 +2025,22 @@ impl GpuModel {
                     let hi = match hd {
                         64 => 0,
                         128 => 1,
-                        _ => 2,
+                        256 => 2,
+                        _ => 3, // 512: decode only (tc_ok excludes it)
                     };
-                    let tci = if hi == 2 && l.hc.is_some() { 3 } else { hi };
+                    let tci = if hi == 2 && l.hc.is_some() { 3 } else { hi.min(2) };
                     let (tcf, decf) = (&ak.tc[tci], &ak.dec[hi]);
                     // A block holds 8 (64) / gq whole tokens; leftover rows idle when gq doesn't divide.
                     let (f, gy, bs) = if small { (decf, tc.div_ceil(8 / gq), 256) }
                         else { (tcf, tc.div_ceil(64 / gq), 128) };
+                    let smem = if small { att_dec_smem(hd) } else { 0 };
                     // Fill the GPU: split positions until ~240 blocks (decode: every ATT_SPLIT).
                     let want = if small { usize::MAX } else { (240 / (nkv * gy)).max(1) };
                     // A windowed block sees at most window + its 64 rows' positions.
                     let vis = if l.window > 0 { (pos + tc).min(l.window as usize + 64) } else { pos + tc };
                     let sk = vis.div_ceil(if small { ATT_SPLIT } else { 512 }).min(want).min(cap).max(1);
                     let (part, ski, sinks, win) = (s.gu, sk as i32, l.sinks, l.window);
-                    launch!(self, *f, (nkv as u32, gy as u32, sk as u32), bs, [q, kc, vc, pt, attn, nhi, nkvi, pos0, ti, scale, part, sinks, win, selp, selw]);
+                    launch!(self, *f, (nkv as u32, gy as u32, sk as u32), bs, smem, [q, kc, vc, pt, attn, nhi, nkvi, pos0, ti, scale, part, sinks, win, selp, selw]);
                     if sk > 1 {
                         let rows = (tc * nh) as i32;
                         launch!(self, self.k.attn_merge, ((tc * nh) as u32, 1, 1), hd as u32, [part, attn, rows, ski]);

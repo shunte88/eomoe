@@ -697,7 +697,6 @@ MM_QUANT(q4_k, 8, _t8)
 MM_QUANT(q6_k, 8, _t8)
 MM_QUANT(q8_0, 1, )
 MM_QUANT(q8_0, 8, _t8)
-MM_QUANT(q4_0, 1, )
 MM_QUANT(q4_0, 8, _t8)
 MM_QUANT(q2_0, 8, _t8)
 MM_QUANT(mxfp4, 1, )
@@ -1081,6 +1080,55 @@ MM8_I8_IDS(iq2_s)
 MM8_I8_IDS(iq4_nl)
 MM8_I8_IDS(q5_0)
 MM8_I8_IDS(iq2_xxs)
+
+// Q4_0 decode (one token per grid row): each warp does Q40R rows, so every x float4 it loads
+// feeds Q40R blocks, and the 4x unrolled block loop keeps more loads in flight. Per row the lane
+// split and the summation order are dot_q4_0's, so results are bit-identical to it. gemma4
+// shapes: 1.3-1.45x (q 4096 x 2816: 25.5 -> 17.6 us, ~375 GB/s). grid (ceil(n_rows /
+// (MM_ROWS * Q40R)), T), block 32 * MM_ROWS.
+#define Q40R 2
+__device__ __forceinline__ void rows_q4_0(const uint8_t* w, unsigned long long rb, int k, const float* x, float* y, int nr) {
+    const int l = threadIdx.x & 31, h = l & 1;
+    float acc[Q40R] = {};
+#pragma unroll 4
+    for (int b = l >> 1; b < k / 32; b += 16) {
+        const float* xj = x + b * 32 + 8 * h;
+        const float4 a = *(const float4*)xj, c = *(const float4*)(xj + 4);
+        const float4 e = *(const float4*)(xj + 16), f = *(const float4*)(xj + 20);
+#pragma unroll
+        for (int r = 0; r < Q40R; r++) {
+            const uint8_t* blk = w + (size_t)min(r, nr - 1) * rb + b * 18;  // clamped, not skipped
+            const float d = ld_f16(blk);
+            const unsigned short* p = (const unsigned short*)(blk + 2 + 8 * h);
+            float v[16];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const unsigned u = p[i];
+                v[2 * i] = d * (float)((int)(u & 15) - 8);
+                v[2 * i + 1] = d * (float)((int)((u >> 8) & 15) - 8);
+                v[8 + 2 * i] = d * (float)((int)((u >> 4) & 15) - 8);
+                v[8 + 2 * i + 1] = d * (float)((int)((u >> 12) & 15) - 8);
+            }
+            acc[r] += v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * c.x + v[5] * c.y + v[6] * c.z + v[7] * c.w
+                    + v[8] * e.x + v[9] * e.y + v[10] * e.z + v[11] * e.w + v[12] * f.x + v[13] * f.y + v[14] * f.z + v[15] * f.w;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Q40R; r++) acc[r] = warp_sum(acc[r]);
+    if (l == 0)
+        for (int r = 0; r < nr; r++) y[r] = acc[r];
+}
+extern "C" __global__ void mm_q4_0(const uint8_t* w, unsigned long long rb, int k, const float* x, float* y, int n_rows, int T) {
+    const int r = (blockIdx.x * MM_ROWS + (threadIdx.x >> 5)) * Q40R, t = blockIdx.y;
+    if (r >= n_rows) return;
+    rows_q4_0(w + (size_t)r * rb, rb, k, x + (size_t)t * k, y + (size_t)t * n_rows + r, min(Q40R, n_rows - r));
+}
+extern "C" __global__ void mm_q4_0_ids(const unsigned long long* wp, unsigned long long off, unsigned long long rb, int k,
+                                       const float* x, float* y, int n_rows, int T) {
+    const int r = (blockIdx.x * MM_ROWS + (threadIdx.x >> 5)) * Q40R, t = blockIdx.y;
+    if (r >= n_rows) return;
+    rows_q4_0((const uint8_t*)(wp[t] + off) + (size_t)r * rb, rb, k, x + (size_t)t * k, y + (size_t)t * n_rows + r, min(Q40R, n_rows - r));
+}
 
 // MXFP4 expert decode (one token per grid row): each warp does MXR rows of one expert so every x
 // float4 it loads feeds MXR blocks (x traffic was ~7.5x the 17-byte weight blocks). Lanes take
@@ -2315,7 +2363,7 @@ __device__ __forceinline__ void attention_impl(const float* q, const char* kc, c
 // staged once in shared memory for all rows (GQA sharing). Warp w owns row w (one token's G = 8
 // heads keep all 8 warps busy); scores: lane j = position j of the tile; output: lane owns dims
 // 4*lane..+3. R rows per warp is kept as a constant: the loops are written for R > 1.
-// Requires hd 128 (attention_dec), 256 (attention_dec256) or 64 (attention_dec64) and 8 % G == 0
+// Requires hd 128 (attention_dec), 256, 512 or 64 (attention_decN) and 8 % G == 0
 // (checked on the host). window and sinks as attention_tc below.
 // grid (nkv, ceil(T*G/8), S), block 256.
 // Split-K (decode): with S > 1, block z covers its S-th of the positions and writes its softmax
@@ -2326,10 +2374,12 @@ __device__ __forceinline__ void attention_dec_impl(const float* q, const char* k
                                                    int nh, int nkv, int n_past, int T, float scale, float* part,
                                                    const float* sinks, int window, const uint8_t* sel, int selw) {
     constexpr int R = 1, NR = 8 * R, D4 = HD / 32, C8 = HD / 8;  // dims per lane, uint4 per row
-    __shared__ float sq[NR][HD];
-    __shared__ __half2 sk[FA_KT][HD / 2 + 1];  // padded: lane j reads row j conflict-free
-    __shared__ __half2 sv[FA_KT][HD / 2];
-    __shared__ float sp[NR][FA_KT];
+    // Dynamic shared memory (att_dec_smem): hd 512 needs ~81 KB, over the 48 KB static limit.
+    extern __shared__ __align__(16) char dsm[];
+    float(*sq)[HD] = (float(*)[HD])dsm;
+    __half2(*sk)[HD / 2 + 1] = (__half2(*)[HD / 2 + 1])(dsm + NR * HD * 4);  // padded: lane j reads row j conflict-free
+    __half2(*sv)[HD / 2] = (__half2(*)[HD / 2])(dsm + NR * HD * 4 + FA_KT * (HD / 2 + 1) * 4);
+    float(*sp)[FA_KT] = (float(*)[FA_KT])(dsm + NR * HD * 4 + FA_KT * (HD / 2 + 1) * 4 + FA_KT * HD * 2);
     const int G = nh / nkv, QT = NR / G, hk = blockIdx.x, t0 = blockIdx.y * QT;
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     for (int i = threadIdx.x; i < NR * HD; i += 256) {
@@ -2427,6 +2477,7 @@ __device__ __forceinline__ void attention_dec_impl(const float* q, const char* k
 ATT_DEC(attention_dec, 128, 16) ATT_DEC(attention_dec256, 256, 16) ATT_DEC(attention_dec64, 64, 16)
 ATT_DEC(attention_dec_q8, 128, 8) ATT_DEC(attention_dec256_q8, 256, 8) ATT_DEC(attention_dec64_q8, 64, 8)
 ATT_DEC(attention_dec_q4, 128, 4) ATT_DEC(attention_dec256_q4, 256, 4) ATT_DEC(attention_dec64_q4, 64, 4)
+ATT_DEC(attention_dec512, 512, 16) ATT_DEC(attention_dec512_q8, 512, 8) ATT_DEC(attention_dec512_q4, 512, 4)
 
 
 // Tensor-core attention (prefill), FlashAttention-2 layout with mma.sync m16n8k16 (f16 in, f32
