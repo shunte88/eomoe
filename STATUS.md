@@ -2551,3 +2551,9 @@ expert. `GpuModel.hybrid` now defaults to `cpu_moe::has_simd()` (AVX2 + FMA), so
 upload misses instead. AVX2 machines are unchanged. Q4_0 (gemma4), Q8_0 and MXFP4 (gpt-oss) dot
 scalar even with AVX2, but the gemma4 admission sweep above showed the split barely matters
 there, so hybrid stays on for them. Version 0.8.1. gates69 green.
+
+Re-bench of all 12 models on 0897edd (tools/bench.py, 2 loads x 3 runs, about 5K-token prompt),
+prefill / decode tok/s: Flash-Next 566 / 23.2, Qwen4 1091 / 51.5, Qwen3.6 1544 / 69.5, Coder-30B
+1460 / 63.1, gpt-oss 2300 / 49.2, GLM 1091 / 35.0, Coder-Next 1045 / 42.0, Bolt 813 / 33.9, Flint
+1430 / 49.7, Bonsai 797 / 26.8, Qwen3.8-27B 374 / 6.8, gemma4 1421 / 55.5. All within run-to-run
+noise of the README table, so the table stays. Leads still 22 of 24.
