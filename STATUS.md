@@ -2566,3 +2566,28 @@ commit) and reports `mx` undefined. The else branch now has braces, and a stray 
 before an `if constexpr` in gemm_tile_i8 is gone. The sm_120 SASS is byte-identical before and
 after (cuobjdump -sass md5), so Linux behavior and the v0.8.1 gates and benches carry over.
 v0.8.1 has no GitHub release; v0.8.2 is the release.
+
+## sm_75 (Turing) port, experimental (2026-12-09)
+
+For the reddit RTX 2070 Super tester. Turing lacks cp.async, the k16 f16 mma and the s8 k16 / k32
+mmas, and has 64 KB of opt-in shared memory per block (sm_80+: 99 KB or more).
+
+1. Kernel fallbacks under `__CUDA_ARCH__ < 800`: cp16 / cp4 as plain loads (cp_commit / cp_wait1
+   no-ops, the callers' __syncthreads order them); s8 mmas as m8n8k16 pieces (integer, exact);
+   mma16816 as two m16n8k8 into a zeroed partial added to c once. Chaining both k8 on c put Bonsai
+   at 0.0205 > floor 0.0197; the partial gives 0.0191.
+2. Shared memory: `small_smem` (opt-in below att_dec_smem(512) / gemm8_q4_k / gemm8_q2_0, or
+   EOMOE_SMEM_MAX) sends dense Q4_K and Q2_0 prefill GEMMs to new gemm8_*_t64 kernels (GB_TI
+   tokens per tile, 58880 / 47616 B) and head-dim-512 decode to generic attention.
+3. build.rs takes "75-ptx" (PTX only, JIT by the driver); releases add 75.
+
+Test method on the RTX 5060: EOMOE_CUDA_ARCH=75-ptx with EOMOE_SMEM_MAX=65536, through an nvcc
+wrapper that lowers the PTX .version (CUDA 13.3 emits 9.3, driver 595 JITs up to 9.2). Isolation
+with sm_120 SASS: the cap alone passes Bonsai; forcing only the f16 mma fallback reproduces the
+drift; forcing the other fallbacks passes.
+
+gates72t (Turing paths): 41 of 43 suites ok. Two over their limits, top-1 never differs:
+gemma4 gpu_long_matches_oracle 0.2002 > 0.1902 (sm_120: 0.1851) and Flint
+gpu_accept_matches_plain_decode top-5 0.021 > 0.01. sm_120 SASS of every existing kernel is
+byte-identical and small_smem is false on sm_80+, so other GPUs are unchanged. Not yet run on a
+real Turing card.

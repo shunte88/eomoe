@@ -54,6 +54,17 @@ const fn g8_smem_rw(nt: usize, kb: usize, rw: usize, s16: bool) -> usize {
 /// gemm8_q4_k_l1's and gemm8_q4_k's dynamic shared memory (eomoe.cu G8_SMEM_L1M / G8_SMEM_M (GB_T, 2, 12)).
 const G8_SMEM_Q4K_L1: usize = 8 * ((128 + GEMM_T) * 20 + 4 * GEMM_T + 12 * 128 + 4 * 128);
 const G8_SMEM_Q4K: usize = 8 * ((128 + 2 * GEMM_T) * 20 + 2 * GEMM_T + 12 * 128 + 4 * 128 + GEMM_T);
+/// gemm8_q4_k_t64's: G8_SMEM_M(GB_TI, 2, 12).
+const G8_SMEM_Q4K_T64: usize = 8 * ((128 + 2 * GEMM_TI) * 20 + 2 * GEMM_TI + 12 * 128 + 4 * 128 + GEMM_TI);
+
+/// Whether the device's opt-in shared memory per block is under the biggest kernels'
+/// (attention_dec512, gemm8_q4_k, gemm8_q2_0): sm_75 has 64 KB, sm_80+ 99 KB or more.
+/// EOMOE_SMEM_MAX (bytes) caps it, to test the small path on a big GPU.
+fn small_smem(ctx: &CudaContext) -> Result<bool, String> {
+    let dev = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN).map_err(err)? as usize;
+    let cap = std::env::var("EOMOE_SMEM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    Ok(dev.min(cap) < att_dec_smem(512).max(G8_SMEM_Q4K).max(g8_smem(GEMM_T, 2, false)))
+}
 
 /// The int8 GEMMs' sub-blocks of 32 per step (GEMM_I8's KB).
 fn g8_kb(ty: GgmlType) -> usize {
@@ -139,13 +150,14 @@ const fn att_dec_smem(hd: usize) -> usize {
 }
 
 impl AttK {
-    fn load(f: &impl Fn(&str) -> Result<CudaFunction, String>, sfx: &str) -> Result<Self, String> {
+    /// small_smem: attention_dec512 does not fit (its decode falls back to `gen`).
+    fn load(f: &impl Fn(&str) -> Result<CudaFunction, String>, sfx: &str, small_smem: bool) -> Result<Self, String> {
         let g = |n: &str| f(&format!("{n}{sfx}"));
         Ok(Self {
             gen: g("attention")?,
             dec: [g("attention_dec64")?, g("attention_dec")?, g("attention_dec256")?, {
                 let f = g("attention_dec512")?;
-                f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, att_dec_smem(512) as i32).map_err(|e| format!("attention_dec512 shared memory: {e}"))?;
+                if !small_smem { f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, att_dec_smem(512) as i32).map_err(|e| format!("attention_dec512 shared memory: {e}"))?; }
                 f
             }],
             tc: [g("attention_tc64")?, g("attention_tc")?, g("attention_tc256")?, g("attention_tc512")?, g("attention_tc256_hl")?],
@@ -243,6 +255,10 @@ struct Kernels {
     gemm8_q2_0_l1: CudaFunction,
     gemm8_q4_k_l1: CudaFunction,
     gemm8_q4_k: CudaFunction,
+    gemm8_q4_k_t64: CudaFunction,
+    gemm8_q2_0_t64: CudaFunction,
+    /// The device's per-block shared memory is under the biggest kernels' (sm_75: 64 KB, `small_smem`).
+    small_smem: bool,
     gemm8_q2_0_ids: CudaFunction,
     gemm8_iq2_xxs_ids: CudaFunction,
     gemm8_iq2_s_ids: CudaFunction,
@@ -659,6 +675,7 @@ impl GpuModel {
     pub fn with_kv(g: Gguf, n_ctx: usize, cache_mib: usize, n_seq: usize, kvt: KvType) -> Result<Self, String> {
         let w = Weights::load(g)?;
         let ctx = CudaContext::new(0).map_err(err)?;
+        let small_smem = small_smem(&ctx)?;
         let stream = ctx.default_stream();
         let m = ctx.load_module(Ptx::from_binary(FATBIN.to_vec())).map_err(err)?;
         let f = |n: &str| m.load_function(n).map_err(err);
@@ -728,7 +745,10 @@ impl GpuModel {
             qsa_pool: f("qsa_pool")?,
             qsa_score: f("qsa_score")?,
             qsa_select: f("qsa_select")?,
-            att: [AttK::load(&f, "")?, AttK::load(&f, "_q8")?, AttK::load(&f, "_q4")?],
+            att: [AttK::load(&f, "", small_smem)?, AttK::load(&f, "_q8", small_smem)?, AttK::load(&f, "_q4", small_smem)?],
+            gemm8_q4_k_t64: f("gemm8_q4_k_t64")?,
+            gemm8_q2_0_t64: f("gemm8_q2_0_t64")?,
+            small_smem,
             attn_merge: f("attn_merge")?,
             attention_mla: f("attention_mla")?,
             attention_mla_tc: f("attention_mla_tc")?,
@@ -773,10 +793,11 @@ impl GpuModel {
             ple_conv_state: f("ple_conv_state")?,
         };
         // Past the 48 KB static default: the int8 GEMMs' double-buffered tiles.
-        for (f, nt, ty, l1) in [(&k.gemm8_q2_0, GEMM_T, GgmlType::Q2_0, false), (&k.gemm8_q2_0_l1, GEMM_T, GgmlType::Q2_0, true), (&k.gemm8_q2_0_ids, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_mxfp4, GEMM_T, GgmlType::MXFP4, false), (&k.gemm8_mxfp4_ids, GEMM_TI, GgmlType::MXFP4, false)] {
+        for (f, nt, ty, l1) in [(&k.gemm8_q2_0_t64, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_q2_0_l1, GEMM_T, GgmlType::Q2_0, true), (&k.gemm8_q2_0_ids, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_mxfp4, GEMM_T, GgmlType::MXFP4, false), (&k.gemm8_mxfp4_ids, GEMM_TI, GgmlType::MXFP4, false)] {
             f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, g8_smem(nt, g8_kb(ty), l1) as i32).map_err(|e| format!("gemm8 shared memory: {e}"))?;
         }
-        for (f, b) in [(&k.gemm8_q4_k_l1, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k, G8_SMEM_Q4K)] {
+        let big = [(&k.gemm8_q2_0, g8_smem(GEMM_T, 2, false)), (&k.gemm8_q4_k, G8_SMEM_Q4K)];
+        for (f, b) in [(&k.gemm8_q4_k_l1, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_t64, G8_SMEM_Q4K_T64)].into_iter().chain(big.into_iter().filter(|_| !small_smem)) {
             f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, b as i32).map_err(|e| format!("gemm8 shared memory: {e}"))?;
         }
 
@@ -1343,6 +1364,10 @@ impl GpuModel {
         // level (as llama.cpp's MMQ); elsewhere that is too coarse (GLM long prefill p50 0.008 ->
         // 0.035), so x goes at two levels (qh + ql / 254).
         if m.ty == GgmlType::Q4_K && ntok >= GEMM_MIN && ntok * m.k <= self.x8_len && m.k.is_multiple_of(256) {
+            if !q4l1 && self.k.small_smem {
+                let x = self.quant_x8(x, m.k, ntok, 2);
+                return launch!(self, self.k.gemm8_q4_k_t64, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_TI) as u32, 1), 128, G8_SMEM_Q4K_T64, [p, rb, k, x, y, n, ti, n]);
+            }
             let (f, qb, smem) = if q4l1 { (&self.k.gemm8_q4_k_l1, 1, G8_SMEM_Q4K_L1) } else { (&self.k.gemm8_q4_k, 2, G8_SMEM_Q4K) };
             let x = self.quant_x8(x, m.k, ntok, qb);
             return launch!(self, f, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_T) as u32, 1), 256, smem, [p, rb, k, x, y, n, ti]);
@@ -1379,6 +1404,10 @@ impl GpuModel {
         let bs = if ntok >= GEMM_MIN { 256 } else { 128 }; // gemm_*: 256 threads
         if Self::mm_strided(m, ntok) {
             let x = self.quant_x8(x, m.k, ntok, if l1 { 1 } else { g8_kb(m.ty) });
+            if m.ty == GgmlType::Q2_0 && !l1 && self.k.small_smem {
+                let (smem, ys) = (g8_smem(GEMM_TI, 2, false), yst as i32);
+                return launch!(self, self.k.gemm8_q2_0_t64, (gx as u32, ntok.div_ceil(GEMM_TI) as u32, 1), 128, smem, [p, rb, k, x, y, n, ti, ys]);
+            }
             let (smem, ys) = (g8_smem(GEMM_T, g8_kb(m.ty), l1), yst as i32);
             return launch!(self, f, (gx as u32, gy as u32, 1), bs, smem, [p, rb, k, x, y, n, ti, ys]);
         }
@@ -2015,7 +2044,7 @@ impl GpuModel {
                   // Tensor cores (prefill) and the dec kernels (decode), hd 64/128/256/512 with sinks
                   // and window.
                   let tc_ok = !small && matches!(hd, 64 | 128 | 256 | 512) && gq <= 64;
-                  let dec_ok = small && matches!(hd, 64 | 128 | 256 | 512) && gq <= 8;
+                  let dec_ok = small && (matches!(hd, 64 | 128 | 256) || hd == 512 && !self.k.small_smem) && gq <= 8;
                   assert!(selp == 0 || tc_ok || dec_ok, "QSA needs the tc / dec attention kernels");
                   if tc_ok || dec_ok {
                     // Decode (<= 4 tokens): attention_dec, one row per warp. Prefill: tensor-core

@@ -6,7 +6,7 @@
 
 A single-binary Rust server that runs mixture-of-experts and hybrid models (Q4_K_M / Q4_0 / MXFP4 / NVFP4 / IQ2_XXS / IQ2_S / ternary Q2_0 GGUF) on one 8 GB GPU: Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, Qwen3-Coder-Next, gpt-oss-20b, GLM-4.7-Flash, gemma-4-26B-A4B, Qwen3.8-27B, Qwen3.8-Flash-Next (125B-A6B), Ternary-Bonsai-2.5-27B, Nemotron 3.5 Bolt (74B-A9B) and Recursive Flint 1.1 (40B-A2.5B). It speaks the same HTTP APIs as llama-server, so Claude Code, Codex and OpenAI clients work unchanged.
 
-NVIDIA GPUs only (CUDA, sm_80 and newer); there is no AMD, Vulkan or ROCm backend. Hardware, coding ability and long-session questions: [docs/faq.md](docs/faq.md).
+NVIDIA GPUs only (CUDA, sm_80 and newer, plus experimental sm_75 / RTX 20xx); there is no AMD, Vulkan or ROCm backend. Hardware, coding ability and long-session questions: [docs/faq.md](docs/faq.md).
 
 Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 22 of the 24 numbers, ties one and trails on one (decode on dense Qwen3.8):
 

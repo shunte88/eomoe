@@ -1,7 +1,7 @@
 // Compiles kernels/eomoe.cu to a fatbin (SASS, so no driver PTX JIT is needed) that
 // src/gpu.rs embeds and loads by kernel name.
 // NVCC overrides the compiler path, EOMOE_CUDA_ARCH the SMs, comma-separated (default 120 = Blackwell
-// consumer; releases build 80,86,89,90,100,120: the mma kernels need sm_80+).
+// consumer; releases build 75,80,86,89,90,100,120; sm_75 takes the kernels' __CUDA_ARCH__ < 800 paths).
 // Also stamps the build time for `eomoe --version` (EOMOE_BUILT), so it reruns on src/ changes
 // and skips nvcc when the fatbin is current.
 use std::{env, fs, path::PathBuf, process::Command};
@@ -24,7 +24,11 @@ fn main() {
     }
     let st = Command::new(&nvcc)
         .args(["-fatbin", "-O3", "-std=c++17"])
-        .args(arch.split(',').map(|a| format!("-gencode=arch=compute_{a},code=sm_{a}")))
+        // "75-ptx": PTX only, JIT-compiled by the driver (runs the sm_75 paths on a newer GPU).
+        .args(arch.split(',').map(|a| match a.strip_suffix("-ptx") {
+            Some(p) => format!("-gencode=arch=compute_{p},code=compute_{p}"),
+            None => format!("-gencode=arch=compute_{a},code=sm_{a}"),
+        }))
         // A newer MSVC STL refuses an older nvcc; the kernels use no STL.
         .args((env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")).then_some("-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"))
         .arg("-o")

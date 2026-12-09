@@ -6,7 +6,8 @@ Answers as of 2026-11-29. Measured numbers come from [STATUS.md](../STATUS.md) (
 
 NVIDIA only. The kernels are CUDA with tensor-core `mma` instructions; there is no AMD, Intel, Vulkan or ROCm backend, and none is planned.
 
-- Release builds carry kernels for sm_80 and newer (Ampere, Ada, Hopper, Blackwell): `EOMOE_CUDA_ARCH=80,86,89,90,100,120`.
+- Release builds carry kernels for sm_80 and newer (Ampere, Ada, Hopper, Blackwell), plus experimental sm_75 (Turing, RTX 20xx): `EOMOE_CUDA_ARCH=75,80,86,89,90,100,120`.
+- sm_75 is experimental. Turing lacks some tensor-core instructions and has 64 KB of shared memory per block, so it runs slower fallback code. On a simulated Turing setup, 41 of the 43 test suites pass. The other two (gemma-4 long prompts, Flint draft checks) are a little over their accuracy limits, but the top token never changes. It has not been run on a real RTX 20xx card yet.
 - Development and every gate run on an sm_120 card (RTX 5060). Ampere cards such as the RTX 3050 get compiled kernels, but they have not been run on real Ampere hardware yet.
 - 8 GB of VRAM is the design target.
 

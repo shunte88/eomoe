@@ -1198,10 +1198,23 @@ MM_HEADS(q8_0)
 // block splits x[t0..][k0..k0+31] into f16 hi + lo and sums each 16. Per 16 of K: p = q.x (two
 // mmas), acc += sc * p - mn * sum(x), in f32. Weights are exact, activations ~f32. Row strides of
 // 40 halves keep the fragment loads bank-conflict free.
+// sm_75 (Turing) has no k16 f16 mma: two k8 ones, k 0-7 (a0, a1, b0) then k 8-15 (a2, a3, b1),
+// into a zeroed partial added to c once. Chaining them on c rounds at c's scale twice per 16
+// (Bonsai gate mean 0.0205 > floor 0.0197).
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[2]), "r"(a[3]), "r"(b1));
+#pragma unroll
+    for (int i = 0; i < 4; i++) c[i] += d[i];
+#endif
 }
 __device__ __forceinline__ void split_h2(float x, float y, uint32_t& hi, uint32_t& lo) {
     const __half2 h = __floats2half2_rn(x, y);
@@ -1666,16 +1679,31 @@ extern "C" __global__ void __launch_bounds__(128) swiglu_hadamard1024_q8(const f
 // residual in units of d / 254), ~16 bits against the block's amax (one level was 13x the f32
 // error of f16 hi+lo on gpt-oss). Per 16 rows x 8 tokens x 32: p = W.qh (mma.m16n8k32 s8),
 // p *= 254, p += W.ql, acc += p * (weight scale * d / 254). Same block / warp layout as gemm_tile.
-__device__ __forceinline__ void mma16832s8(int* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+// sm_75: m8n8k16 s8 (rows g of a0 / b, c0 c1) per 8-row half; integer, so bit-identical.
+__device__ __forceinline__ void mma8816s8(int& c0, int& c1, uint32_t a, uint32_t b) {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
 }
 // The k32 mma's halves: a0, a1 / b0 are its k 0-15 fragments, a2, a3 / b1 its k 16-31 ones.
 __device__ __forceinline__ void mma16816s8(int* c, uint32_t a0, uint32_t a1, uint32_t b) {
+#if __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(b));
+#else
+    mma8816s8(c[0], c[1], a0, b);
+    mma8816s8(c[2], c[3], a1, b);
+#endif
+}
+__device__ __forceinline__ void mma16832s8(int* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    mma16816s8(c, a[0], a[1], b0);
+    mma16816s8(c, a[2], a[3], b1);
+#endif
 }
 // 4 e2m1 nibbles (one per byte, 0..15) -> 4 doubled-e2m1 int8.
 __device__ __forceinline__ uint32_t e2m1x2_s8x4(uint32_t b) {
@@ -1812,13 +1840,30 @@ __device__ __forceinline__ void ldsm4(uint32_t* r, const void* p) {
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"((unsigned)__cvta_generic_to_shared(p)));
 }
 // n (16 or 0: zero fill) bytes global -> shared, async (cp.async; land at cp_wait).
+// sm_75 has no cp.async: plain loads, landed at once (the callers' __syncthreads still order them).
 __device__ __forceinline__ void cp16(void* s, const void* g, int n) {
+#if __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"((unsigned)__cvta_generic_to_shared(s)), "l"(g), "r"(n));
+#else
+    *(uint4*)s = n ? *(const uint4*)g : make_uint4(0, 0, 0, 0);
+#endif
 }
 __device__ __forceinline__ void cp4(void* s, const void* g, int n) {
+#if __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"((unsigned)__cvta_generic_to_shared(s)), "l"(g), "r"(n));
+#else
+    *(uint32_t*)s = n ? *(const uint32_t*)g : 0u;
+#endif
 }
+#if __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_all;" ::: "memory"); }
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+__device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1;" ::: "memory"); }
+#else
+__device__ __forceinline__ void cp_wait() {}
+__device__ __forceinline__ void cp_commit() {}
+__device__ __forceinline__ void cp_wait1() {}
+#endif
 // gemm_f32 for few output tiles (Bonsai's 96-row ssm_alpha + beta: 64 x 64 tiles leave 8 blocks
 // waiting on loads): 32 rows x 16 tokens per block, 4 x 2 outputs per thread, k steps of 64 in a
 // 3-stage cp.async pipeline. Same k-ascending FMA chain per output: bit-identical to gemm_f32.
@@ -1841,12 +1886,12 @@ extern "C" __global__ void __launch_bounds__(64) gemm_f32_s(const uint8_t* w, un
                 cp4(&xs[b][kk][rr], x + (size_t)t * k + k0 + kk, t0 + rr < T ? 4 : 0);
             }
         }
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        cp_commit();
     };
     float acc[4][2] = {};
     for (int s = 0; s < ST - 1; s++) issue(s);
     for (int s = 0; s < nk; s++) {
-        asm volatile("cp.async.wait_group 1;" ::: "memory");
+        cp_wait1();
         __syncthreads();  // stage s landed for all; stage s - 1 consumed by all
         issue(s + ST - 1);
         const int b = s % ST;
@@ -2191,6 +2236,20 @@ extern "C" __global__ void __launch_bounds__(256) gemm8_q4_k_l1(const uint8_t* w
     gemm_tile_i8<q8blk_q4_k, q8dec_q4_k, GB_T, 2, 2, true, true, 12, woff_q4_k>(w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, 0, min(GB_T, T - t0), acc, g8sm);
     gemm_store<GB_T, 2>(y, n_rows, n_rows, r0, t0, T, acc);
 }
+
+// Under 80 KB of shared memory per block (sm_75: 64 KB): the dense GEMMs past it (gemm8_q4_k,
+// gemm8_q2_0) at GB_TI tokens per tile, the _ids layout (block 128). Same per-output sums.
+#define GEMM8_T64(name, KB, MIN, RW, WOFF)                                                           \
+    extern "C" __global__ void __launch_bounds__(128) gemm8_##name##_t64(const uint8_t* w, unsigned long long row_bytes, int k, \
+                                                                     const uint32_t* x8, float* y, int n_rows, int T, int yst) { \
+        extern __shared__ __align__(16) uint8_t g8sm[];                                            \
+        const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_TI;                                 \
+        float acc[2][GB_TI / 8][4] = {};                                                           \
+        gemm_tile_i8<q8blk_##name, q8dec_##name, GB_TI, 1, KB, false, MIN, RW, WOFF>(w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, 0, min(GB_TI, T - t0), acc, g8sm); \
+        gemm_store<GB_TI, 1>(y, yst, n_rows, r0, t0, T, acc);                                      \
+    }
+GEMM8_T64(q4_k, 2, true, 12, woff_q4_k)
+GEMM8_T64(q2_0, 2, false, 5, woff_lin)
 
 // Row-wise RMSNorm, y may alias x. grid rows.
 __device__ __forceinline__ void rmsnorm_row(float* yr, const float* xr, const float* w, int n, float eps) {
@@ -3246,8 +3305,6 @@ extern "C" __global__ void gated_delta(const float* c, int ch, const float* dn, 
 #define GDT_T 8
 #define GDT_LS 20
 #define GDT_KS (8 * GDT_LS)
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
-__device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1;" ::: "memory"); }
 extern "C" __global__ void __launch_bounds__(128) gated_delta_t(const float* c, int ch, const float* dn, int dn_stride,
                                                                       int beta_off, int alpha_off, const float* dt, const float* a,
                                                                       float* state, float* out, int out_stride, int nk, int nv, int n, int rep, int persist) {
