@@ -2599,4 +2599,5 @@ real Turing card.
 - Review fixes: the Bolt engine now runs the same device check; the Q2_0 small-tile branch uses `g8_kb` instead of a literal 2; the shared-memory attribute loop is a plain `if`; the kernel comment names the real ~81 KB threshold.
 - `eomoe grok` launches Grok Build (xAI) on the Chat Completions endpoint. It writes `$EOMOE_HOME/grok/config.toml` on every launch (one `eomoe` model, the server's context size, default model) and sets `GROK_HOME` there, so the user's `~/.grok` and xAI login are untouched; auto-update is off. Smoke test: Grok 1.0.106 headless (`-p ... --yolo`) on Coder-30B at 64K fixed a one-line bug in 42 s, no xAI login.
 - Gates: gates73 43/43 on sm_120 before the review fixes; after them clippy clean, lib 65/65, phase20_bolt 9/9, phase19_bonsai with `EOMOE_SMEM_MAX=65536` green. Kernel change is comment-only.
+- Released 2026-12-09: all Release jobs green (Linux x86_64 + aarch64, Windows, Docker amd64 + arm64), notes applied.
 - Turing stays experimental: 41 of 43 suites on the simulated Turing setup (the two over-floor ones never change top-1), and no real RTX 20xx test yet.
