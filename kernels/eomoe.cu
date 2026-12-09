@@ -1991,7 +1991,6 @@ __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long lon
             if (WN == 1 && (tn + 8 * n + 8 <= ts || tn + 8 * n >= te)) continue;
             uint32_t bx[KB][4];
             const int t = c * NT + tn + 8 * n + lr;
-#pragma unroll
             if constexpr (L1) {
                 static_assert(KB == 2, "L1 loads both sub-blocks' qh in one ldmatrix");
                 uint32_t r[4];
@@ -2586,16 +2585,17 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc
                     mma16816(sc[n], al, b0, b1);
                 }
             }
-        } else
+        } else {
 #pragma unroll
-        for (int n = 0; n < NS; n++) {
-            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+            for (int n = 0; n < NS; n++) {
+                sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
 #pragma unroll
-            for (int kk = 0; kk < NK; kk++) {
-                const __half* kr = &sk[8 * n + g][16 * kk + 2 * tq];
-                const uint32_t b0 = *(const uint32_t*)kr, b1 = *(const uint32_t*)(kr + 8);
-                mma16816(sc[n], qh[kk], b0, b1);
-                if constexpr (LO) mma16816(sc[n], ql[kk], b0, b1);
+                for (int kk = 0; kk < NK; kk++) {
+                    const __half* kr = &sk[8 * n + g][16 * kk + 2 * tq];
+                    const uint32_t b0 = *(const uint32_t*)kr, b1 = *(const uint32_t*)(kr + 8);
+                    mma16816(sc[n], qh[kk], b0, b1);
+                    if constexpr (LO) mma16816(sc[n], ql[kk], b0, b1);
+                }
             }
         }
         float mx[2] = {-INFINITY, -INFINITY};

@@ -2557,3 +2557,12 @@ prefill / decode tok/s: Flash-Next 566 / 23.2, Qwen4 1091 / 51.5, Qwen3.6 1544 /
 1460 / 63.1, gpt-oss 2300 / 49.2, GLM 1091 / 35.0, Coder-Next 1045 / 42.0, Bolt 813 / 33.9, Flint
 1430 / 49.7, Bonsai 797 / 26.8, Qwen3.8-27B 374 / 6.8, gemma4 1421 / 55.5. All within run-to-run
 noise of the README table, so the table stays. Leads still 22 of 24.
+
+## v0.8.2: Windows build fix (2026-12-09)
+
+The v0.8.1 Windows release build failed: MSVC-hosted nvcc misparses `} else` followed by
+`#pragma unroll` and a brace-less `for` (attention_tc_impl's plain-Q score loop, from the tc512
+commit) and reports `mx` undefined. The else branch now has braces, and a stray `#pragma unroll`
+before an `if constexpr` in gemm_tile_i8 is gone. The sm_120 SASS is byte-identical before and
+after (cuobjdump -sass md5), so Linux behavior and the v0.8.1 gates and benches carry over.
+v0.8.1 has no GitHub release; v0.8.2 is the release.
