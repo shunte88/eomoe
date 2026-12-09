@@ -246,6 +246,7 @@ impl GpuModel {
             return Err(format!("nemotron_h: mamba_scan takes d_state 128, not {}", cpu.d_state));
         }
         let ctx = CudaContext::new(0).map_err(err)?;
+        crate::gpu::check_device(&ctx)?;
         let stream = ctx.default_stream();
         let m = ctx.load_module(Ptx::from_binary(FATBIN.to_vec())).map_err(err)?;
         let f = |n: &str| m.load_function(n).map_err(err);

@@ -2237,8 +2237,9 @@ extern "C" __global__ void __launch_bounds__(256) gemm8_q4_k_l1(const uint8_t* w
     gemm_store<GB_T, 2>(y, n_rows, n_rows, r0, t0, T, acc);
 }
 
-// Under 80 KB of shared memory per block (sm_75: 64 KB): the dense GEMMs past it (gemm8_q4_k,
-// gemm8_q2_0) at GB_TI tokens per tile, the _ids layout (block 128). Same per-output sums.
+// Under ~81 KB of shared memory per block (att_dec_smem(512); sm_75 has 64 KB): the dense
+// GEMMs past it (gemm8_q4_k, gemm8_q2_0) at GB_TI tokens per tile, the _ids layout (block
+// 128). Same per-output sums.
 #define GEMM8_T64(name, KB, MIN, RW, WOFF)                                                           \
     extern "C" __global__ void __launch_bounds__(128) gemm8_##name##_t64(const uint8_t* w, unsigned long long row_bytes, int k, \
                                                                      const uint32_t* x8, float* y, int n_rows, int T, int yst) { \

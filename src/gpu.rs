@@ -60,10 +60,25 @@ const G8_SMEM_Q4K_T64: usize = 8 * ((128 + 2 * GEMM_TI) * 20 + 2 * GEMM_TI + 12 
 /// Whether the device's opt-in shared memory per block is under the biggest kernels'
 /// (attention_dec512, gemm8_q4_k, gemm8_q2_0): sm_75 has 64 KB, sm_80+ 99 KB or more.
 /// EOMOE_SMEM_MAX (bytes) caps it, to test the small path on a big GPU.
+/// The GPU's compute capability; refuses GPUs older than sm_75, which have no kernels in the binary.
+pub(crate) fn check_device(ctx: &CudaContext) -> Result<(i32, i32), String> {
+    use cudarc::driver::sys::CUdevice_attribute as A;
+    let cc = (ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR).map_err(err)?, ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR).map_err(err)?);
+    if cc < (7, 5) {
+        return Err(format!("this GPU is sm_{}{}; eomoe needs sm_75 (RTX 20xx) or newer", cc.0, cc.1));
+    }
+    Ok(cc)
+}
+
 fn small_smem(ctx: &CudaContext) -> Result<bool, String> {
+    let cc = check_device(ctx)?;
     let dev = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN).map_err(err)? as usize;
     let cap = std::env::var("EOMOE_SMEM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
-    Ok(dev.min(cap) < att_dec_smem(512).max(G8_SMEM_Q4K).max(g8_smem(GEMM_T, 2, false)))
+    let small = dev.min(cap) < att_dec_smem(512).max(G8_SMEM_Q4K).max(g8_smem(GEMM_T, 2, false));
+    if small {
+        eprintln!("eomoe: sm_{}{} with {} KB of shared memory per block: using the smaller-tile kernels", cc.0, cc.1, dev.min(cap) / 1024);
+    }
+    Ok(small)
 }
 
 /// The int8 GEMMs' sub-blocks of 32 per step (GEMM_I8's KB).
@@ -796,8 +811,11 @@ impl GpuModel {
         for (f, nt, ty, l1) in [(&k.gemm8_q2_0_t64, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_q2_0_l1, GEMM_T, GgmlType::Q2_0, true), (&k.gemm8_q2_0_ids, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_mxfp4, GEMM_T, GgmlType::MXFP4, false), (&k.gemm8_mxfp4_ids, GEMM_TI, GgmlType::MXFP4, false)] {
             f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, g8_smem(nt, g8_kb(ty), l1) as i32).map_err(|e| format!("gemm8 shared memory: {e}"))?;
         }
-        let big = [(&k.gemm8_q2_0, g8_smem(GEMM_T, 2, false)), (&k.gemm8_q4_k, G8_SMEM_Q4K)];
-        for (f, b) in [(&k.gemm8_q4_k_l1, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_t64, G8_SMEM_Q4K_T64)].into_iter().chain(big.into_iter().filter(|_| !small_smem)) {
+        let mut sized = vec![(&k.gemm8_q4_k_l1, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_t64, G8_SMEM_Q4K_T64)];
+        if !small_smem {
+            sized.extend([(&k.gemm8_q2_0, g8_smem(GEMM_T, 2, false)), (&k.gemm8_q4_k, G8_SMEM_Q4K)]);
+        }
+        for (f, b) in sized {
             f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, b as i32).map_err(|e| format!("gemm8 shared memory: {e}"))?;
         }
 
@@ -1405,7 +1423,7 @@ impl GpuModel {
         if Self::mm_strided(m, ntok) {
             let x = self.quant_x8(x, m.k, ntok, if l1 { 1 } else { g8_kb(m.ty) });
             if m.ty == GgmlType::Q2_0 && !l1 && self.k.small_smem {
-                let (smem, ys) = (g8_smem(GEMM_TI, 2, false), yst as i32);
+                let (smem, ys) = (g8_smem(GEMM_TI, g8_kb(m.ty), false), yst as i32);
                 return launch!(self, self.k.gemm8_q2_0_t64, (gx as u32, ntok.div_ceil(GEMM_TI) as u32, 1), 128, smem, [p, rb, k, x, y, n, ti, ys]);
             }
             let (smem, ys) = (g8_smem(GEMM_T, g8_kb(m.ty), l1), yst as i32);

@@ -2591,3 +2591,12 @@ gemma4 gpu_long_matches_oracle 0.2002 > 0.1902 (sm_120: 0.1851) and Flint
 gpu_accept_matches_plain_decode top-5 0.021 > 0.01. sm_120 SASS of every existing kernel is
 byte-identical and small_smem is false on sm_80+, so other GPUs are unchanged. Not yet run on a
 real Turing card.
+
+## v0.8.3: one binary for sm_75 and newer, Grok Build launcher (2026-12-09)
+
+- One release binary covers every supported GPU. The fatbin holds SASS for 75, 80, 86, 89, 90, 100 and 120, and the driver picks the right one. At startup eomoe reads the GPU's opt-in shared memory per block. Under ~81 KB (Turing has 64 KB) it uses the smaller-tile kernels and prints one notice line. Nothing to configure.
+- GPUs older than sm_75 get a clear error (`check_device`, shared by the main engine and Bolt) instead of a failed kernel load.
+- Review fixes: the Bolt engine now runs the same device check; the Q2_0 small-tile branch uses `g8_kb` instead of a literal 2; the shared-memory attribute loop is a plain `if`; the kernel comment names the real ~81 KB threshold.
+- `eomoe grok` launches Grok Build (xAI) on the Chat Completions endpoint. It writes `$EOMOE_HOME/grok/config.toml` on every launch (one `eomoe` model, the server's context size, default model) and sets `GROK_HOME` there, so the user's `~/.grok` and xAI login are untouched; auto-update is off. Smoke test: Grok 1.0.106 headless (`-p ... --yolo`) on Coder-30B at 64K fixed a one-line bug in 42 s, no xAI login.
+- Gates: gates73 43/43 on sm_120 before the review fixes; after them clippy clean, lib 65/65, phase20_bolt 9/9, phase19_bonsai with `EOMOE_SMEM_MAX=65536` green. Kernel change is comment-only.
+- Turing stays experimental: 41 of 43 suites on the simulated Turing setup (the two over-floor ones never change top-1), and no real RTX 20xx test yet.

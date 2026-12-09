@@ -6,7 +6,7 @@
 
 A single-binary Rust server that runs mixture-of-experts and hybrid models (Q4_K_M / Q4_0 / MXFP4 / NVFP4 / IQ2_XXS / IQ2_S / ternary Q2_0 GGUF) on one 8 GB GPU: Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, Qwen3-Coder-Next, gpt-oss-20b, GLM-4.7-Flash, gemma-4-26B-A4B, Qwen3.8-27B, Qwen3.8-Flash-Next (125B-A6B), Ternary-Bonsai-2.5-27B, Nemotron 3.5 Bolt (74B-A9B) and Recursive Flint 1.1 (40B-A2.5B). It speaks the same HTTP APIs as llama-server, so Claude Code, Codex and OpenAI clients work unchanged.
 
-NVIDIA GPUs only (CUDA, sm_80 and newer, plus experimental sm_75 / RTX 20xx); there is no AMD, Vulkan or ROCm backend. Hardware, coding ability and long-session questions: [docs/faq.md](docs/faq.md).
+NVIDIA GPUs only (CUDA, sm_80 and newer; sm_75 / RTX 20xx is experimental, slower, and not yet tested on a real card); there is no AMD, Vulkan or ROCm backend. Hardware, coding ability and long-session questions: [docs/faq.md](docs/faq.md).
 
 Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 22 of the 24 numbers, ties one and trails on one (decode on dense Qwen3.8):
 
@@ -42,6 +42,7 @@ cargo build --release
 ./target/release/eomoe opencode         # opencode on the local server
 ./target/release/eomoe openclaw chat    # OpenClaw on the local server
 ./target/release/eomoe hermes           # Hermes Agent on the local server (needs serve --ctx-size 65536)
+./target/release/eomoe grok             # Grok Build on the local server
 ./target/release/eomoe top              # live dashboard: requests, cache hits, tok/s, memory
 ./target/release/eomoe check            # streamed smoke test of both APIs
 ```
@@ -49,6 +50,8 @@ cargo build --release
 ![eomoe top: five replies being written at once on Qwen3-Coder-30B](assets/top-busy.png)
 
 `install` also installs Hermes Agent from its lockfile if `git` and `uv` are on PATH; otherwise `eomoe hermes` runs a `hermes` already on PATH. A Hermes bug-fix session on Qwen3.6 at 64K takes 35 s.
+
+`eomoe grok` runs Grok Build (install it with xAI's `curl -fsSL https://x.ai/cli/install.sh | bash`). eomoe gives it its own config under eomoe's home, so your `~/.grok` settings and xAI login are left alone and no xAI account is needed. Headless: `eomoe grok -p "fix the failing test" --yolo`. A Grok Build bug-fix session on Coder-30B at 64K takes 42 s.
 
 `install` reuses an existing reference install (`~/.local/share/local-code-llm`) instead of downloading again. eomoe's own home is `$EOMOE_HOME`, by default `~/.local/share/eomoe`.
 

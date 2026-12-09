@@ -40,6 +40,8 @@ pub enum Command {
     Openclaw(ClientArgs),
     /// Launch Hermes Agent on the local Chat Completions endpoint (e.g. `eomoe hermes -z "fix the test"`)
     Hermes(ClientArgs),
+    /// Launch Grok Build on the local Chat Completions endpoint (e.g. `eomoe grok -p "fix the test"`)
+    Grok(ClientArgs),
     /// Live dashboard of a running server: requests, tokens, cache hits, decode speed, memory
     Top(ClientArgs),
     /// List third-party components and their licenses
@@ -437,6 +439,31 @@ pub fn hermes(a: &ClientArgs) -> Result<(), String> {
     exec(c.env("HERMES_HOME", &dir).args(&a.args))
 }
 
+/// Grok Build's config.toml: one `eomoe` model on the server, made the default.
+fn grok_config(base: &str, key: Option<&str>, ctx: usize) -> String {
+    let q = |v: &str| serde_json::Value::from(v).to_string(); // a JSON string is a valid TOML string
+    format!(
+        "# Written by `eomoe grok` on every launch.\n[models]\ndefault = \"eomoe\"\n\n[model.eomoe]\nmodel = \"local-code\"\nname = \"eomoe\"\nbase_url = {}\napi_key = {}\napi_backend = \"chat_completions\"\ncontext_window = {ctx}\nmax_completion_tokens = 8192\n",
+        q(&format!("{base}/v1")),
+        q(key.unwrap_or("local"))
+    )
+}
+
+/// Replace this process with Grok Build, its config under eomoe's home (GROK_HOME). Runs the
+/// `grok` that xAI's installer puts in ~/.grok/bin, else the one on PATH.
+pub fn grok(a: &ClientArgs) -> Result<(), String> {
+    let dir = home().join("grok");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Private: it holds the API key.
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(|e| e.to_string())?;
+    let path = dir.join("config.toml");
+    std::fs::write(&path, grok_config(&a.base(), a.api_key.as_deref(), a.ctx())).map_err(|e| format!("{}: {e}", path.display()))?;
+    let own = PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default()).join(".grok/bin/grok");
+    let mut c = Proc::new(if own.exists() { own } else { "grok".into() });
+    exec(c.env("GROK_HOME", &dir).env("GROK_DISABLE_AUTOUPDATER", "1").args(&a.args))
+}
+
 #[cfg(unix)]
 fn exec(c: &mut Proc) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
@@ -456,6 +483,15 @@ pub const ABOUT: &str = include_str!("about.txt");
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn grok_config_points_the_default_model_at_the_server() {
+        let t = super::grok_config("http://127.0.0.1:8080", Some("k\"ey"), 65536);
+        assert!(t.contains("default = \"eomoe\""));
+        assert!(t.contains("base_url = \"http://127.0.0.1:8080/v1\""));
+        assert!(t.contains("api_key = \"k\\\"ey\""));
+        assert!(t.contains("context_window = 65536"));
+    }
+
     #[test]
     fn openclaw_config_merges_provider_and_keeps_user_settings() {
         let user = serde_json::json!({"channels": {"telegram": {"enabled": true}}, "agents": {"defaults": {"model": "openai/gpt-5", "timeoutSeconds": 60}}, "models": {"mode": "replace"}});
