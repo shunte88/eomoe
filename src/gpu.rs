@@ -537,7 +537,8 @@ pub struct GpuModel {
     meta_host: PinnedHostSlice<u8>,
     /// Hybrid decode: experts that miss the cache run on the CPU (`cpu_moe`) while the GPU runs
     /// the resident ones and a share of the misses (ADMIT_NUM/ADMIT_DEN), uploaded to become
-    /// resident. Off: misses are uploaded and run on the GPU, batch-invariant.
+    /// resident. Off: misses are uploaded and run on the GPU, batch-invariant. Default: on when
+    /// the CPU has AVX2 + FMA (`cpu_moe::has_simd`).
     hybrid: bool,
     /// Largest MoE ubatch that goes through the expert cache (CACHE_MAX_BATCH, fewer when a
     /// group's slots can't hold that many tokens' experts); larger ones stream.
@@ -1218,7 +1219,7 @@ impl GpuModel {
             stats: CacheStats::default(),
             host,
             meta_host,
-            hybrid: true,
+            hybrid: crate::cpu_moe::has_simd(),
             cache_max,
             cpu_out: cpu_out.into(),
             s,
@@ -2011,7 +2012,7 @@ impl GpuModel {
                   // ponytail: dec kernels take gq <= 8; wider GQA (Flash-Next, 12) decodes on the tc
                   // (prefill) path. A dec variant for gq 12 if Flash-Next attention decode shows up hot.
                   let small = tc <= 4 && gq <= 8;
-                  // Tensor cores (prefill) and the dec kernels (decode), hd 64/128/256 with sinks
+                  // Tensor cores (prefill) and the dec kernels (decode), hd 64/128/256/512 with sinks
                   // and window.
                   let tc_ok = !small && matches!(hd, 64 | 128 | 256 | 512) && gq <= 64;
                   let dec_ok = small && matches!(hd, 64 | 128 | 256 | 512) && gq <= 8;

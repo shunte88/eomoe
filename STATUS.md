@@ -2541,3 +2541,13 @@ gates67 (after 1 + 2) and gates68 (after 3) green, 43/43.
 | llama.cpp -ncmoe 20 (best tuned) | 537 | 36.9 |
 
 eomoe now leads 22 of 24 numbers. The one remaining loss is Qwen3.8-27B dense decode (6.7 vs 7.3).
+
+## v0.8.1: hybrid decode needs AVX2 + FMA (2026-12-09)
+
+A reddit tester runs an RTX 2070 Super on an Ivy Bridge i5-3450 (no AVX2). Hybrid decode (cache
+misses computed on the CPU) only has AVX2 dots for Q4_K, Q6_K, Q2_0, IQ2_XXS, IQ2_S, IQ4_NL and
+Q5_0; without AVX2 every type falls back to dequantize + scalar dot, slower than uploading the
+expert. `GpuModel.hybrid` now defaults to `cpu_moe::has_simd()` (AVX2 + FMA), so such CPUs
+upload misses instead. AVX2 machines are unchanged. Q4_0 (gemma4), Q8_0 and MXFP4 (gpt-oss) dot
+scalar even with AVX2, but the gemma4 admission sweep above showed the split barely matters
+there, so hybrid stays on for them. Version 0.8.1. gates69 green.

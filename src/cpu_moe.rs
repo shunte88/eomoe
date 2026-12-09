@@ -125,10 +125,19 @@ fn moe_in_pool(jobs: &[ExpertJob], h: &[f32], e: usize, ff: usize, act: crate::q
     }
 }
 
+/// AVX2 + FMA present: the CPU expert dots run vectorized. Without them (pre-Haswell CPUs such
+/// as Ivy Bridge) they fall back to scalar code, slower than uploading the expert to the GPU.
+pub fn has_simd() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 /// Dot product of one quantized weight row with f32 `x`.
 pub fn dot(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+    if has_simd() {
         match ty {
             GgmlType::Q4_K => return unsafe { avx2::dot_q4_k(row, x) },
             GgmlType::Q6_K => return unsafe { avx2::dot_q6_k(row, x) },
@@ -148,7 +157,7 @@ pub fn dot(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
 /// `out[t] = dot(row, xs[t])`, decoding each weight block once for up to 4 rows.
 pub fn dots(ty: GgmlType, row: &[u8], xs: &[&[f32]], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
-    if xs.len() > 1 && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K) && std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+    if xs.len() > 1 && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K) && has_simd() {
         for (x, o) in xs.chunks(4).zip(out.chunks_mut(4)) {
             unsafe {
                 match (ty, x.len()) {
@@ -191,7 +200,7 @@ pub fn quant_q8(x: &[f32]) -> Q8 {
 /// dequantized x (the same sums, in f32).
 pub fn dots_q8(ty: GgmlType, row: &[u8], xs: &[&Q8], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
-    if ty == GgmlType::IQ2_XXS && std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+    if ty == GgmlType::IQ2_XXS && has_simd() {
         xs.iter().zip(out).for_each(|(x, o)| *o = unsafe { avx2::dot_iq2_xxs_q8(row, x) });
         return;
     }
