@@ -2609,3 +2609,16 @@ real Turing card.
 - `EOMOE_PIN_MIB` (the tester's idea) caps pinned expert RAM by hand; under 1024 turns pinning off. Verified on Linux: `EOMOE_PIN_MIB=4096` pinned 3910 MiB (11 of 48 layers), the rest pageable. Documented in docs/faq.md.
 - Not run on real Windows (no MinGW C toolchain here for a full cross build); the Windows function type-checks for x86_64-pc-windows-gnu and was reviewed against the MEMORYSTATUSEX docs. Review: no bugs; nits fixed (saturating MiB shift, FAQ wording).
 - Gates: gates74 43/43; after the one-line overflow fix clippy clean, lib 65/65. GPU kernels unchanged, so no re-bench.
+- Released 2026-12-12: all Release jobs green (Linux x86_64 + aarch64, Windows, Docker amd64 + arm64), notes applied.
+
+## Qwen3.8-27B decode gap, re-measured (2026-12-12)
+
+- Same protocol both engines (tools/bench.py, 8K ctx, 16000 chars, 2 loads x 3 runs): eomoe 6.88 (6.7-7.1) vs llama.cpp e6443bd `-np 1 -ot blk\.([7-9]|[1-6][0-9])\.ffn_(gate|up|down)=CPU --spec-type draft-mtp` 7.15 (6.8-7.3). The 7.3 in the tables was 1 load x 3 runs. The real gap is ~4%, inside run-to-run noise.
+- Acceptance is equal: eomoe 2.53-2.70 tokens per step (3 drafts), llama.cpp 2.51-2.74. The draft path matches llama.cpp's (normed h, MTP head norm, chained h, p_min 0).
+- Tried and dropped:
+  - 4 or 5 drafts (with 5-8 row CPU dots): 4 drafts 6.8 over 2 x 3 (an early 7.1 on 1 x 3 was noise); 5 drafts 5.8.
+  - Pages: the CPU FFN runs the same on THP, 4K anonymous and cuMemHostAlloc memory (5.8-5.9 ms per 173 MB layer).
+  - CPU pool size 10-20 threads: noise. Raw read roof 31-32 GB/s by any chunking; the FFN reaches ~29 (92%).
+  - t4 matvec with 8 rows per warp: verify GPU time 31 -> 49 ms (registers). One 16-byte header load in dot_q4_k_r: no change.
+- Step (spec_probe, 61 CPU FFN layers): plain 360 ms = CPU FFN ~334 + GPU wait ~18.5 + ~8 handoff; verify(4) ~385 = CPU ~342 + GPU ~31.
+- What is left: the 4-row matvecs. On the same matrices, Q4_K gate+up 278 GB/s 1-row vs 173 GB/s t4; Q6_K output head 414 vs 271. ~12 ms per verify if t4 reached 1-row speed (~3%). Probably x traffic (8 bytes of x per weight byte, through L1/L2). Ideas: x tiles in shared memory, or f16 x (changes numerics, so plain decode would need it too). Nsight Compute needs GPU counter access (ERR_NVGPUCTRPERM; admin setting NVreg_RestrictProfilingToAdminUsers=0).
