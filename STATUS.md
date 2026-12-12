@@ -2601,3 +2601,11 @@ real Turing card.
 - Gates: gates73 43/43 on sm_120 before the review fixes; after them clippy clean, lib 65/65, phase20_bolt 9/9, phase19_bonsai with `EOMOE_SMEM_MAX=65536` green. Kernel change is comment-only.
 - Released 2026-12-09: all Release jobs green (Linux x86_64 + aarch64, Windows, Docker amd64 + arm64), notes applied.
 - Turing stays experimental: 41 of 43 suites on the simulated Turing setup (the two over-floor ones never change top-1), and no real RTX 20xx test yet.
+
+## v0.8.4: automatic pinned-RAM budget on Windows (2026-12-12)
+
+- A Windows tester ran out of memory (reported as CUDA OOM). Cause: `host_ram_free()` only read Linux `/proc` and cgroups, so on Windows it returned None and `pin_budget` pinned every expert, starving the OS.
+- Fix: a Windows `host_ram_free()` via kernel32 `GlobalMemoryStatusEx`, taking min(available physical RAM, commit charge left), since page-locked memory is committed. Windows now gets the same rule as Linux: pin all if it fits beside 4 GB headroom, else half of the rest. Linux behavior is unchanged.
+- `EOMOE_PIN_MIB` (the tester's idea) caps pinned expert RAM by hand; under 1024 turns pinning off. Verified on Linux: `EOMOE_PIN_MIB=4096` pinned 3910 MiB (11 of 48 layers), the rest pageable. Documented in docs/faq.md.
+- Not run on real Windows (no MinGW C toolchain here for a full cross build); the Windows function type-checks for x86_64-pc-windows-gnu and was reviewed against the MEMORYSTATUSEX docs. Review: no bugs; nits fixed (saturating MiB shift, FAQ wording).
+- Gates: gates74 43/43; after the one-line overflow fix clippy clean, lib 65/65. GPU kernels unchanged, so no re-bench.

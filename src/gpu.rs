@@ -1103,7 +1103,7 @@ impl GpuModel {
         }
         let host_bytes: usize = w.layers.iter().map(|l| ebytes(l) * hp.n_expert).sum();
         let stage_bytes = layouts.iter().map(|l| l.3).max().unwrap_or(0);
-        let host = pin_experts(&ctx, &w, host_bytes, pin_budget(host_bytes, host_ram_free()));
+        let host = pin_experts(&ctx, &w, host_bytes, pin_budget(host_bytes, host_ram_free()).min(pin_cap()));
         // A wave is at most a layer's experts (one for a dense FFN).
         let half = (STAGE / 2).min(STAGE_BYTES / (2 * stage_bytes.max(1))).min(hp.n_expert).max(1);
         // A layer's misses fill half 1 only from their second wave on: never for a dense FFN.
@@ -2548,10 +2548,37 @@ fn pin_budget(total: usize, free: Option<usize>) -> usize {
     free.map_or(total, |f| if total <= fits(f) { total } else { fits(f) / 2 })
 }
 
+/// RAM this process may still lock on Windows: available physical RAM, capped by the commit
+/// charge left (page-locked memory is committed, and Windows reports running out of either
+/// as a CUDA out-of-memory error).
+#[cfg(windows)]
+fn host_ram_free() -> Option<usize> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        len: u32,
+        load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_ext_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(m: *mut MemoryStatusEx) -> i32;
+    }
+    let mut m: MemoryStatusEx = unsafe { std::mem::zeroed() };
+    m.len = std::mem::size_of::<MemoryStatusEx>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| m.avail_phys.min(m.avail_page_file) as usize)
+}
+
 /// RAM this process may still lock: MemAvailable, capped by each cgroup v2 ancestor's
 /// memory.max less this scope's anon use (page cache is reclaimable). ponytail: siblings
 /// under a limited ancestor are not counted, so this can overestimate; a failed pin steps
 /// down. Read memory.current per level if that bites.
+#[cfg(not(windows))]
 fn host_ram_free() -> Option<usize> {
     let field = |f: &std::path::Path, key: &str| std::fs::read_to_string(f).ok()?.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse::<usize>().ok());
     let mut free = field("/proc/meminfo".as_ref(), "MemAvailable:")? << 10; // kB
@@ -2569,6 +2596,12 @@ fn host_ram_free() -> Option<usize> {
         }
     }
     Some(free)
+}
+
+/// EOMOE_PIN_MIB: a hard cap on pinned expert RAM, for machines where the automatic budget
+/// still pins too much (other big apps open, small page file).
+fn pin_cap() -> usize {
+    std::env::var("EOMOE_PIN_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(usize::MAX, |m: usize| m.saturating_mul(1 << 20))
 }
 
 /// Copy experts into pinned RAM in slot layout, whole layers up to `budget` bytes; None

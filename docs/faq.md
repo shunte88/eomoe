@@ -20,6 +20,8 @@ Both, split explicitly. This is not Windows "shared GPU memory".
 - **PCIe:** experts that miss the VRAM cache are copied over PCIe on a copy stream that overlaps compute.
   - Decode predicts the next layer's experts and prefetches them.
   - Large prompts upload each expert at most once per layer for the whole prompt, not once per token.
+- **Pinned RAM:** experts copy fastest from page-locked ("pinned") RAM. eomoe pins all of them if they fit with 4 GB to spare, otherwise half of what is left after that 4 GB, and the rest are read from the memory-mapped file. It reads free RAM from Linux (including systemd and container limits) and from Windows (free RAM and the commit charge left).
+  - Still out of memory (often reported as a CUDA out-of-memory error, for example with other big programs open)? Cap it: `EOMOE_PIN_MIB=8192` pins at most 8 GB. Under 1024 (for example `EOMOE_PIN_MIB=0`) turns pinning off.
 
 ## Is GDDR6 (e.g. an RTX 3050 8 GB) a big limiter?
 
