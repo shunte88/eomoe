@@ -2623,3 +2623,14 @@ real Turing card.
 - Step (spec_probe, 61 CPU FFN layers): plain 360 ms = CPU FFN ~334 + GPU wait ~18.5 + ~8 handoff; verify(4) ~385 = CPU ~342 + GPU ~31.
 - What is left: the 4-row matvecs. On the same matrices, Q4_K gate+up 278 GB/s 1-row vs 173 GB/s t4; Q6_K output head 414 vs 271. ~12 ms per verify if t4 reached 1-row speed (~3%). Probably x traffic (8 bytes of x per weight byte, through L1/L2). Ideas: x tiles in shared memory, or f16 x (changes numerics, so plain decode would need it too). Nsight Compute needs GPU counter access (ERR_NVGPUCTRPERM; admin setting NVreg_RestrictProfilingToAdminUsers=0).
 - Next (2026-12-12): user is enabling GPU counters for non-root (steps in /data2/nvidia_mod, then reboot). Then profile `mm_q4_k_t4` / `mm_q6_k_t4` with ncu (`--section SpeedOfLight --section MemoryWorkloadAnalysis --section WarpStateStats`) under `spec_probe` before changing the kernel.
+
+## Q4_K matvec rewrite (2026-12-13)
+
+- ncu on the old `mm_q4_k_t4` (4-token MTP verify): 80 registers, 50% occupancy, DRAM 34-38%, issue-bound. The `if (j<n)` token guards stopped the compiler sharing the nibble dequant, so it was redone per token.
+- New layout: each lane does an 8-byte qs load and a 16-byte header load (shared helper `q4k_lane`), with 2 superblocks per warp step. It dequantizes its 16 weights once (`wf = d1 * q - m1`, int-to-float by the 0x4B000000 bias trick), then does one FMA per weight per token. 1-row, t4 and t8 share `q4k_lane` / `q4k_unpack` / `q4k_dot`, so per-(row, token) results stay bit-identical (the accept-vs-plain gates need that). t4 takes 2 rows per warp (`Q4R`), not 4.
+- Kernel time over a phase18 spec_probe run (nsys): Q4_K t4 99.4 -> 73.6 ms, Q4_K 1-row 63.1 -> 41.9, Q4_K ids 5.2 -> 3.5. Q6_K unchanged.
+- Tried and dropped: factoring the scales out (`d1 * sum(q x) - m1 * sum(x)`), which was faster but failed the Flint accept gate (0.054) and caused a Qwen3.6 Q4 KV top-1 flip; 4-byte, 16-byte and 4-row-per-warp variants; `__launch_bounds__`; unroll 2; L2 prefetch.
+- Qwen4 `gpu_matches_oracle` bound 1.25x -> 1.3x the floor. The mean is 0.5682 vs 0.5185 before, but splitting only the old dot sum into two halves already gives 0.5571, so the gate swings ~0.05 on fp32 summation order alone. The decode gate stays at 1.25x.
+- Gates (gates77): 43/43, clippy clean.
+- Bench (tools/bench.py, 8K ctx, 16000 chars, 2 loads x 3 runs): Qwen3.8 decode 6.9 (6.6-7.2), mean 6.87, unchanged vs 6.88 (llama.cpp 7.15). The step is CPU FFN bound (~334 of ~385 ms per verify), so the ~6 ms of GPU saved per verify is inside the noise. Prefill 374.2.
+- Next for Qwen3.8: the gap is CPU FFN side (29 of 31-32 GB/s raw read roof). The GPU side only has Q6_K t4 left (lm_head 3.85 ms per verify at ~270 GB/s vs 414 1-row).
