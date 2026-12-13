@@ -72,7 +72,7 @@ fn cpu_long_matches_oracle() {
     common::greedy_floor_gate(&mut m, "greedy_qwen4_long.json", common::QWEN4_LONG_TIE, common::QWEN4_LONG_FLOOR_MEAN);
 }
 
-/// (d) GPU engine (prefill, then token-by-token decode) vs the same oracle: 0/109 flips, mean 0.5185
+/// (d) GPU engine (prefill, then token-by-token decode) vs the same oracle: 0/109 flips, mean 0.5682
 /// (prefill) / 0.4846 (decode). 1.3x the floor: past ~100 tokens near-tied expert routes flip
 /// with summation order (GEMM kernel choice moved prefill between 0.49 and 0.56; splitting only
 /// the Q4_K dot sum in two gave 0.5571; the dequantize-once Q4_K kernel gives 0.5682); (e) is the

@@ -162,7 +162,7 @@ __device__ __forceinline__ Q4kRaw q4k_ld(const uint8_t* b, int c, int h) {
 __device__ __forceinline__ Q4kLane q4k_dec(const Q4kRaw& R, int c) {
     const uint4 hd = R.hd;
     const uint2 q = R.q;
-    const int sh = 16 * (c & 1);  // scales is = 2c and 2c + 1: bytes 0-1 or 2-3 of their word
+    const int sh = 16 * (c & 1);  // scale indices 2c and 2c + 1: bytes 0-1 or 2-3 of their word
     const unsigned y = hd.y >> sh, z = hd.z >> sh, w = hd.w >> sh;
     int s1, m1, s2, m2;
     if (c < 2) {

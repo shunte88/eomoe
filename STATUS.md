@@ -2627,7 +2627,7 @@ real Turing card.
 ## Q4_K matvec rewrite (2026-12-13)
 
 - ncu on the old `mm_q4_k_t4` (4-token MTP verify): 80 registers, 50% occupancy, DRAM 34-38%, issue-bound. The `if (j<n)` token guards stopped the compiler sharing the nibble dequant, so it was redone per token.
-- New layout: each lane does an 8-byte qs load and a 16-byte header load (shared helper `q4k_lane`), with 2 superblocks per warp step. It dequantizes its 16 weights once (`wf = d1 * q - m1`, int-to-float by the 0x4B000000 bias trick), then does one FMA per weight per token. 1-row, t4 and t8 share `q4k_lane` / `q4k_unpack` / `q4k_dot`, so per-(row, token) results stay bit-identical (the accept-vs-plain gates need that). t4 takes 2 rows per warp (`Q4R`), not 4.
+- New layout: each lane does an 8-byte qs load and a 16-byte header load (shared helper `q4k_lane`), with 2 superblocks per warp step. It dequantizes its 16 weights once (`wf = d1 * q - m1`, int-to-float by the 0x4B000000 bias trick), then does one FMA per weight per token. 1-row, t4 and t8 share `q4k_lane` / `q4k_unpack` / `q4k_dot`, so per-(row, token) results stay bit-identical (the accept-vs-plain gates need that). t4 takes 2 rows per warp (`Q4R`), not 4 (superseded below: pipelined loads made 4 faster).
 - Kernel time over a phase18 spec_probe run (nsys): Q4_K t4 99.4 -> 73.6 ms, Q4_K 1-row 63.1 -> 41.9, Q4_K ids 5.2 -> 3.5. Q6_K unchanged.
 - Tried and dropped: factoring the scales out (`d1 * sum(q x) - m1 * sum(x)`), which was faster but failed the Flint accept gate (0.054) and caused a Qwen3.6 Q4 KV top-1 flip; 4-byte, 16-byte and 4-row-per-warp variants; `__launch_bounds__`; unroll 2; L2 prefetch.
 - Qwen4 `gpu_matches_oracle` bound 1.25x -> 1.3x the floor. The mean is 0.5682 vs 0.5185 before, but splitting only the old dot sum into two halves already gives 0.5571, so the gate swings ~0.05 on fp32 summation order alone. The decode gate stays at 1.25x.
@@ -2649,3 +2649,10 @@ real Turing card.
 - Phase18: 6/6, accept-vs-plain max 0.00013 (tol 0.002), decode mean 0.0733 / 0.0754 (floor 0.0927).
 - Gates (gates79): 43/43.
 - Bench (tools/bench.py, 8K ctx, 16000 chars, 2 loads x 3 runs): decode 6.9 (6.5-7.1), mean 6.87, unchanged (llama.cpp 7.15); prefill 373.4. The ~6 ms saved per verify is inside run-to-run noise; the step stays CPU FFN bound at the RAM roof.
+
+## v0.8.5: faster Q4_K / Q6_K matvecs (2026-12-13)
+
+- Contents since v0.8.4: Q4_K matvec rewrite (51924ea), Q6_K t4 token-outer (7f5bbec), Q4_K t4 pipelined loads with 4 rows per warp (a3efb90).
+- New gate `gpu::tests::t4_matvecs_match_one_row_bitwise` (GPU, `--ignored`, now in gates.sh): Q4_K and Q6_K t4 at 2-4 tokens give each token's 1-row bits exactly (k 768 / 1024 / 5120, 37 rows). Red-checked: scaling the t4 output by 1.0000001 fails it at 1 ulp.
+- Review (standards + spec): no bugs. Fixed: stale Qwen4 test comment, garbled scale comment, superseded `Q4R` 2 note. The 16-byte header load is safe for any GGUF alignment: each GPU tensor has its own allocation, and packed expert slots already require 16-byte multiples.
+- Bench, all models (bench.py, 2 loads x 3 runs), vs v0.8.1: prefill within ~1% everywhere; decode up where Q4_K matvecs dominate: Coder-30B 63.1 -> 70.5, Qwen3.6 69.5 -> 73.2, Coder-Next 42.0 -> 45.4, Qwen4 51.5 -> 52.9, Qwen3.8 6.8 -> 7.0 (llama.cpp 7.15 on the same 2 x 3 protocol). README table updated from this run. Lib tests 71/71 (incl. the new gate), clippy clean, gates79 43/43 (kernel binary unchanged since; only comments and the test changed).

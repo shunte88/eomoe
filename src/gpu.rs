@@ -2901,4 +2901,58 @@ mod tests {
         // A short rewind deep in a long sequence keeps it.
         assert!(r.keeps(9000, 9100));
     }
+
+    /// MTP verify must equal plain decode: per (row, token), the t4 matvecs give the 1-row
+    /// kernels' exact bits. Odd superblock counts (prefetch tail) and 37 rows (a partial
+    /// 16-row block). Needs a GPU: `cargo test --release --lib -- --ignored t4_`.
+    #[test]
+    #[ignore]
+    fn t4_matvecs_match_one_row_bitwise() {
+        let ctx = CudaContext::new(0).unwrap();
+        let s = ctx.default_stream();
+        let m = ctx.load_module(Ptx::from_binary(FATBIN.to_vec())).unwrap();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let n_rows = 37usize;
+        // (name, block bytes, f16 scale offsets in the block)
+        for (name, bb, scales) in [("q4_k", 144usize, &[0usize, 2][..]), ("q6_k", 210, &[208][..])] {
+            let (one, t4) = (m.load_function(&format!("mm_{name}")).unwrap(), m.load_function(&format!("mm_{name}_t4")).unwrap());
+            for k in [768usize, 1024, 5120] {
+                let rb = k / 256 * bb;
+                let mut w: Vec<u8> = (0..n_rows * rb).map(|_| rnd() as u8).collect();
+                for b in w.chunks_mut(bb) {
+                    for &o in scales {
+                        // Finite f16 scales around 2^-8.
+                        b[o..o + 2].copy_from_slice(&(0x1C00u16 | (rnd() as u16 & 0x3FF)).to_le_bytes());
+                    }
+                }
+                let w = s.clone_htod(&w).unwrap();
+                for ntok in 2..=4usize {
+                    let xs: Vec<f32> = (0..ntok * k).map(|_| (rnd() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect();
+                    let launch = |f: &CudaFunction, x: &[f32], nt: usize, gx: usize| -> Vec<f32> {
+                        let (x, mut y) = (s.clone_htod(x).unwrap(), s.alloc_zeros::<f32>(nt * n_rows).unwrap());
+                        let (rb, k, n, t) = (rb as u64, k as i32, n_rows as i32, nt as i32);
+                        let cfg = LaunchConfig { grid_dim: (gx as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                        let mut b = s.launch_builder(f);
+                        b.arg(&w).arg(&rb).arg(&k).arg(&x).arg(&mut y).arg(&n).arg(&t);
+                        unsafe { b.launch(cfg) }.unwrap();
+                        s.clone_dtoh(&y).unwrap()
+                    };
+                    let got = launch(&t4, &xs, ntok, n_rows.div_ceil(16));
+                    for t in 0..ntok {
+                        let want = launch(&one, &xs[t * k..(t + 1) * k], 1, n_rows.div_ceil(4));
+                        for r in 0..n_rows {
+                            let (a, b) = (want[r], got[t * n_rows + r]);
+                            assert!(a.is_finite() && a.to_bits() == b.to_bits(), "{name} k {k} ntok {ntok} token {t} row {r}: 1-row {a} vs t4 {b}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
