@@ -732,11 +732,11 @@ MM_QUANT(nvfp4, 8, _t8)
 MM_QUANT(iq2_xxs, 1, )
 MM_QUANT(iq2_xxs, 8, _t8)
 
-// _t4 (MTP verify): one warp takes MV_R (Q4_K: Q4R) rows, so each x load (4 tokens) feeds
+// _t4 (MTP verify): one warp takes Q4R / Q6R rows, so each x load (4 tokens) feeds
 // several weight rows: one row per warp re-read ~28 bytes of x per weight byte and ran at ~160
 // GB/s. Per (row, token) the arithmetic is dot_q4_k's / dot_q6_k's, so results stay bit-identical.
-#define MV_R 4
 #define Q4R 2  // dot_q4_k_r rows per warp
+#define Q6R 4  // dot_q6_k_r rows per warp
 template <int TT>
 __device__ __forceinline__ void dot_q4_k_r(const uint8_t* w, unsigned long long rb, const float* xt, int k, int lane, int n, int nr, float* out) {
     const int c = (lane >> 2) & 3, h = lane & 3, xo = 64 * c + 8 * h;
@@ -768,24 +768,26 @@ __device__ __forceinline__ void dot_q4_k_r(const uint8_t* w, unsigned long long 
 }
 template <int TT>
 __device__ __forceinline__ void dot_q6_k_r(const uint8_t* w, unsigned long long rb, const float* xt, int k, int l, int n, int nr, float* out) {
-    float acc[MV_R][TT];
+    float acc[Q6R][TT];
 #pragma unroll
-    for (int r = 0; r < MV_R; r++)
+    for (int r = 0; r < Q6R; r++)
 #pragma unroll
         for (int j = 0; j < TT; j++) acc[r][j] = 0.0f;
     const int h2 = (l >> 3) & 1, i = 4 * (l & 7);
     for (int sb = l >> 4; sb < k / 256; sb += 2) {
+        float wv[Q6R][16];
 #pragma unroll
-        for (int r = 0; r < MV_R; r++) {
-            float wv[16];
-            q6_k_w16(w + min(r, nr - 1) * rb + sb * 210, h2, i, wv);
+        for (int r = 0; r < Q6R; r++) q6_k_w16(w + min(r, nr - 1) * rb + sb * 210, h2, i, wv[r]);
 #pragma unroll
-            for (int j = 0; j < TT; j++)
-                if (j < n) acc[r][j] += dot16(wv, xt + (size_t)j * k + sb * 256 + 128 * h2 + i);
-        }
+        for (int j = 0; j < TT; j++)  // token outer, as dot_q4_k_r
+            if (j < n) {
+                const float* xj = xt + (size_t)j * k + sb * 256 + 128 * h2 + i;
+#pragma unroll
+                for (int r = 0; r < Q6R; r++) acc[r][j] += dot16(wv[r], xj);
+            }
     }
 #pragma unroll
-    for (int r = 0; r < MV_R; r++)
+    for (int r = 0; r < Q6R; r++)
 #pragma unroll
         for (int j = 0; j < TT; j++) out[r * TT + j] = warp_sum(acc[r][j]);
 }
@@ -805,7 +807,7 @@ extern "C" __global__ void mm_q4_k_t4(const uint8_t* w, unsigned long long rb, i
     mm_tile_r<4, Q4R, dot_q4_k_r<4>>(w, rb, k, x, y, n_rows, T);
 }
 extern "C" __global__ void mm_q6_k_t4(const uint8_t* w, unsigned long long rb, int k, const float* x, float* y, int n_rows, int T) {
-    mm_tile_r<4, MV_R, dot_q6_k_r<4>>(w, rb, k, x, y, n_rows, T);
+    mm_tile_r<4, Q6R, dot_q6_k_r<4>>(w, rb, k, x, y, n_rows, T);
 }
 
 // Q8_0 decode, few long rows (hc_down: 320 x 10240): one block per row, k split over the block
