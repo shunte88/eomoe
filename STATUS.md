@@ -2635,3 +2635,16 @@ real Turing card.
 - Bench (tools/bench.py, 8K ctx, 16000 chars, 2 loads x 3 runs): Qwen3.8 decode 6.9 (6.6-7.2), mean 6.87, unchanged vs 6.88 (llama.cpp 7.15). The step is CPU FFN bound (~334 of ~385 ms per verify), so the ~6 ms of GPU saved per verify is inside the noise. Prefill 374.2.
 - Next for Qwen3.8: the gap is CPU FFN side (29 of 31-32 GB/s raw read roof). The GPU side only has Q6_K t4 left (lm_head 3.85 ms per verify at ~270 GB/s vs 414 1-row).
 - Q6_K t4 (2026-12-13): token-outer like dot_q4_k_r (unpack Q6R = 4 rows, then each token's x loads once for all rows). Kernel time over the spec_probe run 37.0 -> 31.0 ms; output head 3.85 -> 3.10 ms per verify (~336 GB/s, 1-row 413). Per (row, token) arithmetic unchanged, so bit-identical. Tried and dropped: Q6R 2 (35.2 ms: long-k 5120-row matrix faster, the rest slower), `__launch_bounds__(128, 5)` (spills, 37.5), exact int-to-float bias trick in `q6_k_w16` (no change). Gates (gates78): 43/43.
+
+## Qwen3.8: CPU FFN at the RAM roof; Q4_K t4 latency fix (2026-12-13)
+
+- CPU FFN side: no headroom left. One row reads 5.9 ms per layer vs 6.0 ms for a plain read of the same bytes. Tried and dropped:
+  - software prefetch in the dots (distance 0 to 4096 bytes): no change;
+  - FMA chain split, ROWS_PER_TASK 16 vs 64, head-first scheduling, dense FFN prefetch: noise or slower;
+  - an int8 (q8_K-style) CPU path for Q4_K / Q6_K. Per-core it is much faster (Q4_K x4 7.65 vs 4.62 GB/s/core), and with per-32 activation scales it passes all phase18 gates. But the spec_probe verify step only dropped ~1 ms (RAM bound), and per-256 scales flipped an oracle top-1. Not merged (it would only matter for 6-8 row batches).
+- Instrumented step: plain ~353 ms = CPU FFN ~332 + GPU wait 13.8; verify(4) ~375 = CPU ~343 + GPU wait 24.3. The extra GPU time of verify is the t4 matvecs (Q4_K t4 ran at exactly 2x the 1-row time).
+- ncu (GPU counters now on) on `mm_q4_k_t4`: L1 hit 94.5%, L2 ~20%, DRAM 38-45%, SM 41-49%. Nothing saturated, so it is latency bound, not x traffic bound (the 2026-12-12 guess was wrong).
+- Fix: `dot_q4_k_r` loads step sb+2's raw weights (`q4k_ld`) while it computes step sb (`q4k_dec`, same arithmetic as before), and takes 4 rows per warp (Q4R 4, 128 registers, no spills). 5120 x 5120: 98 -> 71 us (Q4R 1: 131, Q4R 2: 85). Q4_K t4 over the spec_probe run 80.2 -> 60.8 ms.
+- Same pipelining on `dot_q6_k_r` was slower (31.1 -> 33.5 ms, output head 3116 -> 3460 us), so it is not used.
+- Phase18: 6/6, accept-vs-plain max 0.00013 (tol 0.002), decode mean 0.0733 / 0.0754 (floor 0.0927).
+- Gates (gates79): 43/43.

@@ -155,9 +155,13 @@ __device__ __forceinline__ float warp_sum(float v) {
 // 16-byte load. dot_q4_k and the multi-row dot_q4_k_r share these helpers, so per (row, token)
 // the arithmetic matches bit for bit (MTP verify must agree with plain decode).
 struct Q4kLane { uint2 q; float d1, m1, d2, m2; };
-__device__ __forceinline__ Q4kLane q4k_lane(const uint8_t* b, int c, int h) {
-    const uint4 hd = *(const uint4*)b;
-    const uint2 q = *(const uint2*)(b + 16 + 32 * c + 8 * h);
+struct Q4kRaw { uint4 hd; uint2 q; };  // the lane's raw loads (header, 8 qs bytes)
+__device__ __forceinline__ Q4kRaw q4k_ld(const uint8_t* b, int c, int h) {
+    return {*(const uint4*)b, *(const uint2*)(b + 16 + 32 * c + 8 * h)};
+}
+__device__ __forceinline__ Q4kLane q4k_dec(const Q4kRaw& R, int c) {
+    const uint4 hd = R.hd;
+    const uint2 q = R.q;
     const int sh = 16 * (c & 1);  // scales is = 2c and 2c + 1: bytes 0-1 or 2-3 of their word
     const unsigned y = hd.y >> sh, z = hd.z >> sh, w = hd.w >> sh;
     int s1, m1, s2, m2;
@@ -171,6 +175,7 @@ __device__ __forceinline__ Q4kLane q4k_lane(const uint8_t* b, int c, int h) {
     const float dm = __half2float(__ushort_as_half((unsigned short)(hd.x >> 16)));
     return {q, d * s1, dm * m1, d * s2, dm * m2};
 }
+__device__ __forceinline__ Q4kLane q4k_lane(const uint8_t* b, int c, int h) { return q4k_dec(q4k_ld(b, c, h), c); }
 // (float)v for v < 2^23 without I2F (a slow conversion unit): 2^23 + v is exact, then subtract.
 __device__ __forceinline__ float u2f(unsigned v) { return __int_as_float(0x4B000000u | v) - 8388608.0f; }
 // The lane's 16 weights, dequantized once and reused by every token: wf[0..8) the low run,
@@ -735,7 +740,7 @@ MM_QUANT(iq2_xxs, 8, _t8)
 // _t4 (MTP verify): one warp takes Q4R / Q6R rows, so each x load (4 tokens) feeds
 // several weight rows: one row per warp re-read ~28 bytes of x per weight byte and ran at ~160
 // GB/s. Per (row, token) the arithmetic is dot_q4_k's / dot_q6_k's, so results stay bit-identical.
-#define Q4R 2  // dot_q4_k_r rows per warp
+#define Q4R 4  // dot_q4_k_r rows per warp (1: 131 us, 2: 85, 4: 71 on 5120 x 5120, pipelined)
 #define Q6R 4  // dot_q6_k_r rows per warp
 template <int TT>
 __device__ __forceinline__ void dot_q4_k_r(const uint8_t* w, unsigned long long rb, const float* xt, int k, int lane, int n, int nr, float* out) {
@@ -745,14 +750,23 @@ __device__ __forceinline__ void dot_q4_k_r(const uint8_t* w, unsigned long long 
     for (int r = 0; r < Q4R; r++)
 #pragma unroll
         for (int j = 0; j < TT; j++) acc[r][j] = 0.0f;
-    for (int sb = lane >> 4; sb < k / 256; sb += 2) {
-        Q4kLane L[Q4R];
+    // Rows clamped, not skipped: every row's loads issue together. The next step's weights load
+    // during this one's math (latency-bound without: ~45% of DRAM bandwidth, nothing saturated).
+    const int nsb = k / 256;
+    Q4kRaw R[Q4R];
+    if ((lane >> 4) < nsb)
 #pragma unroll
-        for (int r = 0; r < Q4R; r++)  // clamped, not skipped: every row's loads issue together
-            L[r] = q4k_lane(w + min(r, nr - 1) * rb + sb * 144, c, h);
+        for (int r = 0; r < Q4R; r++) R[r] = q4k_ld(w + min(r, nr - 1) * rb + (lane >> 4) * 144, c, h);
+    for (int sb = lane >> 4; sb < nsb; sb += 2) {
+        Q4kRaw N[Q4R];
+        if (sb + 2 < nsb)
+#pragma unroll
+            for (int r = 0; r < Q4R; r++) N[r] = q4k_ld(w + min(r, nr - 1) * rb + (sb + 2) * 144, c, h);
         float wf[Q4R][16];
 #pragma unroll
-        for (int r = 0; r < Q4R; r++) q4k_unpack(L[r], wf[r]);
+        for (int r = 0; r < Q4R; r++) q4k_unpack(q4k_dec(R[r], c), wf[r]);
+#pragma unroll
+        for (int r = 0; r < Q4R; r++) R[r] = N[r];
 #pragma unroll
         for (int j = 0; j < TT; j++)  // token outer: its 32 x values load once for all rows
             if (j < n) {
