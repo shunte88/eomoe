@@ -2648,3 +2648,4 @@ real Turing card.
 - Same pipelining on `dot_q6_k_r` was slower (31.1 -> 33.5 ms, output head 3116 -> 3460 us), so it is not used.
 - Phase18: 6/6, accept-vs-plain max 0.00013 (tol 0.002), decode mean 0.0733 / 0.0754 (floor 0.0927).
 - Gates (gates79): 43/43.
+- Bench (tools/bench.py, 8K ctx, 16000 chars, 2 loads x 3 runs): decode 6.9 (6.5-7.1), mean 6.87, unchanged (llama.cpp 7.15); prefill 373.4. The ~6 ms saved per verify is inside run-to-run noise; the step stays CPU FFN bound at the RAM roof.
