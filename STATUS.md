@@ -2700,3 +2700,4 @@ real Turing card.
   - Bonsai 788/26.2: one load ran at 25.2-26.0 and the other at 27.0-27.4. The v0.8.5 binary, benched the same day, does the same (26.7: 25.8-26.7 / 27.0-27.4), so it is machine state, not a regression. The README keeps 27.3.
 - Gates after the fixes: lib 66/66, tokenizer/template all, phase24_ling 8/8, phase14_glm gpu_ 4/4; clippy clean. Full chain gates81 green on dae583a (the fixes since are host-side checks and comments; kernel PTX unchanged).
 - Released 2026-12-14 (tag d99d32f): all Release jobs green (Linux x86_64 + aarch64, Windows, Docker amd64 + arm64), notes applied.
+- Reddit follow-up drafts for v0.8.6 (outside the repo, /data2/reddit/r121426.txt): r/LocalLLaMA + r/rust, Ling-3.0-flash only (v0.8.5 posts already up). For the user to review and post.
