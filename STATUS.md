@@ -2699,3 +2699,4 @@ real Turing card.
 - Bench (benchall.sh, 2 loads x 3 runs, Ling added): Ling 896/43.8 (README row updated), Flash-Next 565/22.9, Qwen4 1088/53.3, Qwen3.6 1539/73.3, Coder-30B 1453/70.3, gpt-oss 2284/48.8, GLM 1089/35.5, Coder-Next 1042/45.2, Bolt 805/33.9, Flint 1429/50.9, Qwen3.8 370/7.0, gemma4 1416/56.4. All within noise of v0.8.5.
   - Bonsai 788/26.2: one load ran at 25.2-26.0 and the other at 27.0-27.4. The v0.8.5 binary, benched the same day, does the same (26.7: 25.8-26.7 / 27.0-27.4), so it is machine state, not a regression. The README keeps 27.3.
 - Gates after the fixes: lib 66/66, tokenizer/template all, phase24_ling 8/8, phase14_glm gpu_ 4/4; clippy clean. Full chain gates81 green on dae583a (the fixes since are host-side checks and comments; kernel PTX unchanged).
+- Released 2026-12-14 (tag d99d32f): all Release jobs green (Linux x86_64 + aarch64, Windows, Docker amd64 + arm64), notes applied.
