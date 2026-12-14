@@ -26,6 +26,7 @@ pub mod generate;
 pub mod gguf;
 pub mod gpu;
 pub mod glm;
+pub mod ling;
 pub mod gptoss;
 pub mod hadamard;
 pub mod nemotron;

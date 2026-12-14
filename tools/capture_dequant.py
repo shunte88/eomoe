@@ -36,6 +36,13 @@ PICK = {"qwen3moe": [
     ("blk.3.ffn_gate_exps.weight", [0, 327679]), # IQ2_S expert tensor (512 x 640 rows), last row
     ("blk.3.ffn_up_exps.weight", [100000]),      # IQ2_S
     ("blk.4.ffn_down_exps.weight", [0, 1310719]), # Q5_0 (the only one), k 640, last row
+ ], "bailingmoe3": [  # Ling-3.0-flash bartowski IQ2_M
+    ("token_embd.weight", [0, 157183]),          # IQ3_S
+    ("blk.2.ffn_down_exps.weight", [0, 1310719]), # IQ3_S expert tensor (512 x 2560 rows), last row
+    ("blk.10.ffn_down_exps.weight", [700000]),   # IQ2_S, k 768
+    ("blk.10.ffn_gate_exps.weight", [0, 393215]), # IQ2_S
+    ("blk.0.attn_output.weight", [0, 2559]),     # Q5_K
+    ("output.weight", [0, 157183]),              # Q5_K
 ]}
 
 r = GGUFReader(sys.argv[1])

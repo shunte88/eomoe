@@ -220,6 +220,32 @@ __device__ __forceinline__ void dot_q4_k(const uint8_t* row, const float* xt, in
     for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
 }
 
+// Q5_K (bailingmoe3's attn_output / output): 176 bytes, Q4_K's header and lane split, then qh[32]
+// (byte l, bit 2c / 2c + 1: +16 on element l of chunk c's low / high run) and qs[128] at 48.
+template <int TT>
+__device__ __forceinline__ void dot_q5_k(const uint8_t* row, const float* xt, int k, int lane, int n, float* out) {
+    const int c = (lane >> 2) & 3, h = lane & 3, xo = 64 * c + 8 * h;
+    float acc[TT];
+#pragma unroll
+    for (int j = 0; j < TT; j++) acc[j] = 0.0f;
+    for (int sb = lane >> 4; sb < k / 256; sb += 2) {
+        const uint8_t* b = row + sb * 176;
+        const Q4kLane L = q4k_dec({*(const uint4*)b, *(const uint2*)(b + 48 + 32 * c + 8 * h)}, c);
+        const uint2 qh = *(const uint2*)(b + 16 + 8 * h);
+        float wf[16];
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const unsigned v = (i < 4 ? L.q.x : L.q.y) >> (8 * (i % 4)), hb = (i < 4 ? qh.x : qh.y) >> (8 * (i % 4) + 2 * c);
+            wf[i] = fmaf(L.d1, u2f((v & 0xF) | (hb & 1) << 4), -L.m1), wf[8 + i] = fmaf(L.d2, u2f(((v >> 4) & 0xF) | (hb & 2) << 3), -L.m2);
+        }
+#pragma unroll
+        for (int j = 0; j < TT; j++)
+            if (j < n) acc[j] += q4k_dot(wf, xt + (size_t)j * k + sb * 256 + xo);
+    }
+#pragma unroll
+    for (int j = 0; j < TT; j++) out[j] = warp_sum(acc[j]);
+}
+
 // Q6_K: 210 bytes: ql[128], qh[64], scales[16] i8, d f16 at 208. A warp takes two super-blocks
 // per step: lane l works on half h2 = (l >> 3) & 1 of super-block sb + (l >> 4), elements
 // i = 4(l & 7)..+3 of each 32-element quadrant, so three word loads give 16 weights (per-lane
@@ -469,6 +495,73 @@ __device__ __forceinline__ void dot_nvfp4(const uint8_t* row, const float* xt, i
 }
 
 // ggml iq2s_grid: 10-bit index -> 8 magnitudes (bytes of 0x08 / 0x19 / 0x2b).
+// IQ3_S grid (ggml iq3s_grid): 4 magnitudes per entry.
+static __device__ const uint32_t IQ3S_GRID[512] = {
+    0x01010101, 0x01010103, 0x01010105, 0x0101010b, 0x0101010f, 0x01010301, 0x01010303, 0x01010305,
+    0x01010309, 0x0101030d, 0x01010501, 0x01010503, 0x0101050b, 0x01010707, 0x01010901, 0x01010905,
+    0x0101090b, 0x0101090f, 0x01010b03, 0x01010b07, 0x01010d01, 0x01010d05, 0x01010f03, 0x01010f09,
+    0x01010f0f, 0x01030101, 0x01030103, 0x01030105, 0x01030109, 0x01030301, 0x01030303, 0x0103030b,
+    0x01030501, 0x01030507, 0x0103050f, 0x01030703, 0x0103070b, 0x01030909, 0x01030d03, 0x01030d0b,
+    0x01030f05, 0x01050101, 0x01050103, 0x0105010b, 0x0105010f, 0x01050301, 0x01050307, 0x0105030d,
+    0x01050503, 0x0105050b, 0x01050701, 0x01050709, 0x01050905, 0x0105090b, 0x0105090f, 0x01050b03,
+    0x01050b07, 0x01050f01, 0x01050f07, 0x01070107, 0x01070303, 0x0107030b, 0x01070501, 0x01070505,
+    0x01070703, 0x01070707, 0x0107070d, 0x01070909, 0x01070b01, 0x01070b05, 0x01070d0f, 0x01070f03,
+    0x01070f0b, 0x01090101, 0x01090307, 0x0109030f, 0x01090503, 0x01090509, 0x01090705, 0x01090901,
+    0x01090907, 0x01090b03, 0x01090f01, 0x010b0105, 0x010b0109, 0x010b0501, 0x010b0505, 0x010b050d,
+    0x010b0707, 0x010b0903, 0x010b090b, 0x010b090f, 0x010b0d0d, 0x010b0f07, 0x010d010d, 0x010d0303,
+    0x010d0307, 0x010d0703, 0x010d0b05, 0x010d0f03, 0x010f0101, 0x010f0105, 0x010f0109, 0x010f0501,
+    0x010f0505, 0x010f050d, 0x010f0707, 0x010f0b01, 0x010f0b09, 0x03010101, 0x03010103, 0x03010105,
+    0x03010109, 0x03010301, 0x03010303, 0x03010307, 0x0301030b, 0x0301030f, 0x03010501, 0x03010505,
+    0x03010703, 0x03010709, 0x0301070d, 0x03010b09, 0x03010b0d, 0x03010d03, 0x03010f05, 0x03030101,
+    0x03030103, 0x03030107, 0x0303010d, 0x03030301, 0x03030309, 0x03030503, 0x03030701, 0x03030707,
+    0x03030903, 0x03030b01, 0x03030b05, 0x03030f01, 0x03030f0d, 0x03050101, 0x03050305, 0x0305030b,
+    0x0305030f, 0x03050501, 0x03050509, 0x03050705, 0x03050901, 0x03050907, 0x03050b0b, 0x03050d01,
+    0x03050f05, 0x03070103, 0x03070109, 0x0307010f, 0x03070301, 0x03070307, 0x03070503, 0x0307050f,
+    0x03070701, 0x03070709, 0x03070903, 0x03070d05, 0x03070f01, 0x03090107, 0x0309010b, 0x03090305,
+    0x03090309, 0x03090703, 0x03090707, 0x03090905, 0x0309090d, 0x03090b01, 0x03090b09, 0x030b0103,
+    0x030b0301, 0x030b0307, 0x030b0503, 0x030b0701, 0x030b0705, 0x030b0b03, 0x030d0501, 0x030d0509,
+    0x030d050f, 0x030d0909, 0x030d090d, 0x030f0103, 0x030f0107, 0x030f0301, 0x030f0305, 0x030f0503,
+    0x030f070b, 0x030f0903, 0x030f0d05, 0x030f0f01, 0x05010101, 0x05010103, 0x05010107, 0x0501010b,
+    0x0501010f, 0x05010301, 0x05010305, 0x05010309, 0x0501030d, 0x05010503, 0x05010507, 0x0501050f,
+    0x05010701, 0x05010705, 0x05010903, 0x05010907, 0x0501090b, 0x05010b01, 0x05010b05, 0x05010d0f,
+    0x05010f01, 0x05010f07, 0x05010f0b, 0x05030101, 0x05030105, 0x05030301, 0x05030307, 0x0503030f,
+    0x05030505, 0x0503050b, 0x05030703, 0x05030709, 0x05030905, 0x05030b03, 0x05050103, 0x05050109,
+    0x0505010f, 0x05050503, 0x05050507, 0x05050701, 0x0505070f, 0x05050903, 0x05050b07, 0x05050b0f,
+    0x05050f03, 0x05050f09, 0x05070101, 0x05070105, 0x0507010b, 0x05070303, 0x05070505, 0x05070509,
+    0x05070703, 0x05070707, 0x05070905, 0x05070b01, 0x05070d0d, 0x05090103, 0x0509010f, 0x05090501,
+    0x05090507, 0x05090705, 0x0509070b, 0x05090903, 0x05090f05, 0x05090f0b, 0x050b0109, 0x050b0303,
+    0x050b0505, 0x050b070f, 0x050b0901, 0x050b0b07, 0x050b0f01, 0x050d0101, 0x050d0105, 0x050d010f,
+    0x050d0503, 0x050d0b0b, 0x050d0d03, 0x050f010b, 0x050f0303, 0x050f050d, 0x050f0701, 0x050f0907,
+    0x050f0b01, 0x07010105, 0x07010303, 0x07010307, 0x0701030b, 0x0701030f, 0x07010505, 0x07010703,
+    0x07010707, 0x0701070b, 0x07010905, 0x07010909, 0x0701090f, 0x07010b03, 0x07010d07, 0x07010f03,
+    0x07030103, 0x07030107, 0x0703010b, 0x07030309, 0x07030503, 0x07030507, 0x07030901, 0x07030d01,
+    0x07030f05, 0x07030f0d, 0x07050101, 0x07050305, 0x07050501, 0x07050705, 0x07050709, 0x07050b01,
+    0x07070103, 0x07070301, 0x07070309, 0x07070503, 0x07070507, 0x0707050f, 0x07070701, 0x07070903,
+    0x07070907, 0x0707090f, 0x07070b0b, 0x07070f07, 0x07090107, 0x07090303, 0x0709030d, 0x07090505,
+    0x07090703, 0x07090b05, 0x07090d01, 0x07090d09, 0x070b0103, 0x070b0301, 0x070b0305, 0x070b050b,
+    0x070b0705, 0x070b0909, 0x070b0b0d, 0x070b0f07, 0x070d030d, 0x070d0903, 0x070f0103, 0x070f0107,
+    0x070f0501, 0x070f0505, 0x070f070b, 0x09010101, 0x09010109, 0x09010305, 0x09010501, 0x09010509,
+    0x0901050f, 0x09010705, 0x09010903, 0x09010b01, 0x09010f01, 0x09030105, 0x0903010f, 0x09030303,
+    0x09030307, 0x09030505, 0x09030701, 0x0903070b, 0x09030907, 0x09030b03, 0x09030b0b, 0x09050103,
+    0x09050107, 0x09050301, 0x0905030b, 0x09050503, 0x09050707, 0x09050901, 0x09050b0f, 0x09050d05,
+    0x09050f01, 0x09070109, 0x09070303, 0x09070307, 0x09070501, 0x09070505, 0x09070703, 0x0907070b,
+    0x09090101, 0x09090105, 0x09090509, 0x0909070f, 0x09090901, 0x09090f03, 0x090b010b, 0x090b010f,
+    0x090b0503, 0x090b0d05, 0x090d0307, 0x090d0709, 0x090d0d01, 0x090f0301, 0x090f030b, 0x090f0701,
+    0x090f0907, 0x090f0b03, 0x0b010105, 0x0b010301, 0x0b010309, 0x0b010505, 0x0b010901, 0x0b010909,
+    0x0b01090f, 0x0b010b05, 0x0b010d0d, 0x0b010f09, 0x0b030103, 0x0b030107, 0x0b03010b, 0x0b030305,
+    0x0b030503, 0x0b030705, 0x0b030f05, 0x0b050101, 0x0b050303, 0x0b050507, 0x0b050701, 0x0b05070d,
+    0x0b050b07, 0x0b070105, 0x0b07010f, 0x0b070301, 0x0b07050f, 0x0b070909, 0x0b070b03, 0x0b070d0b,
+    0x0b070f07, 0x0b090103, 0x0b090109, 0x0b090501, 0x0b090705, 0x0b09090d, 0x0b0b0305, 0x0b0b050d,
+    0x0b0b0b03, 0x0b0b0b07, 0x0b0d0905, 0x0b0f0105, 0x0b0f0109, 0x0b0f0505, 0x0d010303, 0x0d010307,
+    0x0d01030b, 0x0d010703, 0x0d010707, 0x0d010d01, 0x0d030101, 0x0d030501, 0x0d03050f, 0x0d030d09,
+    0x0d050305, 0x0d050709, 0x0d050905, 0x0d050b0b, 0x0d050d05, 0x0d050f01, 0x0d070101, 0x0d070309,
+    0x0d070503, 0x0d070901, 0x0d09050b, 0x0d090907, 0x0d090d05, 0x0d0b0101, 0x0d0b0107, 0x0d0b0709,
+    0x0d0b0d01, 0x0d0d010b, 0x0d0d0901, 0x0d0f0303, 0x0d0f0307, 0x0f010101, 0x0f010109, 0x0f01010f,
+    0x0f010501, 0x0f010505, 0x0f01070d, 0x0f010901, 0x0f010b09, 0x0f010d05, 0x0f030105, 0x0f030303,
+    0x0f030509, 0x0f030907, 0x0f03090b, 0x0f050103, 0x0f050109, 0x0f050301, 0x0f05030d, 0x0f050503,
+    0x0f050701, 0x0f050b03, 0x0f070105, 0x0f070705, 0x0f07070b, 0x0f070b07, 0x0f090103, 0x0f09010b,
+    0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101,
+};
 static __device__ const unsigned long long IQ2S_GRID[1024] = {
     0x0808080808080808ull, 0x080808080808082bull, 0x0808080808081919ull, 0x0808080808082b08ull, 0x0808080808082b2bull, 0x0808080808190819ull, 0x0808080808191908ull, 0x080808080819192bull,
     0x0808080808192b19ull, 0x08080808082b0808ull, 0x08080808082b082bull, 0x08080808082b1919ull, 0x08080808082b2b08ull, 0x0808080819080819ull, 0x0808080819081908ull, 0x080808081908192bull,
@@ -726,6 +819,8 @@ MM_QUANT(q4_k, 1, )
 MM_QUANT(q6_k, 1, )
 MM_QUANT(q4_k, 8, _t8)
 MM_QUANT(q6_k, 8, _t8)
+MM_QUANT(q5_k, 1, )
+MM_QUANT(q5_k, 8, _t8)
 MM_QUANT(q8_0, 1, )
 MM_QUANT(q8_0, 8, _t8)
 MM_QUANT(q4_0, 8, _t8)
@@ -1026,6 +1121,28 @@ __device__ __forceinline__ float i8c_iq2_s(const uint8_t* row, int c, const uint
     }
     return ld_f16(blk) * 0.25f * r;
 }
+// IQ3_S (110-byte blocks of 256): per 4 elements a 9-bit grid index (qs | a qh bit), an explicit
+// sign byte per 8, and a 4-bit scale per 32: d (1 + 2 s).
+__device__ __forceinline__ int2 iq3s_pair(const uint8_t* qs, unsigned qh, unsigned sg, int l) {
+    const unsigned long long g = IQ3S_GRID[qs[2 * l] | ((qh << (8 - 2 * l)) & 256)] |
+                                 (unsigned long long)IQ3S_GRID[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)] << 32;
+    return grid_signed(g, sg);
+}
+__device__ __forceinline__ float i8c_iq3_s(const uint8_t* row, int c, const uint32_t* t, const uint32_t* u) {
+    const uint8_t* blk = row + (c >> 3) * 110;
+    const int ib = c & 7;
+    const unsigned qh = blk[66 + ib];
+    int h = 0, lo = 0;
+#pragma unroll
+    for (int l = 0; l < 4; l++) {
+        const int2 w = iq3s_pair(blk + 2 + 8 * ib, qh, blk[74 + 4 * ib + l], l);
+        h = __dp4a(w.x, (int)t[2 * l], h);
+        h = __dp4a(w.y, (int)t[2 * l + 1], h);
+        lo = __dp4a(w.x, (int)u[2 * l], lo);
+        lo = __dp4a(w.y, (int)u[2 * l + 1], lo);
+    }
+    return ld_f16(blk) * (float)(1 + 2 * ((blk[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15)) * (float)(254 * h + lo);
+}
 // IQ4_NL (18-byte blocks of 32): nibbles (byte j: element j low, j + 16 high) into kvalues_iq4nl.
 __device__ __forceinline__ float i8c_iq4_nl(const uint8_t* row, int c, const uint32_t* t, const uint32_t* u) {
     const uint8_t* blk = row + (size_t)c * 18;
@@ -1090,6 +1207,7 @@ __device__ __forceinline__ void rows_i8(const uint8_t* w0, unsigned long long ro
     }
 MM8_I8(iq2_xxs)
 MM8_I8(nvfp4)
+MM8_I8(iq2_s)  // bailingmoe3's KDA gates (dense)
 // Experts by row on int8 x: row t's weights at wp[t] + off, one (token, expert) row per grid row
 // (Bolt hot experts in decode: IQ2_XXS; Flash-Next: IQ2_S / IQ4_NL / Q5_0).
 #define MM8_I8_IDS(name)                                                                               \
@@ -1100,6 +1218,7 @@ MM8_I8(nvfp4)
                             (const float*)(x8 + (size_t)T * k / 2) + t, T, y + (size_t)t * n_rows, n_rows); \
     }
 MM8_I8_IDS(iq2_s)
+MM8_I8_IDS(iq3_s)  // bailingmoe3's early / late down projections
 MM8_I8_IDS(iq4_nl)
 MM8_I8_IDS(q5_0)
 MM8_I8_IDS(iq2_xxs)
@@ -1256,8 +1375,10 @@ __device__ __forceinline__ uint32_t h2u(float a, float b) {
     const __half2 h = __floats2half2_rn(a, b);
     return *(const uint32_t*)&h;
 }
-__device__ __forceinline__ void qdeq32_q4_k(const uint8_t* row, int j, uint32_t* q, float* sc, float* mn) {
-    const uint8_t* b = row + (j >> 3) * 144;
+// Q5_K: Q4_K's header and nibbles (at 48, after qh[32]); qh byte l bit j: +16 on element l.
+template <bool Q5>
+__device__ __forceinline__ void qdeq32_qk(const uint8_t* row, int j, uint32_t* q, float* sc, float* mn) {
+    const uint8_t* b = row + (j >> 3) * (Q5 ? 176 : 144);
     const int is = j & 7;
     // The 16-byte header (d, dmin, scales[12]) in one load; byte i of scales is sb(i).
     const uint4 hd = *(const uint4*)b;
@@ -1268,18 +1389,23 @@ __device__ __forceinline__ void qdeq32_q4_k(const uint8_t* row, int j, uint32_t*
     const __half2 dm = *(const __half2*)&hd.x;
     sc[0] = sc[1] = __low2float(dm) * sv;
     mn[0] = mn[1] = __high2float(dm) * mv;
-    const uint8_t* qs = b + 16 + 32 * (is >> 1);
+    const uint8_t* qs = b + (Q5 ? 48 : 16) + 32 * (is >> 1);
     const int sh = (is & 1) * 4;
-    // 16-byte loads: Q4_K blocks are 144 bytes, so qs is 16-aligned (rows are 144-byte multiples).
+    // 16-byte loads: Q4_K / Q5_K blocks are 144 / 176 bytes, so qs is 16-aligned (rows are block multiples).
     const uint4 u0 = *(const uint4*)qs, u1 = *(const uint4*)(qs + 16);
     const unsigned w[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+    uint4 h0 = {}, h1 = {};
+    if (Q5) h0 = *(const uint4*)(b + 16), h1 = *(const uint4*)(b + 32);
+    const unsigned hw[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
 #pragma unroll
     for (int i = 0; i < 8; i++) {
-        const unsigned v = w[i] >> sh;
-        q[2 * i] = h2u(v & 0xF, (v >> 8) & 0xF);
-        q[2 * i + 1] = h2u((v >> 16) & 0xF, (v >> 24) & 0xF);
+        const unsigned v = (w[i] >> sh) & 0x0F0F0F0Fu | (Q5 ? ((hw[i] >> is) & 0x01010101u) << 4 : 0);
+        q[2 * i] = h2u(v & 0xFF, (v >> 8) & 0xFF);
+        q[2 * i + 1] = h2u((v >> 16) & 0xFF, (v >> 24) & 0xFF);
     }
 }
+__device__ __forceinline__ void qdeq32_q4_k(const uint8_t* row, int j, uint32_t* q, float* sc, float* mn) { qdeq32_qk<false>(row, j, q, sc, mn); }
+__device__ __forceinline__ void qdeq32_q5_k(const uint8_t* row, int j, uint32_t* q, float* sc, float* mn) { qdeq32_qk<true>(row, j, q, sc, mn); }
 
 // 32 bytes from a 2-aligned p as 8 words, in 8 or 9 aligned 32-bit loads (not 16 16-bit ones).
 __device__ __forceinline__ void ld32_a2(const uint8_t* p, unsigned* v) {
@@ -1552,6 +1678,7 @@ __device__ __forceinline__ void qdeq32_nvfp4(const uint8_t* row, int j, uint32_t
     }
 GEMM_QUANT(q4_k, true)
 GEMM_QUANT(q6_k, false)
+GEMM_QUANT(q5_k, true)
 GEMM_QUANT(q8_0, true)
 GEMM_QUANT(q4_0, true)
 // Bolt's Mamba projections (nemotron_gpu.rs): as gemm_X with x in f16 alone (no lo half: half the
@@ -1840,6 +1967,30 @@ __device__ __forceinline__ void q8dec_iq2_s(const uint32_t* w, int j, uint32_t* 
         const int2 v = grid_signed(IQ2S_GRID[((qs >> (8 * i)) & 255) | ((qh << (8 - 2 * i)) & 0x300)], (sg >> (8 * i)) & 255);
         q[2 * i] = (uint32_t)v.x;
         q[2 * i + 1] = (uint32_t)v.y;
+    }
+}
+// IQ3_S (110-byte blocks, 2-byte aligned rows): sub-block s = j & 7 needs d (byte 0), qs 2+8s..9+8s,
+// qh 66+s, signs 74+4s..77+4s, scale byte 106+s/2. Raw words: 0 | 2s, 2s+1, 2s+2 | 18+s, 19+s |
+// qh word, +1 | scale word, +1 (capped at 27, the block's last: only bytes 108-109 read there).
+__device__ __forceinline__ const uint8_t* q8blk_iq3_s(const uint8_t* row, int j) { return row + (j >> 3) * 110; }
+__device__ __forceinline__ int woff_iq3_s(int j, int i) {
+    const int s = j & 7, qw = (66 + s) >> 2, sw = (106 + (s >> 1)) >> 2;
+    const int o[10] = {0, 2 * s, 2 * s + 1, 2 * s + 2, 18 + s, 19 + s, qw, qw + 1, sw, min(sw + 1, 27)};
+    return o[i];
+}
+__device__ __forceinline__ void q8dec_iq3_s(const uint32_t* w, int j, uint32_t* q, float* sc, float*) {
+    const int s = j & 7;
+    const uint32_t qb[2] = {__funnelshift_r(w[1], w[2], 16), __funnelshift_r(w[2], w[3], 16)}, sg = __funnelshift_r(w[4], w[5], 16);
+    const uint32_t qh = (w[6] >> (8 * ((66 + s) & 3))) & 255, scb = (w[8] >> (8 * ((106 + (s >> 1)) & 3))) & 255;
+    *sc = __half2float(__ushort_as_half((unsigned short)(w[0] & 0xFFFF))) * (float)(1 + 2 * ((scb >> (4 * (s & 1))) & 15));
+#pragma unroll
+    for (int l = 0; l < 4; l++) {
+        const uint32_t b = qb[l >> 1] >> (16 * (l & 1));
+        const unsigned long long g = IQ3S_GRID[(b & 255) | ((qh << (8 - 2 * l)) & 256)] |
+                                     (unsigned long long)IQ3S_GRID[((b >> 8) & 255) | ((qh << (7 - 2 * l)) & 256)] << 32;
+        const int2 v = grid_signed(g, (sg >> (8 * l)) & 255);
+        q[2 * l] = (uint32_t)v.x;
+        q[2 * l + 1] = (uint32_t)v.y;
     }
 }
 // Q4_K (MIN): 144-byte superblocks of 8 sub-blocks; words 0-3 = f16 d, dmin + the 12 scale
@@ -2241,6 +2392,7 @@ GEMM_I8W(iq2_xxs, 1, false, , 4, woff_iq2_xxs)  // Bolt (nemotron_gpu.rs): route
 GEMM_I8W(iq4_nl, 1, false, , 5, woff_lin)
 GEMM_I8W(q5_0, 1, false, , 6, woff_lin)
 GEMM_I8X(iq2_s, 1, false, , 9, woff_iq2_s, true)
+GEMM_I8X(iq3_s, 1, false, , 10, woff_iq3_s, false)
 // Q4_K at two levels with mins (G8_SMEM_M(GB_T, 2, 12) bytes): x from quant_x8 qb 2.
 extern "C" __global__ void __launch_bounds__(256) gemm8_q4_k(const uint8_t* w, unsigned long long row_bytes, int k,
                                                            const uint32_t* x8, float* y, int n_rows, int T) {
@@ -2895,7 +3047,8 @@ extern "C" __global__ void attn_merge(const float* part, float* out, int rows, i
 extern "C" __global__ void attention_mla(const float* q, const __half* kc, const int* pt, float* out,
                                          int nh, int n_past, int T, float scale, int per, float* part) {
     __shared__ __align__(16) __half ks[MLA_KT][MLA_ROW];
-    const int t = blockIdx.x, z = blockIdx.y, h = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    // grid z: head groups of blockDim / 32 (bailingmoe3's 32 heads would need 1024 threads).
+    const int t = blockIdx.x, z = blockIdx.y, h = blockIdx.z * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     const int p0 = z * per, p1 = min(n_past + t + 1, p0 + per);
     const float* qp = q + ((size_t)t * nh + h) * MLA_ROW;
     float qv[MLA_ROW / 32], acc[MLA_LAT / 32];
@@ -3129,6 +3282,15 @@ extern "C" __global__ void swiglu(float* out, const float* gu, int ff, int n) {
     out[i] = g / (1.0f + expf(-g)) * u;
 }
 
+// bailingmoe3's late layers: out = min(silu(g), l) * clamp(u, -l, l).
+extern "C" __global__ void swiglu_clamp(float* out, const float* gu, int ff, int n, float l) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * ff) return;
+    const int j = i / ff, c = i % ff;
+    const float g = gu[(size_t)j * 2 * ff + c], u = gu[(size_t)j * 2 * ff + ff + c];
+    out[i] = fminf(g / (1.0f + expf(-g)), l) * fminf(fmaxf(u, -l), l);
+}
+
 // gemma4: out = gelu(g) * u, ggml_gelu's tanh form.
 extern "C" __global__ void geglu(float* out, const float* gu, int ff, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3251,7 +3413,7 @@ extern "C" __global__ void l2norm_heads(float* x, int stride, int heads, int d, 
 #define GD_R 8
 extern "C" __global__ void gated_delta(const float* c, int ch, const float* dn, int dn_stride,
                                        int beta_off, int alpha_off, const float* dt, const float* a,
-                                       float* state, float* out, int out_stride, int nk, int nv, int n, int rep, int persist) {
+                                       float* state, float* out, int out_stride, int nk, int nv, int n, int rep, int persist, float kda) {
     const int lane = threadIdx.x & 31, j0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * GD_R, h = blockIdx.y, kh = rep ? h / rep : h % nk;
     float* rows = state + ((size_t)h * 128 + j0) * 128;
     float m[GD_R][4];
@@ -3260,7 +3422,7 @@ extern "C" __global__ void gated_delta(const float* c, int ch, const float* dn, 
 #pragma unroll
         for (int i = 0; i < 4; i++) m[r][i] = rows[r * 128 + lane + 32 * i];
     // Token t + 1's inputs load while token t computes (the loop is latency-bound).
-    float nkv[4], nqv[4], nvv[GD_R], nal, nbe;
+    float nkv[4], nqv[4], nvv[GD_R], nal, nbe, nal4[4], dtc[4];
     auto load = [&](int t) {
         const float* ct = c + (size_t)t * ch;
         const float *q = ct + kh * 128, *k = ct + (nk + kh) * 128, *v = ct + (2 * nk + h) * 128 + j0;
@@ -3271,8 +3433,15 @@ extern "C" __global__ void gated_delta(const float* c, int ch, const float* dn, 
         const float* dr = dn + (size_t)t * dn_stride;
         nal = dr[alpha_off + h];
         nbe = dr[beta_off + h];
+        if (kda != 0.0f)
+#pragma unroll
+            for (int i = 0; i < 4; i++) nal4[i] = dr[alpha_off + h * 128 + lane + 32 * i];
     };
-    const float dth = dt[h], ah = a[h];
+    // KDA (kda = the gate's lower bound): alpha and dt per channel, the decay per key element i.
+    const float dth = kda != 0.0f ? 0.0f : dt[h], ah = a[h];
+    if (kda != 0.0f)
+#pragma unroll
+        for (int i = 0; i < 4; i++) dtc[i] = dt[h * 128 + lane + 32 * i];
     if (n > 0) load(0);
     for (int t = 0; t < n; t++) {
         float kv[4], qv[4], v[GD_R], s[GD_R] = {};
@@ -3282,13 +3451,16 @@ extern "C" __global__ void gated_delta(const float* c, int ch, const float* dn, 
         for (int r = 0; r < GD_R; r++) v[r] = nvv[r];
         const float x = nal + dth;
         const float decay = expf((x > 20.0f ? x : log1pf(expf(x))) * ah);
+        float dec[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) dec[i] = kda != 0.0f ? expf(kda / (1.0f + expf(-(nal4[i] + dtc[i]) * ah))) : decay;
         const float b = 1.0f / (1.0f + expf(-nbe));
         if (t + 1 < n) load(t + 1);
 #pragma unroll
         for (int r = 0; r < GD_R; r++)
 #pragma unroll
             for (int i = 0; i < 4; i++) {
-                m[r][i] *= decay;
+                m[r][i] *= dec[i];
                 s[r] += m[r][i] * kv[i];
             }
 #pragma unroll
@@ -3331,8 +3503,10 @@ extern "C" __global__ void gated_delta(const float* c, int ch, const float* dn, 
 #define GDT_KS (8 * GDT_LS)
 extern "C" __global__ void __launch_bounds__(128) gated_delta_t(const float* c, int ch, const float* dn, int dn_stride,
                                                                       int beta_off, int alpha_off, const float* dt, const float* a,
-                                                                      float* state, float* out, int out_stride, int nk, int nv, int n, int rep, int persist) {
-    constexpr int T = GDT_T, R = 4, COLS = 64, BUF = T * (2 * GDT_KS + COLS + 4);
+                                                                      float* state, float* out, int out_stride, int nk, int nv, int n, int rep, int persist, float kda) {
+    // KDA: + per-channel decays at DEC, permuted as q / k (dynamic smem 2 * T * (3 KS + 68) floats).
+    constexpr int T = GDT_T, R = 4, COLS = 64, DEC = T * (2 * GDT_KS + COLS + 4);
+    const int BUF = DEC + (kda != 0.0f ? T * GDT_KS : 0);
     extern __shared__ float4 sm4[];
     float* sm = (float*)sm4;
     const int tid = threadIdx.x, lane = tid & 31, l = lane & 7, rg = lane >> 3;
@@ -3361,6 +3535,11 @@ extern "C" __global__ void __launch_bounds__(128) gated_delta_t(const float* c, 
             const int tt = tid % T, t = min(t0 + tt, n - 1);
             cp4(bf + (2 * GDT_KS + COLS) * T + tid, dn + (size_t)t * dn_stride + (tid < T ? alpha_off : beta_off) + h, t0 + tt < n ? 4 : 0);
         }
+        if (kda != 0.0f)
+            for (int x = tid; x < T * 128; x += 128) {
+                const int tt = x >> 7, i = x & 127, t = min(t0 + tt, n - 1);
+                cp4(bf + DEC + tt * GDT_KS + (i & 7) * GDT_LS + 4 * ((i & 31) >> 3) + (i >> 5), dn + (size_t)t * dn_stride + alpha_off + h * 128 + i, t0 + tt < n ? 4 : 0);
+            }
         cp_commit();
     };
     const int nch = (n + T - 1) / T;
@@ -3372,6 +3551,12 @@ extern "C" __global__ void __launch_bounds__(128) gated_delta_t(const float* c, 
         __syncthreads();
         float* bf = sm + (ci & 1) * BUF;
         float* gt = bf + (2 * GDT_KS + COLS) * T;
+        if (kda != 0.0f)  // gated_delta's KDA decay, same expression
+            for (int x = tid; x < T * 128; x += 128) {
+                const int tt = x >> 7, i = x & 127;
+                float* d = bf + DEC + tt * GDT_KS + (i & 7) * GDT_LS + 4 * ((i & 31) >> 3) + (i >> 5);
+                *d = expf(kda / (1.0f + expf(-(*d + dt[h * 128 + i]) * ah)));
+            }
         if (tid < T) {  // gated_delta's gate math, same expressions
             const float x = gt[tid] + dth;
             const float decay = expf((x > 20.0f ? x : log1pf(expf(x))) * ah);
@@ -3389,13 +3574,17 @@ extern "C" __global__ void __launch_bounds__(128) gated_delta_t(const float* c, 
                 q4[b] = *(const float4*)(bf + tt * GDT_KS + l * GDT_LS + 4 * b);
             }
             const float decay = gt[tt], bb = gt[T + tt];
+            float4 d4[4];
+#pragma unroll
+            for (int b = 0; b < 4; b++)
+                d4[b] = kda != 0.0f ? *(const float4*)(bf + DEC + tt * GDT_KS + l * GDT_LS + 4 * b) : make_float4(decay, decay, decay, decay);
             float s[R];
 #pragma unroll
             for (int r = 0; r < R; r++) {
                 float p[4];
 #pragma unroll
                 for (int b = 0; b < 4; b++) {
-                    m[r][b].x *= decay; m[r][b].y *= decay; m[r][b].z *= decay; m[r][b].w *= decay;
+                    m[r][b].x *= d4[b].x; m[r][b].y *= d4[b].y; m[r][b].z *= d4[b].z; m[r][b].w *= d4[b].w;
                     float x = 0.0f;
                     x += m[r][b].x * k4[b].x; x += m[r][b].y * k4[b].y; x += m[r][b].z * k4[b].z; x += m[r][b].w * k4[b].w;
                     p[b] = x;
@@ -3464,6 +3653,12 @@ extern "C" __global__ void split_qgate(float* q, float* gate, const float* src, 
 extern "C" __global__ void mul_sigmoid(float* x, const float* g, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] /= 1.0f + expf(-g[i]);
+}
+
+// x (rows of d-wide heads) *= sigmoid(g[head]): bailingmoe3's MLA output gate.
+extern "C" __global__ void mul_sigmoid_heads(float* x, const float* g, int d, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] /= 1.0f + expf(-g[i / d]);
 }
 
 // Shared-expert gate: o row *= sigmoid(sg . h row). grid n, block 256.

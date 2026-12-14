@@ -173,11 +173,13 @@ pub struct Gemma {
 }
 
 /// The FFN activation of [gate | up]: SiLU, gpt-oss's clamped SwiGLU, or GELU (tanh form, ggml_gelu).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Glu {
     Silu,
     Oai,
     Gelu,
+    /// bailingmoe3's late layers: min(silu(g), l) * clamp(u, -l, l).
+    Clamp(f32),
 }
 
 impl Hparams {
@@ -231,6 +233,9 @@ pub struct Qwen35 {
     pub grouped: bool,
     /// qwen4exp: the output gate is sigmoid(z) (qwen35: silu(z)).
     pub sigmoid_gate: bool,
+    /// bailingmoe3 KDA: the gate's lower bound (0: qwen35's per-head decay). The decay is then
+    /// per channel, exp(kda * sigmoid((alpha + dt) * a[head])), alpha nv * dk wide.
+    pub kda: f32,
 }
 
 /// MLA widths and the routed experts' weight scale of GLM-4.7-Flash.
@@ -241,6 +246,8 @@ pub struct Glm {
     pub rope: usize,
     pub vd: usize,
     pub w_scale: f32,
+    /// Expert groups, groups kept (bailingmoe3: 8, 4; GLM: 1, 1).
+    pub groups: (usize, usize),
 }
 
 /// Grouped-query attention (qwen3moe, gpt-oss, qwen35 full-attention layers), absorbed MLA (GLM,
@@ -248,9 +255,12 @@ pub struct Glm {
 #[allow(clippy::large_enum_variant)] // one per layer
 pub enum Attn {
     Gqa { wq: TensorInfo, wk: TensorInfo, wv: TensorInfo },
-    Mla { q_a: TensorInfo, q_a_norm: TensorInfo, q_b: TensorInfo, kv_a: TensorInfo, kv_a_norm: TensorInfo, k_b: TensorInfo, v_b: TensorInfo },
-    /// proj: row pieces of the projection [qkv | z | beta | alpha] (one tensor each in qwen35moe).
-    Delta { proj: Vec<TensorInfo>, dt_bias: TensorInfo, a: TensorInfo, conv: TensorInfo, norm: TensorInfo },
+    /// q_a: the q LoRA and its norm (None: q_b reads h, bailingmoe3); gate: bailingmoe3's per-head
+    /// output gate (sigmoid).
+    Mla { q_a: Option<(TensorInfo, TensorInfo)>, q_b: TensorInfo, kv_a: TensorInfo, kv_a_norm: TensorInfo, k_b: TensorInfo, v_b: TensorInfo, gate: Option<TensorInfo> },
+    /// proj: row pieces of the projection [qkv | z | beta | alpha] (one tensor each in qwen35moe);
+    /// conv: its conv weights, one tensor or (bailingmoe3) q, k, v's.
+    Delta { proj: Vec<TensorInfo>, dt_bias: TensorInfo, a: TensorInfo, conv: Vec<TensorInfo>, norm: TensorInfo },
 }
 
 /// A layer's routed experts (3-D gate/up/down tensors).
@@ -290,6 +300,8 @@ pub struct Layer {
     pub moe: Option<Moe>,
     pub dense: Option<[TensorInfo; 3]>,
     pub gemma: Option<GemmaLayer>,
+    /// bailingmoe3: SwiGLU clamp of the routed experts, of the shared expert / dense FFN (0: none).
+    pub clamp: [f32; 2],
 }
 
 /// gemma4's extra per-layer tensors. The MoE runs beside a dense GELU MLP (`Moe::shared`, input
@@ -351,11 +363,15 @@ pub struct Mtp {
 impl Weights {
     pub fn load(g: Gguf) -> Result<Self, String> {
         let arch = g.str("general.architecture").unwrap_or("").to_string();
-        if !["qwen3moe", "gpt-oss", "deepseek2", "qwen35moe", "qwen3next", "qwen35", "qwen4exp", "gemma4", "flint"].contains(&arch.as_str()) {
+        if !["qwen3moe", "gpt-oss", "deepseek2", "qwen35moe", "qwen3next", "qwen35", "qwen4exp", "gemma4", "flint", "bailingmoe3"].contains(&arch.as_str()) {
             return Err(format!("unsupported architecture {arch:?}"));
         }
         let oai = arch == "gpt-oss";
         let flint = arch == "flint";
+        let ling = arch == "bailingmoe3";
+        if ling && (g.u64("bailingmoe3.expert_gating_func").is_some_and(|v| v != 2) || g.arr("bailingmoe3.rope.dimension_sections").is_some()) {
+            return Err("bailingmoe3: only sigmoid gating, text-only (no mrope) files are supported".into());
+        }
         let u = |k: &str| g.u64(&format!("{arch}.{k}")).map(|v| v as usize).ok_or(format!("missing {arch}.{k}"));
         let glm = if arch == "deepseek2" {
             // ponytail: GLM-4.7-Flash only (sigmoid gating, the llama.cpp default for this shape
@@ -370,13 +386,27 @@ impl Weights {
                 rope,
                 vd: u("attention.value_length_mla")?,
                 w_scale: g.f64("deepseek2.expert_weights_scale").unwrap_or(1.0) as f32,
+                groups: (1, 1),
+            })
+        } else if ling {
+            let rope = u("rope.dimension_count")?;
+            Some(Glm {
+                lat: u("attention.kv_lora_rank")?,
+                nope: u("attention.key_length_mla")? - rope,
+                rope,
+                vd: u("attention.value_length_mla")?,
+                w_scale: g.f64("bailingmoe3.expert_weights_scale").unwrap_or(1.0) as f32,
+                groups: (u("expert_group_count").unwrap_or(1), u("expert_group_used_count").unwrap_or(1)),
             })
         } else {
             None
         };
         let qwen4 = arch == "qwen4exp";
         let qwen35 = if arch.starts_with("qwen35") || arch == "qwen3next" || qwen4 {
-            Some(Qwen35 { nk: u("ssm.group_count")?, nv: u("ssm.time_step_rank")?, dk: u("ssm.state_size")?, d_conv: u("ssm.conv_kernel")?, grouped: arch == "qwen3next", sigmoid_gate: qwen4 })
+            Some(Qwen35 { nk: u("ssm.group_count")?, nv: u("ssm.time_step_rank")?, dk: u("ssm.state_size")?, d_conv: u("ssm.conv_kernel")?, grouped: arch == "qwen3next", sigmoid_gate: qwen4, kda: 0.0 })
+        } else if ling {
+            let (nh, kda) = (u("attention.head_count")?, g.f64("bailingmoe3.kda.gate_lower_bound").ok_or("missing bailingmoe3.kda.gate_lower_bound")? as f32);
+            Some(Qwen35 { nk: nh, nv: nh, dk: u("kda.head_dim")?, d_conv: u("ssm.conv_kernel")?, grouped: false, sigmoid_gate: true, kda })
         } else {
             None
         };
@@ -386,6 +416,8 @@ impl Weights {
         // The trailing MTP (nextn) blocks are not part of the forward pass.
         let n_layer = u("block_count")? - u("nextn_predict_layers").unwrap_or(0);
         let recurrent: Vec<bool> = match g.arr(&format!("{arch}.attention.recurrent_layers")) {
+            // bailingmoe3: KDA layers have no KV heads.
+            _ if ling => g.arr("bailingmoe3.attention.head_count_kv").ok_or("missing bailingmoe3.attention.head_count_kv")?.iter().map(|v| matches!(v, crate::gguf::Value::U64(0) | crate::gguf::Value::I64(0))).collect(),
             Some(a) => a.iter().map(|v| matches!(v, crate::gguf::Value::Bool(true))).collect(),
             None => (0..n_layer).map(|i| qwen35.is_some() && (i + 1) % u("full_attention_interval").unwrap_or(4) != 0).collect(),
         };
@@ -464,6 +496,7 @@ impl Weights {
                 let mtp = i >= hp.n_layer;
                 let (is_glm, is_q35, delta) = (hp.glm.is_some(), hp.qwen35.is_some(), recurrent.get(i).copied().unwrap_or(false));
                 let qwen = |s: &str| if oai || is_glm || delta { Ok(None) } else { b(s).map(Some) };
+                let clamp = |k: &str| g.arr(&format!("bailingmoe3.{k}")).and_then(|a| match a.get(i) { Some(crate::gguf::Value::F64(v)) => Some(*v as f32), _ => None }).unwrap_or(0.0);
                 Ok(Layer {
                     attn_norm: b(if qwen4 { "hc_attn_norm" } else { "attn_norm" })?,
                     attn: if delta {
@@ -472,25 +505,29 @@ impl Weights {
                                 Some(q) if q.grouped => unfuse(&b("ssm_in")?, &b("ssm_ba")?, q),
                                 // Merged: [qkv | z] and [beta | alpha].
                                 _ if qwen4 && b("attn_qkv_gate").is_ok() => vec![b("attn_qkv_gate")?, b("ssm_beta_alpha")?],
+                                // KDA: [q | k | v | g_a (z) | beta | f_a (alpha)].
+                                _ if ling => ["attn_q", "attn_k", "attn_v", "ssm_g_a", "ssm_beta", "ssm_f_a"].map(b).into_iter().collect::<Result<_, _>>()?,
                                 _ => vec![b("attn_qkv")?, b("attn_gate")?, b("ssm_beta")?, b("ssm_alpha")?],
                             },
                             dt_bias: bias("ssm_dt")?,
                             a: t(format!("blk.{i}.ssm_a"))?,
-                            conv: b("ssm_conv1d")?,
+                            conv: if ling { ["ssm_conv1d_q", "ssm_conv1d_k", "ssm_conv1d_v"].map(b).into_iter().collect::<Result<_, _>>()? } else { vec![b("ssm_conv1d")?] },
                             norm: b("ssm_norm")?,
                         }
                     } else if is_glm {
-                        Attn::Mla { q_a: b("attn_q_a")?, q_a_norm: b("attn_q_a_norm")?, q_b: b("attn_q_b")?, kv_a: b("attn_kv_a_mqa")?, kv_a_norm: b("attn_kv_a_norm")?, k_b: b("attn_k_b")?, v_b: b("attn_v_b")? }
+                        let q_a = if ling { None } else { Some((b("attn_q_a")?, b("attn_q_a_norm")?)) };
+                        let gate = if ling { Some(b("attn_gate")?) } else { None };
+                        Attn::Mla { q_a, q_b: b(if ling { "attn_q" } else { "attn_q_b" })?, kv_a: b("attn_kv_a_mqa")?, kv_a_norm: b("attn_kv_a_norm")?, k_b: b("attn_k_b")?, v_b: b("attn_v_b")?, gate }
                     } else {
                         // gemma4's global layers have no attn_v: V is K's projection (before k_norm).
                         Attn::Gqa { wq: b("attn_q")?, wk: b("attn_k")?, wv: b("attn_v").or_else(|e| if is_gemma { b("attn_k") } else { Err(e) })? }
                     },
-                    wo: b(if delta { "ssm_out" } else { "attn_output" })?,
+                    wo: b(if delta && !ling { "ssm_out" } else { "attn_output" })?,
                     q_norm: qwen("attn_q_norm")?,
                     k_norm: qwen("attn_k_norm")?,
                     ffn_norm: b(if qwen4 {
                         "hc_ffn_norm"
-                    } else if oai || is_q35 {
+                    } else if (oai || is_q35) && !ling {
                         "post_attention_norm"
                     } else if is_gemma {
                         "pre_ffw_norm_2"
@@ -528,7 +565,7 @@ impl Weights {
                             down: b(&format!("ffn_down{x}"))?,
                             sel_bias: if is_glm { Some(bias("exp_probs_b")?) } else { None },
                             shared: if is_glm || flint || (is_q35 && !dense) { Some([b("ffn_gate_shexp")?, b("ffn_up_shexp")?, b("ffn_down_shexp")?]) } else { None },
-                            shared_gate: if is_q35 && !dense { Some(b("ffn_gate_inp_shexp")?) } else { None },
+                            shared_gate: if is_q35 && !dense && !ling { Some(b("ffn_gate_inp_shexp")?) } else { None },
                         })
                     },
                     dense: if i < n_dense || mtp { Some([b("ffn_gate")?, b("ffn_up")?, b("ffn_down")?]) } else { None },
@@ -546,6 +583,7 @@ impl Weights {
                     } else {
                         None
                     },
+                    clamp: [clamp("swiglu_clamp_exp"), clamp("swiglu_clamp_shexp")],
                 })
         };
         let layers = (0..hp.n_layer).map(layer).collect::<Result<Vec<_>, String>>()?;
@@ -583,6 +621,14 @@ impl Weights {
         })
     }
 
+    /// Layer li's FFN activation: the routed experts' or (shared) the shared expert's / dense FFN's.
+    pub fn glu(&self, li: usize, shared: bool) -> Glu {
+        match self.layers.get(li).map_or(0.0, |l| l.clamp[shared as usize]) {
+            l if l > 1e-6 => Glu::Clamp(l),
+            _ => self.hp.glu(),
+        }
+    }
+
     /// Bytes of rows [r0, r1) of a (possibly 3-D, flattened) tensor.
     pub fn rows(&self, t: &TensorInfo, r0: usize, r1: usize) -> &[u8] {
         let rb = t.row_bytes();
@@ -611,6 +657,7 @@ impl Weights {
     pub fn route(&self, li: usize, logits: &[f32]) -> Vec<Vec<(usize, f32)>> {
         let (n, k) = (self.hp.n_expert, self.hp.n_expert_used);
         match (&self.hp.glm, self.layers[li].moe.as_ref().and_then(|m| m.sel_bias.as_ref())) {
+            (Some(glm), Some(b)) if glm.groups.0 > 1 => crate::ling::route_grouped(logits, self.g.f32s(b), k, glm.groups.0, glm.groups.1, glm.w_scale),
             (Some(glm), Some(b)) => route_sigmoid(logits, self.g.f32s(b), k, glm.w_scale),
             _ if self.hp.sigmoid.is_some() => route_sigmoid(logits, &vec![0.0; n], k, self.hp.sigmoid.unwrap_or(1.0)),
             _ if self.hp.oai => route_oai(logits, n, k),
@@ -641,7 +688,7 @@ fn unfuse(qkvz: &TensorInfo, ba: &TensorInfo, q: &Qwen35) -> Vec<TensorInfo> {
     v
 }
 
-fn top_k(n: usize, k: usize, key: impl Fn(usize) -> f32) -> Vec<usize> {
+pub(crate) fn top_k(n: usize, k: usize, key: impl Fn(usize) -> f32) -> Vec<usize> {
     let cmp = |a: &usize, b: &usize| key(*b).total_cmp(&key(*a)).then(a.cmp(b));
     let mut idx: Vec<usize> = (0..n).collect();
     if (1..n).contains(&k) {
@@ -709,6 +756,7 @@ pub fn glu(act: Glu, g: f32, u: f32) -> f32 {
         }
         Glu::Silu => g / (1.0 + (-g).exp()) * u,
         Glu::Gelu => 0.5 * g * (1.0 + (0.797_884_6 * g * (1.0 + 0.044715 * g * g)).tanh()) * u,
+        Glu::Clamp(l) => (g / (1.0 + (-g).exp())).min(l) * u.clamp(-l, l),
     }
 }
 
@@ -730,7 +778,7 @@ mod tests {
         // 2 k heads, 4 v heads, width 1: ssm_in per k head is [q | k | v v | z z], ssm_ba [b b | a a].
         use crate::gguf::{GgmlType, TensorInfo};
         let t = |rows: u64| TensorInfo { name: String::new(), dims: vec![1, rows], ty: GgmlType::F32, offset: 0, file: 0, size: rows as usize * 4 };
-        let q = super::Qwen35 { nk: 2, nv: 4, dk: 1, d_conv: 4, grouped: true, sigmoid_gate: false };
+        let q = super::Qwen35 { nk: 2, nv: 4, dk: 1, d_conv: 4, grouped: true, sigmoid_gate: false, kda: 0.0 };
         let rows = |v: &[TensorInfo]| v.iter().flat_map(|p| p.offset / 4..(p.offset + p.size) / 4).collect::<Vec<_>>();
         let v = super::unfuse(&t(12), &t(8), &q);
         // 4 pieces per k head from ssm_in, then 2 from ssm_ba.

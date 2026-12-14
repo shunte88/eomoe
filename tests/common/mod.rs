@@ -125,6 +125,19 @@ pub const FLINT_FLOOR_MEAN: f64 = 0.3056;
 /// greedy_flint_long.json (2919-token chat, the 513 window wraps 5x): fa-off floor 0/32, mean 0.1477.
 pub const FLINT_LONG_FLOOR_MEAN: f64 = 0.1477;
 
+/// Ling-3.0-flash IQ2_M (greedy_ling.json, 128 steps): llama.cpp's `-fa off` floor (GPU,
+/// `-ot exps=CPU`) 5/128 flips, top-5 set differs on 23 steps, mean |dlogprob| 0.1812, max 2.21.
+/// greedy_ling_long.json (3996-token chat): 1/32 flips, mean 0.1764, max 0.96.
+/// eomoe's CPU reference (f32 activations vs llama.cpp's q8_1) lands at 0.1982 with one flip at a
+/// golden margin of 0.177 (case 0 step 2, " is" vs " asks"): a tie at this floor's noise, and the
+/// same IQ2 precision gap as FLASH_NEXT_PRECISION.
+pub const LING_TIE: f32 = 0.2;
+pub const LING_FLOOR_MEAN: f64 = 0.1812;
+pub const LING_LONG_FLOOR_MEAN: f64 = 0.1764;
+pub const LING_PRECISION: f64 = 1.15;
+/// The long case: CPU reference 0/32 flips, mean 0.2112 (x 1.20, inside FLASH_NEXT_LONG_PRECISION's gap).
+pub const LING_LONG_PRECISION: f64 = 1.25;
+
 pub fn log_softmax(l: &[f32]) -> Vec<f32> {
     let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let lse = m + l.iter().map(|x| ((x - m) as f64).exp()).sum::<f64>().ln() as f32;

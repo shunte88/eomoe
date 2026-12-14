@@ -28,6 +28,9 @@ const FLINT_PRE: [&str; 3] = [
 
 /// llama.cpp LLAMA_VOCAB_PRE_TYPE_GEMMA4: SPM-style BPE (spaces escaped to U+2581, no byte-level
 /// mapping, `<0xXX>` byte fallback); only newline runs split the text.
+/// llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_BAILINGMOE (pre "bailingmoe", "bailingmoe2"): qwen2's but
+/// `\s*[\r\n]` takes one newline.
+const BAILING_PRE: &str = r"'(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+";
 const GEMMA4_PRE: &str = r"[^\n]+|[\n]+";
 
 // GGUF tokenizer.ggml.token_type values.
@@ -91,9 +94,10 @@ impl Tokenizer {
             ("gpt2", "gpt-4o") => (&[GPT4O_PRE][..], false),
             ("gpt2", "glm4") => (&[GLM4_PRE][..], true),
             ("gpt2", "tekken" | "pixtral") => (&[TEKKEN_PRE][..], true),
+            ("gpt2", "bailingmoe" | "bailingmoe2") => (&[BAILING_PRE][..], false),
             ("gpt2", "flint") => (&FLINT_PRE[..], false),
             ("gemma4", _) => (&[GEMMA4_PRE][..], false),
-            _ => return Err(format!("unsupported tokenizer {model}/{pre} (gpt2 with qwen2, qwen35, qwen4, gpt-4o, glm4, tekken or flint; gemma4)")),
+            _ => return Err(format!("unsupported tokenizer {model}/{pre} (gpt2 with qwen2, qwen35, qwen4, gpt-4o, glm4, tekken, bailingmoe2 or flint; gemma4)")),
         };
         let strs = |k: &str| -> Result<Vec<String>, String> {
             g.arr(k)

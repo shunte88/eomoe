@@ -251,6 +251,14 @@ struct Kernels {
     /// Flash-Next experts on int8 x (quant_x8 qb 1), one (token, expert) row per grid row, any count.
     mm8_iq2_xxs_ids: CudaFunction,
     mm8_iq2_s_ids: CudaFunction,
+    mm8_iq3_s_ids: CudaFunction,
+    mm_q5_k: CudaFunction,
+    mm_q5_k_t8: CudaFunction,
+    gemm_q5_k: CudaFunction,
+    mm8_iq2_s: CudaFunction,
+    gemm8_iq2_s: CudaFunction,
+    mul_sigmoid_heads: CudaFunction,
+    swiglu_clamp: CudaFunction,
     mm8_iq4_nl_ids: CudaFunction,
     mm8_q5_0_ids: CudaFunction,
     mm_q2_0_ids_t8: CudaFunction,
@@ -277,6 +285,7 @@ struct Kernels {
     gemm8_q2_0_ids: CudaFunction,
     gemm8_iq2_xxs_ids: CudaFunction,
     gemm8_iq2_s_ids: CudaFunction,
+    gemm8_iq3_s_ids: CudaFunction,
     gemm8_iq4_nl_ids: CudaFunction,
     gemm8_q5_0_ids: CudaFunction,
     quant_x8: CudaFunction,
@@ -353,10 +362,12 @@ struct HadG {
     perm: (i32, i32, i32),
 }
 
+#[allow(clippy::large_enum_variant)] // one per layer, built once
 enum DAttn {
     Gqa { wq: Mat, wk: Mat, wv: Mat },
     /// k_b and v_b are per-head stacks of lat (k_b) / vd (v_b) rows.
-    Mla { q_a: Mat, q_a_norm: Ptr, q_b: Mat, kv_a: Mat, kv_a_norm: Ptr, k_b: Mat, v_b: Mat },
+    /// q_a: the q LoRA and its norm (None: q_b reads h); gate: per-head sigmoid output gate.
+    Mla { q_a: Option<(Mat, Ptr)>, q_b: Mat, kv_a: Mat, kv_a_norm: Ptr, k_b: Mat, v_b: Mat, gate: Option<Mat> },
     /// qwen35 DeltaNet: one matrix [qkv | z | beta | alpha] per token, dt_bias, ssm_a, conv, ssm_norm.
     /// w: the [qkv | z | beta | alpha] projection as runs of same-type pieces (one run but for
     /// mixed quants, e.g. Qwen3.8-27B's Q6_K attn_qkv).
@@ -653,9 +664,9 @@ const H: usize = 2; // f16
 /// qwen4exp: hyper-connection streams per token.
 const HC: usize = 4;
 
-/// qwen35: floats per token of the DeltaNet projection [qkv | z | beta | alpha].
+/// qwen35: floats per token of the DeltaNet projection [qkv | z | beta | alpha] (KDA: alpha per channel).
 fn dn_width(q: &crate::qwen3moe::Qwen35) -> usize {
-    2 * q.nk * q.dk + 2 * q.nv * q.dk + 2 * q.nv
+    2 * q.nk * q.dk + 2 * q.nv * q.dk + q.nv + if q.kda != 0.0 { q.nv * q.dk } else { q.nv }
 }
 
 /// KV arrays per layer: K and V, or MLA's one shared latent row per position.
@@ -729,6 +740,14 @@ impl GpuModel {
             mm8_q2_0_ids: f("mm8_q2_0_ids")?,
             mm8_iq2_xxs_ids: f("mm8_iq2_xxs_ids")?,
             mm8_iq2_s_ids: f("mm8_iq2_s_ids")?,
+            mm8_iq3_s_ids: f("mm8_iq3_s_ids")?,
+            mm_q5_k: f("mm_q5_k")?,
+            mm_q5_k_t8: f("mm_q5_k_t8")?,
+            gemm_q5_k: f("gemm_q5_k")?,
+            mm8_iq2_s: f("mm8_iq2_s")?,
+            gemm8_iq2_s: f("gemm8_iq2_s")?,
+            mul_sigmoid_heads: f("mul_sigmoid_heads")?,
+            swiglu_clamp: f("swiglu_clamp")?,
             mm8_iq4_nl_ids: f("mm8_iq4_nl_ids")?,
             mm8_q5_0_ids: f("mm8_q5_0_ids")?,
             mm_q2_0_ids_t8: f("mm_q2_0_ids_t8")?,
@@ -751,6 +770,7 @@ impl GpuModel {
             gemm8_q2_0_ids: f("gemm8_q2_0_ids")?,
             gemm8_iq2_xxs_ids: f("gemm8_iq2_xxs_ids")?,
             gemm8_iq2_s_ids: f("gemm8_iq2_s_ids")?,
+            gemm8_iq3_s_ids: f("gemm8_iq3_s_ids")?,
             gemm8_iq4_nl_ids: f("gemm8_iq4_nl_ids")?,
             gemm8_q5_0_ids: f("gemm8_q5_0_ids")?,
             quant_x8: f("quant_x8")?,
@@ -811,7 +831,7 @@ impl GpuModel {
         for (f, nt, ty, l1) in [(&k.gemm8_q2_0_t64, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_q2_0_l1, GEMM_T, GgmlType::Q2_0, true), (&k.gemm8_q2_0_ids, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_mxfp4, GEMM_T, GgmlType::MXFP4, false), (&k.gemm8_mxfp4_ids, GEMM_TI, GgmlType::MXFP4, false)] {
             f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, g8_smem(nt, g8_kb(ty), l1) as i32).map_err(|e| format!("gemm8 shared memory: {e}"))?;
         }
-        let mut sized = vec![(&k.gemm8_q4_k_l1, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_t64, G8_SMEM_Q4K_T64)];
+        let mut sized = vec![(&k.gemm8_q4_k_l1, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_t64, G8_SMEM_Q4K_T64), (&k.gemm8_iq2_s, g8_smem_rw(GEMM_T, 1, 9, true))];
         if !small_smem {
             sized.extend([(&k.gemm8_q2_0, g8_smem(GEMM_T, 2, false)), (&k.gemm8_q4_k, G8_SMEM_Q4K)]);
         }
@@ -854,8 +874,9 @@ impl GpuModel {
             let perm = h.perm.map_or((0, 0, 0), |(a, b, c)| (a as i32, b as i32, c as i32));
             Ok(Some(HadG { bs: h.bs as u32, signs: p, perm }))
         };
-        // Upload tensors back to back as one matrix (rows of the same type and length).
-        let up = |ts: &[&TensorInfo]| -> Result<Mat, String> {
+        // Upload tensors back to back as one matrix (rows of the same type and length); `q8`, or a
+        // type with no CUDA matmul kernel, re-encodes them as Q8_0 (quant::to_q8_0).
+        let up_as = |ts: &[&TensorInfo], q8: bool| -> Result<Mat, String> {
             let t = ts[0];
             if let ([t], GgmlType::F16, 1) = (ts, t.ty, t.dims.len()) {
                 // An F16 vector (Coder-Next's ffn_gate_inp_shexp): widen to f32.
@@ -865,23 +886,29 @@ impl GpuModel {
                 unsafe { result::memcpy_htod_sync(p, &f[..]) }.map_err(err)?;
                 return Ok(Mat { p, ty: GgmlType::F32, row_bytes: f.len() * F, k: f.len(), n_rows: 1, had: None });
             }
-            check_ty(t)?;
+            let q8 = q8 || matches!(t.ty, GgmlType::IQ4_NL | GgmlType::IQ3_S);
+            if !q8 {
+                check_ty(t)?;
+            }
             if ts.iter().any(|u| u.ty != t.ty || u.dims[0] != t.dims[0]) {
                 return Err(format!("{}: concatenated tensors differ in type or row length", t.name));
             }
-            let n: usize = ts.iter().map(|u| u.size).sum();
+            let data: Vec<std::borrow::Cow<[u8]>> = ts.iter().map(|u| if q8 { crate::quant::to_q8_0(u.ty, w.g.data(u)).into() } else { w.g.data(u).into() }).collect();
+            let n: usize = data.iter().map(|d| d.len()).sum();
             let p = alloc(n)?;
             let mut o = 0;
-            for u in ts {
-                unsafe { result::memcpy_htod_sync(p + o as u64, w.g.data(u)) }.map_err(err)?;
-                o += u.size;
+            for d in &data {
+                unsafe { result::memcpy_htod_sync(p + o as u64, &d[..]) }.map_err(err)?;
+                o += d.len();
             }
+            let (ty, row_bytes) = if q8 { (GgmlType::Q8_0, t.dims[0] as usize / 32 * 34) } else { (t.ty, t.row_bytes()) };
             let had = ts.iter().map(|u| had_of(&u.name)).collect::<Result<Vec<_>, _>>()?;
             if had.iter().any(|h| h.is_some() != had[0].is_some()) {
                 return Err(format!("{}: concatenated tensors differ in Hadamard folding", t.name));
             }
-            Ok(Mat { p, ty: t.ty, row_bytes: t.row_bytes(), k: t.dims[0] as usize, n_rows: n / t.row_bytes(), had: had[0] })
+            Ok(Mat { p, ty, row_bytes, k: t.dims[0] as usize, n_rows: n / row_bytes, had: had[0] })
         };
+        let up = |ts: &[&TensorInfo]| up_as(ts, false);
         let upf = |v: &[f32]| -> Result<Ptr, String> {
             let p = alloc(v.len() * F)?;
             unsafe { result::memcpy_htod_sync(p, v) }.map_err(err)?;
@@ -896,15 +923,18 @@ impl GpuModel {
         for (li, l) in w.layers.iter().chain(w.mtp.as_ref().map(|m| &m.layer)).enumerate() {
             let attn = match &l.attn {
                 Attn::Gqa { wq, wk, wv } => DAttn::Gqa { wq: up(&[wq])?, wk: up(&[wk])?, wv: up(&[wv])? },
-                Attn::Mla { q_a, q_a_norm, q_b, kv_a, kv_a_norm, k_b, v_b } => {
-                    if let Some(t) = [k_b, v_b].into_iter().find(|t| !matches!(t.ty, GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0)) {
-                        return Err(format!("{}: {:?} has no per-head CUDA kernel yet", t.name, t.ty));
-                    }
-                    DAttn::Mla { q_a: up(&[q_a])?, q_a_norm: up(&[q_a_norm])?.p, q_b: up(&[q_b])?, kv_a: up(&[kv_a])?, kv_a_norm: up(&[kv_a_norm])?.p, k_b: up(&[k_b])?, v_b: up(&[v_b])? }
+                Attn::Mla { q_a, q_b, kv_a, kv_a_norm, k_b, v_b, gate } => {
+                    // Per-head kernels (mm_heads) take Q4_K, Q6_K and Q8_0; anything else goes Q8_0.
+                    let heads = |t: &TensorInfo| up_as(&[t], !matches!(t.ty, GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0));
+                    let q_a = match q_a {
+                        Some((a, n)) => Some((up(&[a])?, up(&[n])?.p)),
+                        None => None,
+                    };
+                    DAttn::Mla { q_a, q_b: up(&[q_b])?, kv_a: up(&[kv_a])?, kv_a_norm: up(&[kv_a_norm])?.p, k_b: heads(k_b)?, v_b: heads(v_b)?, gate: gate.as_ref().map(|g| up(&[g])).transpose()? }
                 }
                 Attn::Delta { proj, dt_bias, a, conv, norm } => {
                     let runs = proj.chunk_by(|x, y| x.ty == y.ty && x.dims[0] == y.dims[0]);
-                    DAttn::Delta { w: runs.map(|r| up(&r.iter().collect::<Vec<_>>())).collect::<Result<_, _>>()?, dt: up(&[dt_bias])?.p, a: up(&[a])?.p, conv: up(&[conv])?.p, norm: up(&[norm])?.p }
+                    DAttn::Delta { w: runs.map(|r| up(&r.iter().collect::<Vec<_>>())).collect::<Result<_, _>>()?, dt: up(&[dt_bias])?.p, a: up(&[a])?.p, conv: up(&conv.iter().collect::<Vec<_>>())?.p, norm: up(&[norm])?.p }
                 }
             };
             let ffn = match (&l.dense, l.moe.as_ref().and_then(|m| m.shared.as_ref())) {
@@ -983,8 +1013,8 @@ impl GpuModel {
             });
             if let Some(m) = &l.moe {
                 for t in [&m.gate, &m.up, &m.down] {
-                    gemm8.set(gemm8.get() || matches!(t.ty, GgmlType::Q2_0 | GgmlType::MXFP4 | GgmlType::Q4_K | GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ4_NL | GgmlType::Q5_0)); // Q4_K: gemm8_q4_k(_l1); IQ*, Q5_0: mm8_*_ids
-                    if !matches!(t.ty, GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4 | GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ4_NL | GgmlType::Q5_0) {
+                    gemm8.set(gemm8.get() || matches!(t.ty, GgmlType::Q2_0 | GgmlType::MXFP4 | GgmlType::Q4_K | GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ3_S | GgmlType::IQ4_NL | GgmlType::Q5_0)); // Q4_K: gemm8_q4_k(_l1); IQ*, Q5_0: mm8_*_ids
+                    if !matches!(t.ty, GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4 | GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ3_S | GgmlType::IQ4_NL | GgmlType::Q5_0) {
                         return Err(format!("{}: {:?} experts have no CUDA kernel yet", t.name, t.ty));
                     }
                 }
@@ -1390,6 +1420,15 @@ impl GpuModel {
             let x = self.quant_x8(x, m.k, ntok, qb);
             return launch!(self, f, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_T) as u32, 1), 256, smem, [p, rb, k, x, y, n, ti]);
         }
+        // IQ2_S (bailingmoe3's KDA gates): the experts' int8 kernels, x at one level.
+        if m.ty == GgmlType::IQ2_S {
+            let x = self.quant_x8(x, m.k, ntok, 1);
+            if ntok >= GEMM_MIN {
+                let ys = yst as i32;
+                return launch!(self, self.k.gemm8_iq2_s, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_T) as u32, 1), 256, g8_smem_rw(GEMM_T, 1, 9, true), [p, rb, k, x, y, n, ti, ys]);
+            }
+            return launch!(self, self.k.mm8_iq2_s, (m.n_rows.div_ceil(16) as u32, ntok as u32, 1), 128, 0, [p, rb, k, x, y, n, ti]);
+        }
         // Q8_0 decode under one wave of warps (hc_down: 320 rows): a block per row.
         if m.ty == GgmlType::Q8_0 && ntok == 1 && m.n_rows < 1024 {
             debug_assert_eq!(x % 16, 0, "mm_q8_0_wide reads x as float4");
@@ -1398,6 +1437,9 @@ impl GpuModel {
         let (f, gx, gy) = match (m.ty, ntok) {
             (GgmlType::Q4_K, 1) => (&self.k.mm_q4_k, m.n_rows.div_ceil(4), 1),
             (GgmlType::Q6_K, 1) => (&self.k.mm_q6_k, m.n_rows.div_ceil(4), 1),
+            (GgmlType::Q5_K, 1) => (&self.k.mm_q5_k, m.n_rows.div_ceil(4), 1),
+            (GgmlType::Q5_K, ..GEMM_MIN) => (&self.k.mm_q5_k_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
+            (GgmlType::Q5_K, _) => (&self.k.gemm_q5_k, m.n_rows.div_ceil(128), ntok.div_ceil(GEMM_T)),
             (GgmlType::Q4_K, ..=4) => (&self.k.mm_q4_k_t4, m.n_rows.div_ceil(16), 1), // Q4R (4) rows per warp
             (GgmlType::Q6_K, ..=4) => (&self.k.mm_q6_k_t4, m.n_rows.div_ceil(16), 1), // Q6R (4) rows per warp
             (GgmlType::Q4_K, ..GEMM_MIN) => (&self.k.mm_q4_k_t8, m.n_rows.div_ceil(4), ntok.div_ceil(8)),
@@ -1435,7 +1477,7 @@ impl GpuModel {
 
     /// Whether `mm_l1` takes a y row stride (the int8 Q2_0 / MXFP4 GEMMs, gemm8_*).
     fn mm_strided(m: &Mat, ntok: usize) -> bool {
-        ntok >= GEMM_MIN && matches!(m.ty, GgmlType::Q2_0 | GgmlType::MXFP4)
+        ntok >= GEMM_MIN && matches!(m.ty, GgmlType::Q2_0 | GgmlType::MXFP4 | GgmlType::IQ2_S)
     }
 
     /// ntok rows of k floats at x as the int8 GEMMs' input (quant_x8), in self.x8.
@@ -1456,7 +1498,7 @@ impl GpuModel {
     fn mm_ids(&self, ty: GgmlType, wp: Ptr, one: Option<Ptr>, off: u64, row_bytes: usize, k: usize, x: Ptr, y: Ptr, n_rows: usize, ntok: usize, per_expert: usize) {
         // One expert (a dense FFN): the dense kernels, whose MTP-verify _t4 take 4 rows per warp.
         // (Not the IQ / Q5_0 experts: no dense kernels, their _ids row kernels take any count.)
-        let no_dense_kernel = matches!(ty, GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ4_NL | GgmlType::Q5_0);
+        let no_dense_kernel = matches!(ty, GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ3_S | GgmlType::IQ4_NL | GgmlType::Q5_0);
         if let Some(p) = one.filter(|_| !no_dense_kernel && (per_expert >= GEMM_MIN || (2..=4).contains(&per_expert) && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K))) {
             return self.mm_l1(&Mat { p: p + off, ty, row_bytes, k, n_rows, had: None }, x, y, ntok, true, n_rows);
         }
@@ -1484,6 +1526,8 @@ impl GpuModel {
             (GgmlType::Q5_0, GEMM_MIN..) => (&self.k.gemm8_q5_0_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
             (GgmlType::IQ2_XXS, _) => (&self.k.mm8_iq2_xxs_ids, n_rows.div_ceil(16), ntok),
             (GgmlType::IQ2_S, _) => (&self.k.mm8_iq2_s_ids, n_rows.div_ceil(16), ntok),
+            (GgmlType::IQ3_S, GEMM_MIN..) => (&self.k.gemm8_iq3_s_ids, n_rows.div_ceil(128), ntok.div_ceil(GEMM_TI)),
+            (GgmlType::IQ3_S, _) => (&self.k.mm8_iq3_s_ids, n_rows.div_ceil(16), ntok),
             (GgmlType::IQ4_NL, _) => (&self.k.mm8_iq4_nl_ids, n_rows.div_ceil(16), ntok),
             (GgmlType::Q5_0, _) => (&self.k.mm8_q5_0_ids, n_rows.div_ceil(16), ntok),
             (t, _) => unreachable!("checked at load: {t:?}"),
@@ -1493,6 +1537,7 @@ impl GpuModel {
         let smem = match (g8, ty) {
             (false, _) => 0,
             (_, GgmlType::IQ2_S) => g8_smem_rw(GEMM_TI, 1, 9, true),
+            (_, GgmlType::IQ3_S) => g8_smem_rw(GEMM_TI, 1, 10, false),
             (_, GgmlType::Q5_0) => g8_smem_rw(GEMM_TI, 1, 6, false),
             _ => g8_smem(GEMM_TI, g8_kb(ty), false),
         };
@@ -1529,17 +1574,19 @@ impl GpuModel {
     /// GLM's absorbed MLA (src/glm.rs) for one ubatch: h (tc normed rows) -> s.q, tc x nh x vd,
     /// the attn_output input. Stores the ubatch's latent cache rows into kc.
     fn mla_attention(&self, a: &DAttn, h: Ptr, tc: usize, ps: &[(usize, usize, usize, usize)], kc: Ptr) -> Ptr {
-        let DAttn::Mla { q_a, q_a_norm, q_b, kv_a, kv_a_norm, k_b, v_b } = a else { unreachable!() };
+        let DAttn::Mla { q_a, q_b, kv_a, kv_a_norm, k_b, v_b, gate } = a else { unreachable!() };
         let hp = &self.w.hp;
         let g = hp.glm.as_ref().expect("MLA is GLM");
         let (s, nh, eps, base) = (self.s, hp.n_head, hp.eps, hp.rope_base);
         let (lat, kd, row, vd) = (g.lat, g.nope + g.rope, g.lat + g.rope, g.vd);
         let at = |p: Ptr, floats: usize| p + (floats * F) as u64;
         let tn = tc as u32;
-        self.mm(q_a, h, s.o, tc);
-        let (o, qn, qal) = (s.o, *q_a_norm, q_a.n_rows as i32);
-        launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [o, o, qn, qal, eps]);
-        self.mm(q_b, s.o, s.attn, tc); // tc x nh x [nope | rope]
+        if let Some((q_a, q_a_norm)) = q_a {
+            self.mm(q_a, h, s.o, tc);
+            let (o, qn, qal) = (s.o, *q_a_norm, q_a.n_rows as i32);
+            launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [o, o, qn, qal, eps]);
+        }
+        self.mm(q_b, if q_a.is_some() { s.o } else { h }, s.attn, tc); // tc x nh x [nope | rope]
         self.mm(kv_a, h, s.kvs, tc); // tc x [latent | k_pe]
         let (kvs, kn, lati, rowi, kdi, nhi, rdi) = (s.kvs, *kv_a_norm, lat as i32, row as i32, kd as i32, nh as i32, g.rope as i32);
         launch!(self, self.k.rmsnorm_strided, (tn, 1, 1), 256, [kvs, kvs, kn, lati, rowi, eps]);
@@ -1573,12 +1620,20 @@ impl GpuModel {
                 launch!(self, self.k.attention_mla_tc, ((n * nh).div_ceil(48) as u32, 1, 1), 384, [q, kc, pt, out, nhi, pos0, ni, scale]);
                 continue;
             }
-            launch!(self, self.k.attention_mla, (n as u32, sk as u32, 1), (32 * nh) as u32, [q, kc, pt, out, nhi, pos0, ni, scale, per, part]);
+            let hg = if nh > 20 { nh.div_ceil(16) } else { 1 };
+            assert_eq!(nh % hg, 0, "attention_mla: {nh} heads in {hg} groups");
+            launch!(self, self.k.attention_mla, (n as u32, sk as u32, hg as u32), (32 * nh / hg) as u32, [q, kc, pt, out, nhi, pos0, ni, scale, per, part]);
             if sk > 1 {
                 launch!(self, self.k.attn_merge, ((n * nh) as u32, 1, 1), lat as u32, [part, out, rows, ski]);
             }
         }
         self.mm_heads(v_b, vd, s.attn, nh * lat, lat, s.q, nh * vd, vd, tc, nh);
+        if let Some(gm) = gate {
+            // s.o (q_a's) is free again: one gate logit per (token, head).
+            self.mm(gm, h, s.o, tc);
+            let (q, o, vdi, n) = (s.q, s.o, vd as i32, (tc * nh * vd) as i32);
+            launch!(self, self.k.mul_sigmoid_heads, ((tc * nh * vd).div_ceil(256) as u32, 1, 1), 256, [q, o, vdi, n]);
+        }
         s.q
     }
 
@@ -1635,7 +1690,7 @@ impl GpuModel {
         let mut buf = self.cpu_out.borrow_mut();
         let out = &mut buf.as_mut_slice().expect("pinned")[..t * e];
         out.fill(0.0);
-        crate::cpu_moe::moe(&jobs, h, e, hp.n_ff_exp, hp.glu(), out);
+        crate::cpu_moe::moe(&jobs, h, e, hp.n_ff_exp, self.w.glu(li, false), out);
         // gemma4 norms the MoE output on its own before adding it in.
         // gemma4 and qwen4exp: into the MoE output (normed / combined into the streams after).
         let (x, o, n) = (if self.s.mo != 0 { self.s.mo } else { self.s.x }, self.s.o, (t * e) as i32);
@@ -1666,7 +1721,7 @@ impl GpuModel {
         let cst = self.rs[sq] + (di * self.rs_layer * F) as u64;
         let sst = cst + ((q.d_conv - 1) * ch * F) as u64;
         let c = cv + (r0 * ch * F) as u64;
-        let (ni, rep) = (n as i32, if q.grouped { (q.nv / q.nk) as i32 } else { 0 });
+        let (ni, rep, kda) = (n as i32, if q.grouped { (q.nv / q.nk) as i32 } else { 0 }, q.kda);
         if n >= 5 {
             // Prefill: one thread per (token, channel), then the state shift (bit-identical).
             launch!(self, self.k.ssm_conv_t, (ch.div_ceil(256) as u32, n as u32, 1), 256, [c, dnr, wdi, cst, conv, chi, kc]);
@@ -1681,10 +1736,10 @@ impl GpuModel {
         // Prefill chunks and MTP verify rows take the shared-memory kernel (bit-identical); decode
         // keeps the register one (faster below 5 rows).
         if n >= 5 {
-            const GDT_SMEM: u32 = 2 * 8 * (2 * 160 + 64 + 4) * F as u32;
-            launch!(self, self.k.gated_delta_t, (2, q.nv as u32, 1), 128, GDT_SMEM, [c, chi, dnr, wdi, boff, aoff, dt, a, sst, out, vdi, nki, nvi, ni, rep, pi]);
+            let smem = 2 * 8 * (if kda != 0.0 { 3 } else { 2 } * 160 + 64 + 4) * F;
+            launch!(self, self.k.gated_delta_t, (2, q.nv as u32, 1), 128, smem, [c, chi, dnr, wdi, boff, aoff, dt, a, sst, out, vdi, nki, nvi, ni, rep, pi, kda]);
         } else {
-            launch!(self, self.k.gated_delta, ((q.dk / 32) as u32, q.nv as u32, 1), 128, [c, chi, dnr, wdi, boff, aoff, dt, a, sst, out, vdi, nki, nvi, ni, rep, pi]);
+            launch!(self, self.k.gated_delta, ((q.dk / 32) as u32, q.nv as u32, 1), 128, [c, chi, dnr, wdi, boff, aoff, dt, a, sst, out, vdi, nki, nvi, ni, rep, pi, kda]);
         }
     }
 
@@ -2142,7 +2197,11 @@ impl GpuModel {
                     // Dense FFN or shared expert, straight into the residual.
                     let (sgu, act, ffi, ti) = (s.gu, s.act, (gu.n_rows / 2) as i32, tc as i32);
                     self.mm(gu, h, sgu, tc);
-                    launch!(self, self.k.swiglu, ((tc * gu.n_rows / 2).div_ceil(256) as u32, 1, 1), 256, [act, sgu, ffi, ti]);
+                    if let crate::qwen3moe::Glu::Clamp(lim) = self.w.glu(li, true) {
+                        launch!(self, self.k.swiglu_clamp, ((tc * gu.n_rows / 2).div_ceil(256) as u32, 1, 1), 256, [act, sgu, ffi, ti, lim]);
+                    } else {
+                        launch!(self, self.k.swiglu, ((tc * gu.n_rows / 2).div_ceil(256) as u32, 1, 1), 256, [act, sgu, ffi, ti]);
+                    }
                     self.mm(down, act, o, tc);
                     if l.shared_gate != 0 {
                         let (sg, h) = (l.shared_gate, h);
@@ -2364,12 +2423,14 @@ impl GpuModel {
                     if oai {
                         launch!(self, self.k.bias_ids, (r as u32, 1, 1), 256, [gu, wp, bo, ff2]);
                     }
-                    let glu = match hp.glu() {
+                    let lglu = self.w.glu(li, false);
+                    let glu = match lglu {
                         crate::qwen3moe::Glu::Oai => &self.k.swiglu_oai,
                         crate::qwen3moe::Glu::Silu => &self.k.swiglu,
                         crate::qwen3moe::Glu::Gelu => &self.k.geglu,
+                        crate::qwen3moe::Glu::Clamp(_) => &self.k.swiglu_clamp,
                     };
-                    let fuse = |d: HadG| d.bs == 1024 && d.perm.0 == 0 && matches!(hp.glu(), crate::qwen3moe::Glu::Silu);
+                    let fuse = |d: HadG| d.bs == 1024 && d.perm.0 == 0 && matches!(lglu, crate::qwen3moe::Glu::Silu);
                     match l.ehad {
                         // Bonsai's dense FFN at prefill: swiglu, the down projection's Hadamard and
                         // its int8 input in one pass, then its one-level GEMM (same sums).
@@ -2387,7 +2448,11 @@ impl GpuModel {
                             self.mm_ids(wm.down.ty, wp, one, down_off, wm.down.row_bytes(), ff, act, dbuf, e, r, per_ex);
                         }
                         ehad => {
-                            launch!(self, *glu, ((r * ff).div_ceil(256) as u32, 1, 1), 256, [act, gu, ffi, ri]);
+                            if let crate::qwen3moe::Glu::Clamp(lim) = lglu {
+                                launch!(self, *glu, ((r * ff).div_ceil(256) as u32, 1, 1), 256, [act, gu, ffi, ri, lim]);
+                            } else {
+                                launch!(self, *glu, ((r * ff).div_ceil(256) as u32, 1, 1), 256, [act, gu, ffi, ri]);
+                            }
                             if prescale && per_ex >= GEMM_MIN {
                                 let n = (r * ff) as i32;
                                 launch!(self, self.k.scale_inplace, ((r * ff).div_ceil(256) as u32, 1, 1), 256, [act, DOWN_PRESCALE, n]);
@@ -2672,7 +2737,7 @@ fn pin_experts(ctx: &Arc<CudaContext>, w: &Weights, total: usize, budget: usize)
 
 fn check_ty(t: &TensorInfo) -> Result<(), String> {
     match t.ty {
-        GgmlType::F32 | GgmlType::BF16 | GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4 => Ok(()),
+        GgmlType::F32 | GgmlType::BF16 | GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4 | GgmlType::IQ2_S => Ok(()),
         ty => Err(format!("{}: {ty:?} has no CUDA matmul kernel yet", t.name)),
     }
 }

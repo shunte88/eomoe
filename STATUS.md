@@ -2658,3 +2658,32 @@ real Turing card.
 - Bench, all models (bench.py, 2 loads x 3 runs), vs v0.8.1: prefill within ~1% everywhere; decode up where Q4_K matvecs dominate: Coder-30B 63.1 -> 70.5, Qwen3.6 69.5 -> 73.2, Coder-Next 42.0 -> 45.4, Qwen4 51.5 -> 52.9, Qwen3.8 6.8 -> 7.0 (llama.cpp 7.15 on the same 2 x 3 protocol). README table updated from this run. Lib tests 71/71 (incl. the new gate), clippy clean, gates79 43/43 (kernel binary unchanged since; only comments and the test changed).
 - Released 2026-12-13: all Release jobs green (Linux x86_64 + aarch64, Windows, Docker amd64 + arm64), notes applied.
 - Reddit drafts refreshed for v0.8.5 (outside the repo, /data2/reddit/r121326.txt): r/LocalLLaMA + r/rust, numbers from this re-bench, Qwen3.8 loss stated first (7.0 vs 7.3; 7.15 on the same protocol). For the user to review and post.
+
+## Phase 24: Ling-3.0-flash (bailingmoe3) (2026-12-13)
+
+- Model: inclusionAI Ling-3.0-flash, 124B-A5.1B, IQ2_M GGUF (types IQ2_S, IQ3_S, Q5_K, IQ4_NL, Q4_K, Q6_K, Q8_0). 42 layers: KDA linear attention, with MLA on layers 5, 11, 17, 23, 29, 35, 41. 512 experts, top 8, grouped routing plus exp_probs_b, SwiGLU clamp on late layers. The MTP layer is skipped. Research notes: docs/research/ling-3.0-flash.md.
+- CPU reference (src/ling.rs) and goldens from the pinned oracle (e6443bd): tokenize, template, dequant, greedy (128 steps), greedy long (32 steps after a ~4K-token prompt).
+- GPU engine reuses the DeltaNet path with a KDA flag: per-channel alpha, decay per key element `exp(lower / (1 + exp(-(alpha_i + dt_i) * a[h])))`. New kernels: IQ2_S dense, IQ3_S experts (int8 mm + gemm), native Q5_K (1-row, t8, gemm), `swiglu_clamp`, `mul_sigmoid_heads`. `attention_mla` splits heads over grid z when there are more than 20 (32 heads x 32 lanes was out of launch resources at decode).
+- Precision finding: the Q8_0 transcode of the Q5_K `attn_output` weights pushed the long gate to 0.2654 (limit 0.2205). f32 weights gave 0.2100, and bisecting pinned it on `attn_output` alone. Native Q5_K kernels: 0.2139. Only IQ4_NL and IQ3_S are still transcoded to Q8_0.
+- Gates (phase24_ling, 50G fence):
+  - short: mean 0.1916 (limit 0.2084), 0/128 top-1 flips;
+  - decode (with_cache): 0.1903, 0/128;
+  - long: 0.2139 (limit 0.2205), 0/32;
+  - dequant: pass.
+- Gates (gates81, after clippy fixes): all phases green, 0 failures, 0 warnings, Ling now in the chain.
+- Bench (tools/bench.py, 8K ctx, 16000 chars, ~5.3K-token prompt, 50G fences):
+
+| Engine / config | Prefill | Decode |
+|---|---|---|
+| eomoe | **896.5** (889-900) | **44.1** (40.7-46.4) |
+| llama.cpp `-ot exps=CPU` | 170.7 | 27.2 |
+| llama.cpp `-ncmoe 37` | does not start (OOM) | |
+| llama.cpp `-ncmoe 38` | 182.9 | 29.2 |
+| llama.cpp `-ncmoe 39` | 179.0 | 28.8 |
+| llama.cpp `-ncmoe 41` | 171.2 | 27.8 |
+| llama.cpp `-ncmoe 39 -ub 2048 -b 2048` | 419.9 | 29.0 |
+| llama.cpp `-ncmoe 40 -ub 2048 -b 2048` | 414.1 | 28.1 |
+| RustingStrata v1.4.2 | does not load: "unsupported pre-tokenizer 'bailingmoe2'" | |
+
+- eomoe leads ~2.1x prefill, ~1.5x decode. README: 24 of 26 numbers lead.
+- Not released yet (after v0.8.5). A v0.8.6 tag needs code review and a full re-bench first.
