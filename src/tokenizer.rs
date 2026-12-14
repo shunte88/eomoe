@@ -26,11 +26,11 @@ const FLINT_PRE: [&str; 3] = [
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 ];
 
-/// llama.cpp LLAMA_VOCAB_PRE_TYPE_GEMMA4: SPM-style BPE (spaces escaped to U+2581, no byte-level
-/// mapping, `<0xXX>` byte fallback); only newline runs split the text.
 /// llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_BAILINGMOE (pre "bailingmoe", "bailingmoe2"): qwen2's but
 /// `\s*[\r\n]` takes one newline.
 const BAILING_PRE: &str = r"'(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+";
+/// llama.cpp LLAMA_VOCAB_PRE_TYPE_GEMMA4: SPM-style BPE (spaces escaped to U+2581, no byte-level
+/// mapping, `<0xXX>` byte fallback); only newline runs split the text.
 const GEMMA4_PRE: &str = r"[^\n]+|[\n]+";
 
 // GGUF tokenizer.ggml.token_type values.

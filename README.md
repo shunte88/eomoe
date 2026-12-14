@@ -13,7 +13,7 @@ Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones i
 | Model | eomoe | Best tuned llama.cpp | RustingStrata v1.4.2 |
 |---|---|---|---|
 | Qwen3.8-Flash-Next (125B-A6B qwen4exp, UD-IQ2_XS, 64 GB RAM, 7K-token prompt) | **566 / 22.7** | 363 / 21.2 | does not load (pre-tokenizer) |
-| Ling-3.0-flash (124B-A5.1B bailingmoe3, IQ2_M, 64 GB RAM) | **896 / 44.1** | 420 / 29.2 | does not load (pre-tokenizer) |
+| Ling-3.0-flash (124B-A5.1B bailingmoe3, IQ2_M, 64 GB RAM) | **896 / 43.8** | 420 / 29.2 | does not load (pre-tokenizer) |
 | Qwen4-35B-A3B (hyper-connections, n-gram engram, QSA sparse attention) | **1089 / 52.9** | 317 / 33.4 | does not load (pre-tokenizer) |
 | Qwen3.6-35B-A3B | **1536 / 73.2** | 990 / 49.9 | 1308 / 62.7 |
 | Qwen3-Coder-30B-A3B | **1452 / 70.5** | 935 / 39.6 | loads, replies empty |

@@ -9,7 +9,7 @@
 //!   head, NORM rope), each head's output times sigmoid((x attn_gate)[h]) before attn_output.
 //!
 //! FFN: layers < leading_dense_block_count are dense SwiGLU, the rest 512 routed experts (sigmoid,
-//! plus exp_probs_b for selection, best 4 of 8 groups by their top-2 sum, top 8, renormalised x 2.5)
+//! plus exp_probs_b for selection, best 4 of 8 groups by their top-2 sum, top 8, renormalized x 2.5)
 //! plus one ungated shared expert. Late layers clamp SwiGLU: min(silu(g), l) * clamp(u, -l, l).
 
 use crate::cpu::rmsnorm;
@@ -123,7 +123,7 @@ fn nums(v: &[Value]) -> Vec<f32> {
 }
 
 /// Sigmoid scores, + bias for selection, best `n_gu` of `n_g` groups by the sum of their top-2
-/// biased scores, then top-k of those; weights the unbiased scores renormalised times `scale`.
+/// biased scores, then top-k of those; weights the unbiased scores renormalized times `scale`.
 pub fn route_grouped(logits: &[f32], bias: &[f32], k: usize, n_g: usize, n_gu: usize, scale: f32) -> Vec<Vec<(usize, f32)>> {
     let n = bias.len();
     let per = n / n_g;

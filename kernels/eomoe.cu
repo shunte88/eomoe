@@ -3036,7 +3036,7 @@ extern "C" __global__ void attn_merge(const float* part, float* out, int rows, i
 
 // MLA attention (GLM, src/glm.rs) over the shared latent cache: one f16 row of MLA_ROW per
 // position (latent | k_pe); V is its first MLA_LAT. q: T x nh x MLA_ROW (absorbed q_nope | roped
-// q_pe), out: T x nh x MLA_LAT. grid (T, S), block 32 * nh: warp h is head h, every head reads the
+// q_pe), out: T x nh x MLA_LAT. grid (T, S, G), block 32 * nh / G: warp w is head z * nh / G + w, every head reads the
 // same staged tile of MLA_KT cache rows. Lane owns dims lane + 32d. Split z covers positions
 // [z * per, (z + 1) * per) of the n_past + t + 1 visible; with S > 1 it writes (m, l, acc) to
 // part[((z * T + t) * nh + h) * (MLA_LAT + 2)] for attn_merge.

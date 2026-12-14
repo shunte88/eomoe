@@ -6,7 +6,7 @@
 //!   half is also V; the per-head output goes back up through v_b (512 -> 256), then attn_output.
 //! - RoPE is NORM (adjacent pairs), on the 64 rope dims of q and the shared k_pe.
 //! - FFN: layer 0 is a dense SwiGLU; the others are 64 routed experts (sigmoid gate, top-4 chosen
-//!   by sigmoid + exp_probs_b, weights the plain sigmoids renormalised and scaled by 1.8) plus one
+//!   by sigmoid + exp_probs_b, weights the plain sigmoids renormalized and scaled by 1.8) plus one
 //!   shared expert.
 
 use crate::cpu::rmsnorm;

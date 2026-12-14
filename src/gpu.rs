@@ -1620,8 +1620,9 @@ impl GpuModel {
                 launch!(self, self.k.attention_mla_tc, ((n * nh).div_ceil(48) as u32, 1, 1), 384, [q, kc, pt, out, nhi, pos0, ni, scale]);
                 continue;
             }
-            let hg = if nh > 20 { nh.div_ceil(16) } else { 1 };
-            assert_eq!(nh % hg, 0, "attention_mla: {nh} heads in {hg} groups");
+            // More than 20 heads x 32 lanes ran out of launch resources (Ling, 32 heads): split the heads
+            // over grid z into the fewest equal groups of at most 16.
+            let hg = if nh > 20 { (1..=nh).find(|g| nh % g == 0 && nh / g <= 16).unwrap() } else { 1 };
             launch!(self, self.k.attention_mla, (n as u32, sk as u32, hg as u32), (32 * nh / hg) as u32, [q, kc, pt, out, nhi, pos0, ni, scale, per, part]);
             if sk > 1 {
                 launch!(self, self.k.attn_merge, ((n * nh) as u32, 1, 1), lat as u32, [part, out, rows, ski]);

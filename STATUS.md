@@ -2664,7 +2664,7 @@ real Turing card.
 - Model: inclusionAI Ling-3.0-flash, 124B-A5.1B, IQ2_M GGUF (types IQ2_S, IQ3_S, Q5_K, IQ4_NL, Q4_K, Q6_K, Q8_0). 42 layers: KDA linear attention, with MLA on layers 5, 11, 17, 23, 29, 35, 41. 512 experts, top 8, grouped routing plus exp_probs_b, SwiGLU clamp on late layers. The MTP layer is skipped. Research notes: docs/research/ling-3.0-flash.md.
 - CPU reference (src/ling.rs) and goldens from the pinned oracle (e6443bd): tokenize, template, dequant, greedy (128 steps), greedy long (32 steps after a ~4K-token prompt).
 - GPU engine reuses the DeltaNet path with a KDA flag: per-channel alpha, decay per key element `exp(lower / (1 + exp(-(alpha_i + dt_i) * a[h])))`. New kernels: IQ2_S dense, IQ3_S experts (int8 mm + gemm), native Q5_K (1-row, t8, gemm), `swiglu_clamp`, `mul_sigmoid_heads`. `attention_mla` splits heads over grid z when there are more than 20 (32 heads x 32 lanes was out of launch resources at decode).
-- Precision finding: the Q8_0 transcode of the Q5_K `attn_output` weights pushed the long gate to 0.2654 (limit 0.2205). f32 weights gave 0.2100, and bisecting pinned it on `attn_output` alone. Native Q5_K kernels: 0.2139. Only IQ4_NL and IQ3_S are still transcoded to Q8_0.
+- Precision finding: the Q8_0 transcode of the Q5_K `attn_output` weights pushed the long gate to 0.2654 (limit 0.2205). f32 weights gave 0.2100, and bisecting pinned it on `attn_output` alone. Native Q5_K kernels: 0.2139. Still transcoded to Q8_0: dense IQ4_NL and IQ3_S, and the per-head MLA k_b / v_b stacks (v_b is IQ2_S in this file).
 - Gates (phase24_ling, 50G fence):
   - short: mean 0.1916 (limit 0.2084), 0/128 top-1 flips;
   - decode (with_cache): 0.1903, 0/128;
@@ -2687,3 +2687,15 @@ real Turing card.
 
 - eomoe leads ~2.1x prefill, ~1.5x decode. README: 24 of 26 numbers lead.
 - Not released yet (after v0.8.5). A v0.8.6 tag needs code review and a full re-bench first.
+
+## v0.8.6: Ling-3.0-flash (2026-12-14)
+
+- Contents since v0.8.5: Phase 24, Ling-3.0-flash (dae583a), plus review fixes.
+- Review (standards + spec, since v0.8.5): no bug that changes any released model's output (kda 0 keeps the old DeltaNet arithmetic and smem; MLA with 20 or fewer heads is unchanged; Q5_K was never on the GPU before). Fixed:
+  - MLA head groups: the fewest equal groups of at most 16 heads (the old `div_ceil(16)` panicked on, for example, 40 heads);
+  - Ling load refuses a KDA gate_lower_bound that is not negative, or a KDA head dim other than 128 (the GPU kernels assume both);
+  - tokenizer doc comment order (BAILING_PRE had taken GEMMA4_PRE's doc), stale attention_mla kernel comment, US spelling, STATUS transcode wording.
+  - Left as is: dense IQ2_S on a model without int8 experts would hit an assert (no such model).
+- Bench (benchall.sh, 2 loads x 3 runs, Ling added): Ling 896/43.8 (README row updated), Flash-Next 565/22.9, Qwen4 1088/53.3, Qwen3.6 1539/73.3, Coder-30B 1453/70.3, gpt-oss 2284/48.8, GLM 1089/35.5, Coder-Next 1042/45.2, Bolt 805/33.9, Flint 1429/50.9, Qwen3.8 370/7.0, gemma4 1416/56.4. All within noise of v0.8.5.
+  - Bonsai 788/26.2: one load ran at 25.2-26.0 and the other at 27.0-27.4. The v0.8.5 binary, benched the same day, does the same (26.7: 25.8-26.7 / 27.0-27.4), so it is machine state, not a regression. The README keeps 27.3.
+- Gates after the fixes: lib 66/66, tokenizer/template all, phase24_ling 8/8, phase14_glm gpu_ 4/4; clippy clean. Full chain gates81 green on dae583a (the fixes since are host-side checks and comments; kernel PTX unchanged).

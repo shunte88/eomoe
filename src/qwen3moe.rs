@@ -117,7 +117,7 @@ pub struct Hparams {
     pub gemma: Option<Gemma>,
     /// Flint: per layer, sliding window `swa` with RoPE (true) or global attention without (false).
     pub pattern: Option<Vec<bool>>,
-    /// Flint: sigmoid routing with no selection bias, weights renormalised times this scale.
+    /// Flint: sigmoid routing with no selection bias, weights renormalized times this scale.
     pub sigmoid: Option<f32>,
     /// qwen4exp: QSA, the indexer that picks each query's visible KV blocks past the dense limit.
     pub qsa: Option<Qsa>,
@@ -406,6 +406,10 @@ impl Weights {
             Some(Qwen35 { nk: u("ssm.group_count")?, nv: u("ssm.time_step_rank")?, dk: u("ssm.state_size")?, d_conv: u("ssm.conv_kernel")?, grouped: arch == "qwen3next", sigmoid_gate: qwen4, kda: 0.0 })
         } else if ling {
             let (nh, kda) = (u("attention.head_count")?, g.f64("bailingmoe3.kda.gate_lower_bound").ok_or("missing bailingmoe3.kda.gate_lower_bound")? as f32);
+            // kda != 0 is the KDA flag, and the GPU delta kernels assume 128-wide heads.
+            if kda >= 0.0 || u("kda.head_dim")? != 128 {
+                return Err(format!("bailingmoe3: unsupported KDA (gate_lower_bound {kda}, head_dim {})", u("kda.head_dim")?));
+            }
             Some(Qwen35 { nk: nh, nv: nh, dk: u("kda.head_dim")?, d_conv: u("ssm.conv_kernel")?, grouped: false, sigmoid_gate: true, kda })
         } else {
             None
@@ -713,7 +717,7 @@ fn per_token(logits: &[f32], n: usize, f: impl Fn(&[f32]) -> Sel + Sync + Send) 
 }
 
 /// Router logits (T x n_expert) -> per token, the selected (expert, weight) pairs:
-/// softmax, top-k, renormalised over the selected experts (norm_w = true, no scale).
+/// softmax, top-k, renormalized over the selected experts (norm_w = true, no scale).
 pub fn route(logits: &[f32], n_expert: usize, k: usize) -> Vec<Vec<(usize, f32)>> {
     per_token(logits, n_expert, |lr| {
         let m = lr.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -726,7 +730,7 @@ pub fn route(logits: &[f32], n_expert: usize, k: usize) -> Vec<Vec<(usize, f32)>
 }
 
 /// GLM routing (llama.cpp build_moe_ffn: SIGMOID, exp_probs_b, norm_w, scale): top-k by
-/// sigmoid + selection bias; weights the plain sigmoids, renormalised over the k, times `scale`.
+/// sigmoid + selection bias; weights the plain sigmoids, renormalized over the k, times `scale`.
 pub fn route_sigmoid(logits: &[f32], bias: &[f32], k: usize, scale: f32) -> Vec<Vec<(usize, f32)>> {
     per_token(logits, bias.len(), |lr| {
         let p: Vec<f32> = lr.iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect();
