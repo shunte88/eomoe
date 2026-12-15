@@ -2706,5 +2706,7 @@ real Turing card.
 
 - Reddit question: does the expert cache stall when the workload changes, and what are p95 / p99 inter-token gaps? New script `tools/itl.py <port> <out.json>` (streams 6 requests, Rust code <-> ~500-token translation, 400 tokens each, greedy).
 - Flash-Next 125B-A6B, `--parallel 1 --ctx-size 16384`, 2 passes (12 answers, 4,800 tokens): p50 38-41 ms, p95 45-52, p99 49-62, max 65 (1.6x median). First 8 tokens after a switch 44-51 ms; worst in the first 32 tokens 50-64; normal by ~token 30. Cold start is the worst switch. TTFT 1.1 s (50-token prompt) / 2.7 s (498 tokens). Decode 23.7-25.8 tok/s.
-- Not measured: concurrent requests (more distinct experts per step, lower hit rate).
+- Concurrent (`tools/itl.py <port> <out> <streams>`, one server `--parallel 4`, client i starts at task i so Rust and translation mix): 1 stream p50 42 / p95 48 / p99 53 / max 66 ms, 21.4 tok/s total incl. prefill; 2 streams 77 / 84 / 90 / 2577, 12 tok/s each, 23.1 total; 4 streams 147 / 161 / 247 / 2683, 6 tok/s each, 24.1 total.
+  - Batching adds almost nothing on Flash-Next: distinct experts per step add up and the copies (RAM / PCIe) are the limit.
+  - Every gap over 2 s is another request's prefill: `PREFILL_CHUNK` 512 tokens = ~2.6 s on this model, and decoding streams wait for it. Lever (not done): smaller or time-capped prefill chunks while others decode, at some TTFT cost.
 - Reply drafts (outside the repo): /data2/reddit/a121526.txt. Multi-GPU: not supported (one card to test on); if added, extra cards would extend the expert cache.

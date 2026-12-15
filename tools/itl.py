@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Inter-token latency across workload switches: Rust code <-> document translation.
-usage: itl.py <port> <out.json>   (server already running)"""
-import json, sys, time, urllib.request
+usage: itl.py <port> <out.json> [streams]   (server already running; streams > 1 runs that many
+clients at once, client i starting at task i so Rust and translation mix in every step)"""
+import json, sys, threading, time, urllib.request
 
 PORT, OUT = int(sys.argv[1]), sys.argv[2]
+C = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 DOC = ("The town library opens at nine in the morning and closes at six in the evening on weekdays. "
        "On Saturdays it closes at noon, and on Sundays it stays closed. Anyone who lives in the town can get a "
        "library card for free; you only need to bring a letter or a bill with your name and address on it. "
@@ -52,9 +54,15 @@ def pct(v, p):
     v = sorted(v)
     return v[min(len(v) - 1, int(p / 100 * len(v)))]
 
-res = []
-for kind, prompt in TASKS:
-    times, usage = run(prompt)
+res, lock = [], threading.Lock()
+
+def client(i):
+    for kind, prompt in TASKS[i:] + TASKS[:i]:
+        times, usage = run(prompt)
+        with lock:
+            record(kind, times, usage)
+
+def record(kind, times, usage):
     gaps = [1000 * (b - a) for a, b in zip(times, times[1:])]
     n = usage["completion_tokens"]
     r = {"kind": kind, "prompt_tokens": usage["prompt_tokens"], "tokens": n, "chunks": len(times),
@@ -64,4 +72,14 @@ for kind, prompt in TASKS:
          "rest_mean": round(sum(gaps[32:]) / max(1, len(gaps) - 32), 1), "gaps": [round(g, 1) for g in gaps]}
     res.append(r)
     print({k: v for k, v in r.items() if k != "gaps"}, flush=True)
+
+t0 = time.perf_counter()
+ts = [threading.Thread(target=client, args=(i,)) for i in range(C)]
+for t in ts:
+    t.start()
+for t in ts:
+    t.join()
+g = [x for r in res for x in r["gaps"]]
+print(f"ALL streams={C}: p50 {pct(g, 50):.1f} p95 {pct(g, 95):.1f} p99 {pct(g, 99):.1f} max {max(g):.1f} ms, "
+      f"total {sum(r['tokens'] for r in res) / (time.perf_counter() - t0):.1f} tok/s incl. prefill", flush=True)
 json.dump(res, open(OUT, "w"))
