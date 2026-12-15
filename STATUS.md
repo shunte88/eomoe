@@ -2701,3 +2701,10 @@ real Turing card.
 - Gates after the fixes: lib 66/66, tokenizer/template all, phase24_ling 8/8, phase14_glm gpu_ 4/4; clippy clean. Full chain gates81 green on dae583a (the fixes since are host-side checks and comments; kernel PTX unchanged).
 - Released 2026-12-14 (tag d99d32f): all Release jobs green (Linux x86_64 + aarch64, Windows, Docker amd64 + arm64), notes applied.
 - Reddit follow-up drafts for v0.8.6 (outside the repo, /data2/reddit/r121426.txt): r/LocalLLaMA + r/rust, Ling-3.0-flash only (v0.8.5 posts already up). For the user to review and post.
+
+## Inter-token latency across workload switches (2026-12-15)
+
+- Reddit question: does the expert cache stall when the workload changes, and what are p95 / p99 inter-token gaps? New script `tools/itl.py <port> <out.json>` (streams 6 requests, Rust code <-> ~500-token translation, 400 tokens each, greedy).
+- Flash-Next 125B-A6B, `--parallel 1 --ctx-size 16384`, 2 passes (12 answers, 4,800 tokens): p50 38-41 ms, p95 45-52, p99 49-62, max 65 (1.6x median). First 8 tokens after a switch 44-51 ms; worst in the first 32 tokens 50-64; normal by ~token 30. Cold start is the worst switch. TTFT 1.1 s (50-token prompt) / 2.7 s (498 tokens). Decode 23.7-25.8 tok/s.
+- Not measured: concurrent requests (more distinct experts per step, lower hit rate).
+- Reply drafts (outside the repo): /data2/reddit/a121526.txt. Multi-GPU: not supported (one card to test on); if added, extra cards would extend the expert cache.
