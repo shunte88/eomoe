@@ -88,7 +88,8 @@ fn lookup(hist: &[u32], t: u32, n: usize, k: usize) -> Vec<u32> {
         .map_or(vec![], |i| hist[i + n..].iter().take(k).copied().collect())
 }
 
-/// Prefill chunk while other streams are decoding, so they keep getting tokens.
+/// Prefill chunk while other streams are decoding, so they keep getting tokens. 512 measured best
+/// on Flash-Next (STATUS 2026-12-16): smaller chunks barely shorten the stall (fixed expert cost).
 const PREFILL_CHUNK: usize = 512;
 /// Recurrent engines checkpoint their state this many tokens before a prompt's end: the next
 /// turn's prompt diverges there (Qwen3.6's history drops the `<think>\n` or the empty

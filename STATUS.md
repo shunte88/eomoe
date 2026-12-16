@@ -2710,3 +2710,17 @@ real Turing card.
   - Batching adds almost nothing on Flash-Next: distinct experts per step add up and the copies (RAM / PCIe) are the limit.
   - Every gap over 2 s is another request's prefill: `PREFILL_CHUNK` 512 tokens = ~2.6 s on this model, and decoding streams wait for it. Lever (not done): smaller or time-capped prefill chunks while others decode, at some TTFT cost.
 - Reply drafts (outside the repo): /data2/reddit/a121526.txt. Multi-GPU: not supported (one card to test on); if added, extra cards would extend the expert cache.
+
+## Prefill chunk size under concurrency (2026-12-16)
+
+- Tried shrinking `PREFILL_CHUNK` (temporary env override, reverted) on Flash-Next, `tools/itl.py` 2 streams, `--parallel 4`:
+
+| Chunk | p99 | Worst gap | TTFT translate (498 tok) | TTFT Rust (~50 tok) | Total tok/s |
+|---|---|---|---|---|---|
+| **512 (kept)** | 98 ms | 2.67 s | 2.7-4.1 s | 1.2-1.4 s | **22.2** |
+| 256 | 95 ms | 2.13 s | 4.1-5.5 s | 1.2-1.4 s | 21.5 |
+| 128 | 100 ms | 1.67 s | 6.4-7.7 s | 1.2-1.5 s | 20.0 |
+| 64 | 1069 ms | 1.29 s | 9.5-11.1 s | 1.2-1.4 s | 19.1 |
+
+- Each chunk has a large fixed cost: a ~50-token prompt alone takes ~1.2 s on this model (a short chunk still touches many experts, and their copies dominate). So 8x smaller chunks only halve the stall, while the new request's TTFT grows 3.4x and throughput drops 14%. 512 stays.
+- Lever if it matters later: the fixed cost itself (a short prefill could compute missed experts on the CPU like decode does, instead of copying them), not the chunk size.
