@@ -23,6 +23,10 @@ type Ptr = CUdeviceptr;
 
 /// Larger ubatches touch most experts of a layer: caching them would evict the decode set.
 const CACHE_MAX_BATCH: usize = 32;
+/// Uncached spans up to this many tokens (a short prompt, a concurrent prefill chunk) run half
+/// their missed experts on the CPU in hybrid mode (Flash-Next, 2 streams: 50-token TTFT 1.3 ->
+/// 1.0 s, 498-token 2.7-4.0 -> 2.1-3.2 s; 80% on the CPU was slower; STATUS 2026-12-16).
+const CPU_PREFILL_MAX: usize = 512;
 /// The cached ubatch never shrinks below decode + MTP verify (4 tokens).
 const MIN_CACHE_BATCH: usize = 4;
 /// A dense FFN (one 173 MB expert at 27B) costs the CPU ~6 ms per 4 tokens a layer, streaming it
@@ -1191,7 +1195,7 @@ impl GpuModel {
         let x8_len = if gemm8.get() || had_len > 0 { b * (kk * e).max(ff_tok).max(had_k.get()) } else { 0 };
         let x8 = if x8_len > 0 { alloc(x8_len * 18 / 8)? } else { 0 };
         let rl_host = unsafe { ctx.alloc_pinned_with_flags::<f32>(2 * (b + 1) * hp.n_expert, 0) }.map_err(err)?;
-        let cpu_out = unsafe { ctx.alloc_pinned_with_flags::<f32>(CACHE_MAX_BATCH * e, 0) }.map_err(err)?;
+        let cpu_out = unsafe { ctx.alloc_pinned_with_flags::<f32>(CPU_PREFILL_MAX * e, 0) }.map_err(err)?;
         let meta_host = unsafe { ctx.alloc_pinned_with_flags::<u8>(meta_bytes(span, b, kk, hp.n_expert, half), 0) }.map_err(err)?;
         // The expert banks get what is left: the requested MiB, capped by free VRAM.
         let (free, _) = result::mem_get_info().map_err(err)?;
@@ -2258,7 +2262,8 @@ impl GpuModel {
                 self.hadamard(g, e, s.h, s.h, t);
             }
             let cache_max = if n_expert == 1 { DENSE_CACHE_MAX_BATCH } else { self.cache_max };
-            if l.router.is_some() && self.hybrid && t <= cache_max {
+            let cpf = n_expert > 1 && self.hybrid && t > cache_max && t <= CPU_PREFILL_MAX;
+            if l.router.is_some() && self.hybrid && (t <= cache_max || cpf) {
                 hrows = self.dtoh(s.h, t * e); // the CPU experts' input
             }
 
@@ -2323,7 +2328,17 @@ impl GpuModel {
                 }
                 vec![gpu]
             } else {
-                let (res, miss): (Vec<usize>, Vec<usize>) = used.iter().partition(|&&ex| self.groups[gi].cache.slot(li, ex).is_some());
+                let (res, mut miss): (Vec<usize>, Vec<usize>) = used.iter().partition(|&&ex| self.groups[gi].cache.slot(li, ex).is_some());
+                if cpf {
+                    // Half the misses run on the CPU while the rest stream: those with the fewest
+                    // rows, as the CPU's cost grows with rows and a copy's does not. The rest keep
+                    // their order (reordered, the GPU passes regroup onto other kernels: Qwen4's
+                    // prefill drifted 0.0001 -> 0.018 from the f32 reference).
+                    let mut by_rows = miss.clone();
+                    by_rows.sort_by_key(|&ex| by_expert[ex].len());
+                    cpu_ex.extend(&by_rows[..miss.len() / 2]);
+                    miss.retain(|ex| !cpu_ex.contains(ex));
+                }
                 for &ex in &res {
                     ptr[ex] = bank + (self.groups[gi].cache.slot(li, ex).unwrap() * sb) as u64;
                 }

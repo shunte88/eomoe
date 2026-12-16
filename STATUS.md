@@ -2724,3 +2724,21 @@ real Turing card.
 
 - Each chunk has a large fixed cost: a ~50-token prompt alone takes ~1.2 s on this model (a short chunk still touches many experts, and their copies dominate). So 8x smaller chunks only halve the stall, while the new request's TTFT grows 3.4x and throughput drops 14%. 512 stays.
 - Lever if it matters later: the fixed cost itself (for example, compute a short prefill's missed experts on the CPU instead of copying them), not the chunk size.
+
+## Short prefills: half the missed experts on the CPU (2026-12-16)
+
+- Spans up to 512 tokens that bypass the expert cache (`CPU_PREFILL_MAX`, src/gpu.rs) now run half their missed experts on the CPU (hybrid mode, MoE only) while the GPU streams the other half. The CPU takes the misses with the fewest routed tokens: its cost grows with tokens, a copy's does not. Longer spans (the 16000-character bench prompts) are unchanged.
+- Swept the CPU share on Flash-Next, `tools/itl.py` 2 streams, `--parallel 4` (temporary env override, removed):
+
+| CPU share of misses | TTFT Rust (~50 tok) | TTFT translate (498 tok) | Worst gap | p99 | Total tok/s |
+|---|---|---|---|---|---|
+| 0 (before) | 1.20-1.42 s | 2.74-3.99 s | 2.61 s | 93.5 ms | 22.9 |
+| 35% | 1.01-1.31 s | 2.21-3.24 s | 2.06 s | 94.1 ms | 23.1 |
+| **50% (kept)** | **0.86-1.09 s** | **2.11-3.31 s** | **2.27 s** | **90.8 ms** | **23.5** |
+| 65% | 0.86-1.05 s | 3.02-4.55 s | 3.43 s | 91.3 ms | 22.8 |
+| 80% | 1.01-1.37 s | 4.95-7.00 s | 5.71 s | 92.6 ms | 21.3 |
+| 95% | 1.23-1.74 s | 9.75-13.34 s | 11.47 s | 93.6 ms | 18.4 |
+
+- The streamed half keeps its original order. The first version sorted every miss by row count, which regrouped the GPU passes onto other kernels (rows per expert picks int8 GEMM or f32 matvec): gates82 failed Qwen4 `gpu_matches_cpu_reference` (prefill 0.0001 -> 0.018 from the f32 reference, also at a 0% CPU share) and Flint `gpu_matches_oracle` (mean 0.3128 vs floor 0.3056). With the order kept: Qwen4 prefill 0.0001 / 0.0001 / 0.0000 (CPU experts are the reference's f32 math; 100% on the CPU also gave 0.0001), Flint 7/7. The kept row above is the fixed version.
+- Gates: gates83 all green (46/46 test groups, clippy clean).
+- Past half, the CPU becomes the bottleneck on the 498-token prompts. A share that depends on the span length (more for ~50 tokens) would gain about 0.1 s more on short prompts; not worth the extra rule yet.
