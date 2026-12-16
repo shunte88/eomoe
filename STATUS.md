@@ -2723,4 +2723,4 @@ real Turing card.
 | 64 | 1069 ms | 1.29 s | 9.5-11.1 s | 1.2-1.4 s | 19.1 |
 
 - Each chunk has a large fixed cost: a ~50-token prompt alone takes ~1.2 s on this model (a short chunk still touches many experts, and their copies dominate). So 8x smaller chunks only halve the stall, while the new request's TTFT grows 3.4x and throughput drops 14%. 512 stays.
-- Lever if it matters later: the fixed cost itself (a short prefill could compute missed experts on the CPU like decode does, instead of copying them), not the chunk size.
+- Lever if it matters later: the fixed cost itself (for example, compute a short prefill's missed experts on the CPU instead of copying them), not the chunk size.
