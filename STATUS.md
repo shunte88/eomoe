@@ -2741,4 +2741,5 @@ real Turing card.
 
 - The streamed half keeps its original order. The first version sorted every miss by row count, which regrouped the GPU passes onto other kernels (rows per expert picks int8 GEMM or f32 matvec): gates82 failed Qwen4 `gpu_matches_cpu_reference` (prefill 0.0001 -> 0.018 from the f32 reference, also at a 0% CPU share) and Flint `gpu_matches_oracle` (mean 0.3128 vs floor 0.3056). With the order kept: Qwen4 prefill 0.0001 / 0.0001 / 0.0000 (CPU experts are the reference's f32 math; 100% on the CPU also gave 0.0001), Flint 7/7. The kept row above is the fixed version.
 - Gates: gates83 all green (46/46 test groups, clippy clean).
-- Past half, the CPU becomes the bottleneck on the 498-token prompts. A share that depends on the span length (more for ~50 tokens) would gain about 0.1 s more on short prompts; not worth the extra rule yet.
+- Past half, the CPU becomes the bottleneck on the 498-token prompts.
+- Tried a span-length-dependent share (temporary override for spans of 128 tokens or fewer, longer spans at 50%; removed), `tools/itl.py` 1 stream, TTFT of the three ~50-token prompts: 50% 0.83-0.94 s, 65% 0.79-0.95 s, 80% 0.91-1.08 s, 100% 1.58-1.84 s; the 498-token prompts 2.0-2.3 s in all four. 50% and 65% tie within noise (~40 ms), so the share stays a flat half.
