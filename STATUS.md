@@ -2792,3 +2792,8 @@ Done (gate `gpu_lora_matches_oracle` in tests/phase25_lora.rs, in the gate chain
 - **Oracle check:** scale 0 matched the base goldens exactly, twice. One scale-1 capture was off (step-0 changes of 0.4-0.6) and did not repeat; the rerun gave 0.02-0.03.
 - **Not done (see Later):** hot-swap, per-request scale, LoRA for the Nemotron engine (refused with an error), routed experts.
 - **Gates:** gates84 all green (clippy clean, every gate ok, `phase25_lora` now in the chain). After it, an adapter matrix the GPU never uploads is found by name (a set, not a count): clippy, lib tests and `phase25_lora` rerun green, same numbers.
+- **Reddit:** the LoRA results are in the reply draft /data2/reddit/a121526.txt ("News: LoRA adapters", not posted yet).
+- **Next, when resuming (2026-12-17):**
+  - Since v0.8.6, unreleased: the short-prefill CPU split (0c9f925) and LoRA (822b195). A v0.8.7 needs a code review, a clean clippy and a re-bench (0c9f925 changes the hybrid prefill path).
+  - LoRA follow-ups, only if asked: hot-swap, per-request scale, more adapters from readers.
+  - Older ideas: Ling MLA v_b transcode (IQ2_S to Q8_0), the Qwen3.8 decode gap (RAM bound).
