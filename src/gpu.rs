@@ -891,7 +891,9 @@ impl GpuModel {
                 unsafe { result::memcpy_htod_sync(p, &f[..]) }.map_err(err)?;
                 return Ok(Mat { p, ty: GgmlType::F32, row_bytes: f.len() * F, k: f.len(), n_rows: 1, had: None });
             }
-            // A LoRA merges into its matrix as Q8_0 (quant::lora_q8_0).
+            // A LoRA merges into its matrix as Q8_0 (quant::lora_q8_0). ponytail: merged at load, so one
+            // adapter at one scale per server, and a Q4_K/Q6_K base grows to Q8_0; unmerged B (A x) in
+            // mm if hot-swap or per-request scales are wanted.
             let lora = ts.iter().any(|u| w.g.lora.contains_key(&u.name));
             let q8 = q8 || lora || matches!(t.ty, GgmlType::IQ4_NL | GgmlType::IQ3_S);
             if !q8 {
@@ -2281,8 +2283,8 @@ impl GpuModel {
                 self.hadamard(g, e, s.h, s.h, t);
             }
             let cache_max = if n_expert == 1 { DENSE_CACHE_MAX_BATCH } else { self.cache_max };
-            let cpf = n_expert > 1 && self.hybrid && t > cache_max && t <= CPU_PREFILL_MAX;
-            if l.router.is_some() && self.hybrid && (t <= cache_max || cpf) {
+            let cpu_prefill = n_expert > 1 && self.hybrid && t > cache_max && t <= CPU_PREFILL_MAX;
+            if l.router.is_some() && self.hybrid && (t <= cache_max || cpu_prefill) {
                 hrows = self.dtoh(s.h, t * e); // the CPU experts' input
             }
 
@@ -2348,11 +2350,12 @@ impl GpuModel {
                 vec![gpu]
             } else {
                 let (res, mut miss): (Vec<usize>, Vec<usize>) = used.iter().partition(|&&ex| self.groups[gi].cache.slot(li, ex).is_some());
-                if cpf {
+                if cpu_prefill {
                     // Half the misses run on the CPU while the rest stream: those with the fewest
                     // rows, as the CPU's cost grows with rows and a copy's does not. The rest keep
                     // their order (reordered, the GPU passes regroup onto other kernels: Qwen4's
-                    // prefill drifted 0.0001 -> 0.018 from the f32 reference).
+                    // prefill drifted 0.0001 -> 0.018 from the f32 reference). ponytail: a flat half for
+                    // every span length (65% tied on 50-token prompts); a share by CPU load if it ever matters.
                     let mut by_rows = miss.clone();
                     by_rows.sort_by_key(|&ex| by_expert[ex].len());
                     cpu_ex.extend(&by_rows[..miss.len() / 2]);

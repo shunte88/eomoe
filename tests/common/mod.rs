@@ -5,6 +5,7 @@ use eomoe::qwen3moe::Engine;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 pub fn model_path() -> String {
@@ -27,6 +28,12 @@ pub fn glm_path() -> String {
 
 pub fn qwen36_path() -> String {
     std::env::var("EOMOE_TEST_QWEN36").unwrap_or_else(|_| format!("{}/.local/share/eomoe/models/Qwen3.6-35B-A3B-Q4_K_M.gguf", std::env::var("HOME").unwrap()))
+}
+
+pub fn qwen4_path() -> String {
+    std::env::var("EOMOE_TEST_QWEN4").unwrap_or_else(|_| {
+        format!("{}/.local/share/eomoe/models/Qwen4-35B-A3B-Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", std::env::var("HOME").unwrap())
+    })
 }
 
 pub fn golden(name: &str) -> serde_json::Value {
@@ -332,4 +339,54 @@ impl<E: Engine> Engine for Decode<E> {
     fn forward(&mut self, tokens: &[u32]) -> Vec<f32> {
         tokens.iter().flat_map(|&t| self.0.forward_last(&[t])).collect()
     }
+}
+
+/// Minimal GGUF v3 writer: string/u16/f32 metadata, F32 tensors (dims innermost first), 32-byte alignment.
+pub fn write_gguf(path: &Path, kv: &[(&str, Kv)], tensors: &[(&str, &[u64], &[f32])]) {
+    let mut b = b"GGUF".to_vec();
+    let s = |b: &mut Vec<u8>, x: &str| {
+        b.extend((x.len() as u64).to_le_bytes());
+        b.extend(x.as_bytes());
+    };
+    b.extend(3u32.to_le_bytes());
+    b.extend((tensors.len() as u64).to_le_bytes());
+    b.extend((kv.len() as u64).to_le_bytes());
+    for (k, v) in kv {
+        s(&mut b, k);
+        match v {
+            Kv::Str(x) => {
+                b.extend(8u32.to_le_bytes());
+                s(&mut b, x);
+            }
+            Kv::U16(x) => {
+                b.extend(2u32.to_le_bytes());
+                b.extend(x.to_le_bytes());
+            }
+            Kv::F32(x) => {
+                b.extend(6u32.to_le_bytes());
+                b.extend(x.to_le_bytes());
+            }
+        }
+    }
+    let mut off = 0u64;
+    for (name, dims, d) in tensors {
+        s(&mut b, name);
+        b.extend((dims.len() as u32).to_le_bytes());
+        dims.iter().for_each(|x| b.extend(x.to_le_bytes()));
+        b.extend(0u32.to_le_bytes());
+        b.extend(off.to_le_bytes());
+        off += (d.len() * 4).div_ceil(32) as u64 * 32;
+    }
+    for (_, _, d) in tensors {
+        b.resize(b.len().div_ceil(32) * 32, 0);
+        d.iter().for_each(|x| b.extend(x.to_le_bytes()));
+    }
+    std::fs::write(path, b).unwrap();
+}
+
+#[derive(Clone, Copy)]
+pub enum Kv {
+    Str(&'static str),
+    U16(u16),
+    F32(f32),
 }

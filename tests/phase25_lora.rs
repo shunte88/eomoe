@@ -8,16 +8,10 @@
 //! `cargo test --release --test phase25_lora -- --include-ignored --test-threads=1`
 
 mod common;
-use common::{golden, log_softmax};
+use common::{golden, log_softmax, qwen4_path as path, write_gguf, Kv};
 use eomoe::{gguf::Gguf, gpu::GpuModel, qwen3moe::Engine};
 
 const SCALE: f32 = 64.0;
-
-fn path() -> String {
-    std::env::var("EOMOE_TEST_QWEN4").unwrap_or_else(|_| {
-        format!("{}/.local/share/eomoe/models/Qwen4-35B-A3B-Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", std::env::var("HOME").unwrap())
-    })
-}
 
 fn adapter() -> String {
     std::env::var("EOMOE_TEST_LORA").unwrap_or_else(|_| format!("{}/.local/share/eomoe/lora/pi-lora-070/adapter.gguf", std::env::var("HOME").unwrap()))
@@ -86,4 +80,43 @@ fn gpu_lora_matches_oracle() {
     // 128: 1.21x; with no LoRA 1.0x, while the floor gate above still passes (0.583 vs 0.589). The
     // oracle's own shift is that noisy: 4x its scale-16 shift leaves 0.95x of its scale-64 one.
     assert!(resid < 0.65 * shift, "eomoe's LoRA shift is off the oracle's: residual {resid:.4} vs shift {shift:.4}");
+}
+
+/// Adapters eomoe cannot apply as llama.cpp would are refused at load, never skipped: tiny GGUFs.
+#[test]
+fn bad_adapters_are_refused() {
+    let dir = std::env::temp_dir().join(format!("eomoe-lora-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = dir.join("base.gguf");
+    let (z64, z2, z3) = (vec![0f32; 64], vec![0f32; 2], vec![0f32; 3]);
+    let w: &[(&str, &[u64], &[f32])] = &[("blk.0.attn_q.weight", &[32, 2], &z64), ("blk.0.ffn_up_exps.weight", &[32, 2], &z64), ("token_embd.weight", &[32, 2], &z64), ("blk.0.odd.weight", &[2, 32], &z64)];
+    write_gguf(&base, &[("general.architecture", Kv::Str("qwen4exp"))], w);
+    let (a, b) = (vec![0f32; 32], vec![0f32; 2]);
+    let ad = |name: &str, kv: &[(&str, Kv)], t: &[(&str, &[u64], &[f32])]| {
+        let p = dir.join(name);
+        let mut m = vec![("general.architecture", Kv::Str("qwen4exp")), ("general.type", Kv::Str("adapter")), ("adapter.type", Kv::Str("lora")), ("adapter.lora.alpha", Kv::F32(2.0))];
+        m.retain(|(k, _)| !kv.iter().any(|(k2, _)| k2 == k));
+        m.extend_from_slice(kv);
+        write_gguf(&p, &m, t);
+        let mut g = Gguf::open(&base).unwrap();
+        g.attach_lora(&p, 1.0).map(|()| g.lora.len())
+    };
+    let q: &[(&str, &[u64], &[f32])] = &[("blk.0.attn_q.weight.lora_a", &[32, 1], &a), ("blk.0.attn_q.weight.lora_b", &[1, 2], &b)];
+    assert_eq!(ad("ok.gguf", &[], q), Ok(1));
+    for (name, kv, t, want) in [
+        ("notlora.gguf", vec![("general.type", Kv::Str("model"))], q.to_vec(), "not a LoRA adapter"),
+        ("arch.gguf", vec![("general.architecture", Kv::Str("gpt-oss"))], q.to_vec(), "adapter for gpt-oss, model is qwen4exp"),
+        ("alora.gguf", vec![("adapter.alora.invocation_tokens", Kv::U16(1))], q.to_vec(), "aLoRA"),
+        ("onlyb.gguf", vec![], vec![q[1]], "no blk.0.attn_q.weight.lora_a"),
+        ("extra.gguf", vec![], vec![q[0], q[1], ("blk.0.attn_q.weight.lora_c", &[1, 2][..], &z2[..])], "not a lora_a / lora_b tensor"),
+        ("missing.gguf", vec![], vec![("blk.9.attn_q.weight.lora_a", &[32, 1][..], &a[..]), ("blk.9.attn_q.weight.lora_b", &[1, 2][..], &b[..])], "not in the model"),
+        ("shape.gguf", vec![], vec![q[0], ("blk.0.attn_q.weight.lora_b", &[1, 3][..], &z3[..])], "do not fit"),
+        ("exps.gguf", vec![], vec![("blk.0.ffn_up_exps.weight.lora_a", &[32, 1][..], &a[..]), ("blk.0.ffn_up_exps.weight.lora_b", &[1, 2][..], &b[..])], "routed experts"),
+        ("embd.gguf", vec![], vec![("token_embd.weight.lora_a", &[32, 1][..], &a[..]), ("token_embd.weight.lora_b", &[1, 2][..], &b[..])], "token embedding"),
+        ("odd.gguf", vec![], vec![("blk.0.odd.weight.lora_a", &[2, 1][..], &b[..]), ("blk.0.odd.weight.lora_b", &[1, 32][..], &a[..])], "whole Q8_0 blocks"),
+    ] {
+        let got = ad(name, &kv, &t);
+        assert!(got.as_ref().is_err_and(|e| e.contains(want)), "{name}: {got:?}, want an error with {want:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

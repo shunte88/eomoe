@@ -2762,7 +2762,7 @@ Plan:
 - **P1 (red):** add a `gpu_lora_matches_oracle` gate in a new `tests/phase25_lora.rs`. It fails until eomoe applies the adapter.
 - **P2 (green):**
   - The adapter is parsed and checked in one place, next to the GGUF loader: the architecture, `general.type adapter`, `adapter.lora.alpha`, that every `lora_a` / `lora_b` pair names an existing 2-D base weight, and that the shapes match.
-  - The GPU engine's dense matrices (`Mat`) get an optional LoRA (A, and B with the scale folded in, both f32), and `mm` adds `B (A x)` to the output. Expert tensors are rejected with a clear error.
+  - (Planned: the GPU engine's dense matrices (`Mat`) get an optional LoRA and `mm` adds `B (A x)`. Shipped instead: merged at load, see Done below.) Expert tensors are rejected with a clear error.
   - Serve flags: `--lora FILE` and `--lora-scale S`.
 - **Later**, only if asked:
   - hot-swap and per-request scales (`/lora-adapters`, the request's `lora` field);
@@ -2792,8 +2792,22 @@ Done (gate `gpu_lora_matches_oracle` in tests/phase25_lora.rs, in the gate chain
 - **Oracle check:** scale 0 matched the base goldens exactly, twice. One scale-1 capture was off (step-0 changes of 0.4-0.6) and did not repeat; the rerun gave 0.02-0.03.
 - **Not done (see Later):** hot-swap, per-request scale, LoRA for the Nemotron engine (refused with an error), routed experts.
 - **Gates:** gates84 all green (clippy clean, every gate ok, `phase25_lora` now in the chain). After it, an adapter matrix the GPU never uploads is found by name (a set, not a count): clippy, lib tests and `phase25_lora` rerun green, same numbers.
+- **Code review before v0.9.0 (since v0.8.6, two axes; gates85 all green, 48 ok):**
+  - The adapter checks now match llama.cpp's. Every tensor must be half of a `lora_a` / `lora_b` pair, so a lone `lora_b` or an odd name is refused.
+  - These are now refused too: aLoRA adapters (llama.cpp applies them only after their invocation tokens), `token_embd` (llama.cpp stores it transposed, and a tied LM head would get it only half-way) and rows that are not whole Q8_0 blocks.
+  - New tests with no GPU: `bad_adapters_are_refused` (10 bad adapters written as tiny GGUFs, each refused with its own message) and `quant::lora_merge_adds_b_a_and_keeps_a_q8_0_base`.
+  - Env vars are now `EOMOE_LORA` / `EOMOE_LORA_SCALE`. `ponytail:` comments mark the merge and the flat half split. `cpf` is renamed `cpu_prefill`. The tiny GGUF writer and the Qwen4 path moved to tests/common.
 - **Reddit:** the LoRA results are in the reply draft /data2/reddit/a121526.txt ("News: LoRA adapters", not posted yet).
 - **Next, when resuming (2026-12-17):**
   - Since v0.8.6, unreleased: the short-prefill CPU split (0c9f925) and LoRA (822b195). A v0.8.7 needs a code review, a clean clippy and a re-bench (0c9f925 changes the hybrid prefill path).
   - LoRA follow-ups, only if asked: hot-swap, per-request scale, more adapters from readers.
   - Older ideas: Ling MLA v_b transcode (IQ2_S to Q8_0), the Qwen3.8 decode gap (RAM bound).
+
+## Phase 26 plan: QLoRA adapters (2026-12-17)
+
+Research: docs/research/qlora.md. Short version: a QLoRA adapter is a normal LoRA adapter. Only the base was 4-bit while training; the adapter itself is 16-bit and needs no NF4 math. So eomoe already runs QLoRA adapters that come as F16/BF16/F32 LoRA GGUFs. Two gaps stop the common ones:
+
+1. **Q8_0 LoRA GGUFs are refused.** Unsloth (the usual way to QLoRA-train Qwen4 on a small GPU) saves a Q8_0 LoRA GGUF by default. `attach_lora` accepts only F16/BF16/F32, but it already dequantizes rows with `dequant_row`, which reads Q8_0. Fix: accept Q8_0. Test: a tiny Q8_0 adapter loads, next to `bad_adapters_are_refused` (no GPU). Gate: convert the Pi-LoRA PEFT file with `convert_lora_to_gguf.py --outtype q8_0`, capture llama.cpp goldens with it, and reuse the Phase 25 differential gate.
+2. **Split `attn_qkv` + `attn_gate` (and `ssm_beta` + `ssm_alpha`) adapter pairs.** llama.cpp's converter writes Qwen4 LoRAs with the split names, but the Qwen4 base GGUF has the fused `attn_qkv_gate` / `ssm_beta_alpha`. llama.cpp refuses these; eomoe can add each half's B A to its own row range of the fused matrix at load. Gate: llama.cpp on a folded copy (block-diagonal fold, like noisebridge's `merge_qkv_gate.py`) as the oracle, eomoe on the split file.
+
+Not planned: loading PEFT safetensors directly (needs name mapping, the DeltaNet V-head reorder and rsLoRA scaling; the converter already does this), unmerged runtime LoRA (no memory gain on Qwen4, whose attention is already Q8_0; worth it later for 4-bit attention bases like Qwen3.8-27B, or for hot-swap), and training (Unsloth covers it, and llama.cpp has no training oracle).

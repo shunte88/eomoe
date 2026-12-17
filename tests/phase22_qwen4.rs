@@ -12,14 +12,8 @@
 //! `cargo test --release --test phase22_qwen4 -- --include-ignored --test-threads=1`
 
 mod common;
-use common::golden;
+use common::{golden, qwen4_path as path};
 use eomoe::{gguf::Gguf, gpu::GpuModel, qwen35, template::ChatTemplate, tokenizer::Tokenizer};
-
-fn path() -> String {
-    std::env::var("EOMOE_TEST_QWEN4").unwrap_or_else(|_| {
-        format!("{}/.local/share/eomoe/models/Qwen4-35B-A3B-Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", std::env::var("HOME").unwrap())
-    })
-}
 
 #[test]
 #[ignore = "needs the Qwen4-35B-A3B model files"]

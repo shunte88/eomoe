@@ -108,10 +108,10 @@ pub struct ServeArgs {
     #[clap(long, env = "EOMOE_UPDATE")]
     pub update: Option<crate::update::Mode>,
     /// LoRA adapter GGUF (llama.cpp's convert_lora_to_gguf.py), merged into the attention / dense weights at load
-    #[clap(long, env = "LORA")]
+    #[clap(long, env = "EOMOE_LORA")]
     pub lora: Option<PathBuf>,
     /// LoRA scale, as llama.cpp's --lora-scaled [default: 1]
-    #[clap(long, env = "LORA_SCALE", requires = "lora")]
+    #[clap(long, env = "EOMOE_LORA_SCALE", requires = "lora")]
     pub lora_scale: Option<f32>,
 }
 

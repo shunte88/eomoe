@@ -605,6 +605,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lora_merge_adds_b_a_and_keeps_a_q8_0_base() {
+        let w: Vec<f32> = (0..64).map(|i| (i as f32 - 31.5) / 8.0).collect(); // 2 rows of 32
+        let base = to_q8_0(GgmlType::F32, &w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+        let zero = crate::gguf::Lora { a: vec![1.0; 32], b: vec![0.0; 2], r: 1 };
+        assert_eq!(lora_q8_0(GgmlType::Q8_0, &base, 32, &zero), base);
+        // r = 1: A = 0.25 everywhere, B = [1, -2] -> row 0 += 0.25, row 1 -= 0.5.
+        let l = crate::gguf::Lora { a: vec![0.25; 32], b: vec![1.0, -2.0], r: 1 };
+        let mut got = [0f32; 64];
+        dequant_row(GgmlType::Q8_0, &lora_q8_0(GgmlType::Q8_0, &base, 32, &l), &mut got);
+        let mut was = [0f32; 64];
+        dequant_row(GgmlType::Q8_0, &base, &mut was);
+        for i in 0..64 {
+            let want = was[i] + if i < 32 { 0.25 } else { -0.5 };
+            assert!((got[i] - want).abs() < 0.02, "{i}: {} vs {want}", got[i]);
+        }
+    }
+
+    #[test]
     fn q4_0_low_nibbles_then_high_minus_8() {
         // d = 0.5 (f16 0x3800); qs[j] = low j, high 15 - j.
         let mut b = vec![0x00, 0x38];

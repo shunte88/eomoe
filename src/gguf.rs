@@ -241,6 +241,20 @@ impl Gguf {
             let arch = |g: &Gguf| g.str("general.architecture").unwrap_or("?").to_string();
             return Err(e(format!("adapter for {}, model is {}", arch(&ad), arch(self))));
         }
+        if ad.meta.contains_key("adapter.alora.invocation_tokens") {
+            return Err(e("aLoRA (applied after invocation tokens) is not supported".into()));
+        }
+        // As llama.cpp: every tensor is half of a lora_a / lora_b pair.
+        for t in &ad.tensors {
+            let partner = match t.name.rsplit_once('.') {
+                Some((b, "lora_a")) => format!("{b}.lora_b"),
+                Some((b, "lora_b")) => format!("{b}.lora_a"),
+                _ => return Err(e(format!("{}: not a lora_a / lora_b tensor", t.name))),
+            };
+            if ad.tensor(&partner).is_none() {
+                return Err(e(format!("{}: no {partner}", t.name)));
+            }
+        }
         let alpha = ad.f64("adapter.lora.alpha").unwrap_or(0.0) as f32;
         let f32s = |t: &TensorInfo| {
             let mut v = vec![0f32; t.dims.iter().product::<u64>() as usize];
@@ -249,10 +263,14 @@ impl Gguf {
         };
         for ta in &ad.tensors {
             let Some(base) = ta.name.strip_suffix(".lora_a") else { continue };
-            let tb = ad.tensor(&format!("{base}.lora_b")).ok_or_else(|| e(format!("{base}: lora_a with no lora_b")))?;
+            let tb = ad.tensor(&format!("{base}.lora_b")).unwrap();
             let w = self.tensor(base).ok_or_else(|| e(format!("{base}: not in the model")))?;
-            if base.contains("_exps") {
-                return Err(e(format!("{base}: LoRA on routed experts is not supported")));
+            if base.contains("_exps") || base.starts_with("token_embd") {
+                // token_embd: llama.cpp stores it transposed, and a tied LM head would get it half-way.
+                return Err(e(format!("{base}: LoRA on routed experts or the token embedding is not supported")));
+            }
+            if w.dims[0] % 32 != 0 {
+                return Err(e(format!("{base}: rows of {} are not whole Q8_0 blocks", w.dims[0])));
             }
             if !matches!(ta.ty, GgmlType::F16 | GgmlType::F32 | GgmlType::BF16) || ta.ty != tb.ty {
                 return Err(e(format!("{base}: LoRA type {:?}/{:?}, want F16, BF16 or F32", ta.ty, tb.ty)));
