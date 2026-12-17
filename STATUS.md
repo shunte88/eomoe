@@ -2809,6 +2809,7 @@ Done (gate `gpu_lora_matches_oracle` in tests/phase25_lora.rs, in the gate chain
 - Review (standards + spec, since v0.8.6): no bug in released paths. Fixes are listed under Phase 25 ("Code review before v0.9.0").
 - Gates: gates85 all green (48 ok) on eac160f; clippy clean.
 - Bench (benchall.sh, 2 loads x 3 runs): Flash-Next 565/23.6, Ling 893/44.0, Qwen4 1088/53.2, Qwen3.6 1544/73.7, Coder-30B 1460/70.5, gpt-oss 2298/49.6, GLM 1091/35.6, Coder-Next 1051/46.5, Bolt 813/33.5, Flint 1430/50.9, Bonsai 796/26.3, Qwen3.8 374/6.8, gemma4 1421/55.8. All within noise of v0.8.6; the README table is unchanged (same 24 of 26 leads, the one loss is still Qwen3.8 decode).
+- Released 2026-12-17 (tag c75c1ea): all Release jobs green (Linux x86_64 + aarch64, Windows, Docker amd64 + arm64), notes applied.
 - Reddit drafts (outside the repo, /data2/reddit/r121726.txt): r/LocalLLaMA + r/rust, for the user to review and post.
 
 ## Phase 26 plan: QLoRA adapters (2026-12-17)
