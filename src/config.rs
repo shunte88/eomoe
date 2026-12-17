@@ -63,6 +63,8 @@ pub struct ServeSettings {
     /// None: the model's own experts per token.
     pub moe_experts: Option<usize>,
     pub kv_type: crate::gpu::KvType,
+    /// LoRA adapter and scale (CLI only).
+    pub lora: Option<(PathBuf, f32)>,
     pub host: String,
     pub port: u16,
     pub alias: String,
@@ -109,6 +111,7 @@ impl EomoeConfig {
             cache_mib: cli.cache_mib.or(m.cache_mib),
             moe_experts: cli.moe_experts.or(m.moe_experts),
             kv_type: cli.kv_type.as_ref().or(m.kv_type.as_ref()).map_or(Ok(Default::default()), |t| t.parse())?,
+            lora: cli.lora.clone().map(|p| (p, cli.lora_scale.unwrap_or(1.0))),
             max_request_mb: cli.max_request_mb.or(s.max_request_mb).unwrap_or(32),
             queue_limit: cli.queue_limit.or(s.queue_limit),
             req_timeout: cli.req_timeout.or(s.req_timeout),
@@ -137,7 +140,7 @@ mod tests {
     #[test]
     fn cli_overrides_config_overrides_defaults() {
         let cfg: EomoeConfig = serde_yaml::from_str("model:\n  path: /cfg/model.gguf\n  cache_mib: 2000\nserver:\n  host: 0.0.0.0\n  port: 9000\n").unwrap();
-        let cli = ServeArgs { model: None, host: None, port: Some(7000), ctx_size: None, cache_mib: None, moe_experts: None, kv_type: None, parallel: None, cache_ram: None, max_request_mb: None, queue_limit: None, req_timeout: None, reasoning_budget: None, alias: None, api_key: None, api_key_file: None, ssl_key_file: None, ssl_cert_file: None, update: None };
+        let cli = ServeArgs { model: None, host: None, port: Some(7000), ctx_size: None, cache_mib: None, moe_experts: None, kv_type: None, parallel: None, cache_ram: None, max_request_mb: None, queue_limit: None, req_timeout: None, reasoning_budget: None, alias: None, api_key: None, api_key_file: None, ssl_key_file: None, ssl_cert_file: None, update: None, lora: None, lora_scale: None };
         let s = cfg.resolve_serve(&cli).unwrap();
         assert_eq!(s.model, PathBuf::from("/cfg/model.gguf")); // config
         assert_eq!(s.cache_mib, Some(2000)); // config
@@ -163,7 +166,7 @@ mod tests {
     fn api_keys_from_flag_and_file() {
         let f = std::env::temp_dir().join(format!("eomoe-keys-{}", std::process::id()));
         std::fs::write(&f, "# team keys\nk3\n\nk4\n").unwrap();
-        let cli = ServeArgs { model: None, host: None, port: None, ctx_size: None, cache_mib: None, moe_experts: None, kv_type: None, parallel: None, cache_ram: None, max_request_mb: None, queue_limit: None, req_timeout: None, reasoning_budget: None, alias: None, api_key: Some("k1,,k2".into()), api_key_file: Some(f.clone()), ssl_key_file: None, ssl_cert_file: Some("c.pem".into()), update: None };
+        let cli = ServeArgs { model: None, host: None, port: None, ctx_size: None, cache_mib: None, moe_experts: None, kv_type: None, parallel: None, cache_ram: None, max_request_mb: None, queue_limit: None, req_timeout: None, reasoning_budget: None, alias: None, api_key: Some("k1,,k2".into()), api_key_file: Some(f.clone()), ssl_key_file: None, ssl_cert_file: Some("c.pem".into()), update: None, lora: None, lora_scale: None };
         let cfg = EomoeConfig::default();
         assert!(cfg.resolve_serve(&cli).is_err(), "cert without key");
         let cli = ServeArgs { ssl_cert_file: None, ..cli };

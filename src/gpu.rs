@@ -880,6 +880,7 @@ impl GpuModel {
         };
         // Upload tensors back to back as one matrix (rows of the same type and length); `q8`, or a
         // type with no CUDA matmul kernel, re-encodes them as Q8_0 (quant::to_q8_0).
+        let merged = std::cell::RefCell::new(std::collections::HashSet::<String>::new()); // LoRA matrices merged
         let up_as = |ts: &[&TensorInfo], q8: bool| -> Result<Mat, String> {
             let t = ts[0];
             if let ([t], GgmlType::F16, 1) = (ts, t.ty, t.dims.len()) {
@@ -890,14 +891,26 @@ impl GpuModel {
                 unsafe { result::memcpy_htod_sync(p, &f[..]) }.map_err(err)?;
                 return Ok(Mat { p, ty: GgmlType::F32, row_bytes: f.len() * F, k: f.len(), n_rows: 1, had: None });
             }
-            let q8 = q8 || matches!(t.ty, GgmlType::IQ4_NL | GgmlType::IQ3_S);
+            // A LoRA merges into its matrix as Q8_0 (quant::lora_q8_0).
+            let lora = ts.iter().any(|u| w.g.lora.contains_key(&u.name));
+            let q8 = q8 || lora || matches!(t.ty, GgmlType::IQ4_NL | GgmlType::IQ3_S);
             if !q8 {
                 check_ty(t)?;
             }
             if ts.iter().any(|u| u.ty != t.ty || u.dims[0] != t.dims[0]) {
                 return Err(format!("{}: concatenated tensors differ in type or row length", t.name));
             }
-            let data: Vec<std::borrow::Cow<[u8]>> = ts.iter().map(|u| if q8 { crate::quant::to_q8_0(u.ty, w.g.data(u)).into() } else { w.g.data(u).into() }).collect();
+            let data: Vec<std::borrow::Cow<[u8]>> = ts
+                .iter()
+                .map(|u| match w.g.lora.get(&u.name) {
+                    Some(l) => {
+                        merged.borrow_mut().insert(u.name.clone());
+                        crate::quant::lora_q8_0(u.ty, w.g.data(u), u.dims[0] as usize, l).into()
+                    }
+                    None if q8 => crate::quant::to_q8_0(u.ty, w.g.data(u)).into(),
+                    None => w.g.data(u).into(),
+                })
+                .collect();
             let n: usize = data.iter().map(|d| d.len()).sum();
             let p = alloc(n)?;
             let mut o = 0;
@@ -909,6 +922,9 @@ impl GpuModel {
             let had = ts.iter().map(|u| had_of(&u.name)).collect::<Result<Vec<_>, _>>()?;
             if had.iter().any(|h| h.is_some() != had[0].is_some()) {
                 return Err(format!("{}: concatenated tensors differ in Hadamard folding", t.name));
+            }
+            if lora && had[0].is_some() {
+                return Err(format!("{}: LoRA on a Hadamard-folded matrix is not supported", t.name));
             }
             Ok(Mat { p, ty, row_bytes, k: t.dims[0] as usize, n_rows: n / row_bytes, had: had[0] })
         };
@@ -1046,6 +1062,9 @@ impl GpuModel {
             None => None,
         };
         let output = up(&[&w.output])?;
+        if let Some(n) = w.g.lora.keys().find(|n| !merged.borrow().contains(*n)) {
+            return Err(format!("LoRA: {n} is not a GPU matrix of this model"));
+        }
         let dense = vram.get();
 
         let hp = &w.hp;

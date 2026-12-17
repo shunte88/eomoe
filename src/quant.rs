@@ -310,13 +310,35 @@ pub fn to_q8_0(ty: GgmlType, data: &[u8]) -> Vec<u8> {
     for c in data.chunks(4096 * bb as usize) {
         let f = &mut f[..c.len() / bb as usize * be as usize];
         dequant_row(ty, c, f);
-        for b in f.as_chunks::<32>().0 {
-            let am = b.iter().fold(0f32, |m, v| m.max(v.abs()));
-            let d = am / 127.0;
-            let id = if d > 0.0 { 1.0 / d } else { 0.0 };
-            out.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
-            out.extend(b.iter().map(|v| (v * id).round() as i8 as u8));
+        q8_0_extend(f, &mut out);
+    }
+    out
+}
+
+fn q8_0_extend(f: &[f32], out: &mut Vec<u8>) {
+    for b in f.as_chunks::<32>().0 {
+        let am = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = am / 127.0;
+        let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+        out.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+        out.extend(b.iter().map(|v| (v * id).round() as i8 as u8));
+    }
+}
+
+/// Rows of `ty` (k long) plus a LoRA delta B A, as Q8_0. A Q8_0 base round-trips exactly, so the
+/// one new error is the rounding of the merged rows.
+pub fn lora_q8_0(ty: GgmlType, data: &[u8], k: usize, l: &crate::gguf::Lora) -> Vec<u8> {
+    let n = l.b.len() / l.r;
+    let mut out = Vec::with_capacity(n * k / 32 * 34);
+    let mut f = vec![0f32; k];
+    for (row, bi) in data.chunks(data.len() / n).zip(l.b.chunks(l.r)) {
+        dequant_row(ty, row, &mut f);
+        for (&bij, a) in bi.iter().zip(l.a.chunks(k)) {
+            for (x, &av) in f.iter_mut().zip(a) {
+                *x += bij * av;
+            }
         }
+        q8_0_extend(&f, &mut out);
     }
     out
 }

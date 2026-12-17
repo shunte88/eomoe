@@ -2743,3 +2743,52 @@ real Turing card.
 - Gates: gates83 all green (46/46 test groups, clippy clean).
 - Past half, the CPU becomes the bottleneck on the 498-token prompts.
 - Tried a span-length-dependent share (temporary override for spans of 128 tokens or fewer, longer spans at 50%; removed), `tools/itl.py` 1 stream, TTFT of the three ~50-token prompts: 50% 0.83-0.94 s, 65% 0.79-0.95 s, 80% 0.91-1.08 s, 100% 1.58-1.84 s; the 498-token prompts 2.0-2.3 s in all four. 50% and 65% tie within noise (~40 ms), so the share stays a flat half.
+
+## Phase 25: LoRA adapters (2026-12-16)
+
+Research: docs/research/lora.md (Hugging Face Hub API and llama.cpp source, 2026-12-16).
+
+Choice:
+- **Model:** Qwen4-35B-A3B. Its adapters have 84% of all adapter downloads across eomoe's models (2.16M in 30 days), and eomoe already runs it (Phase 22).
+- **Adapter:** `AtomicChat/Qwen4-35B-A3B-Pi-LoRA` step 070, `adapter.gguf`, the most downloaded adapter (847K in 30 days, apache-2.0). Rank 8, alpha 16, on `blk.39.attn_q` and `blk.39.attn_v` only. It touches no routed experts.
+
+How llama.cpp does it, which is the oracle:
+- `--lora FILE` (scale 1) or `--lora-scaled FILE S`. The weights stay unmerged, and every adapted matmul adds `S * alpha / rank * B (A x)`.
+
+Plan:
+- **P0:** download `adapter.gguf` into its own folder and check its SHA-256 against the README.
+  - Take greedy goldens from the db7654f GPU llama-server with the adapter (same recipe as Phase 22, `-ot "exps=CPU,per_layer_token_embd=CPU"`).
+  - Pick the scale so the adapter's effect is far above the floor: compare llama.cpp with the adapter against llama.cpp without it. Then the gate has teeth, because eomoe without the adapter must fail it.
+- **P1 (red):** add a `gpu_lora_matches_oracle` gate in a new `tests/phase25_lora.rs`. It fails until eomoe applies the adapter.
+- **P2 (green):**
+  - The adapter is parsed and checked in one place, next to the GGUF loader: the architecture, `general.type adapter`, `adapter.lora.alpha`, that every `lora_a` / `lora_b` pair names an existing 2-D base weight, and that the shapes match.
+  - The GPU engine's dense matrices (`Mat`) get an optional LoRA (A, and B with the scale folded in, both f32), and `mm` adds `B (A x)` to the output. Expert tensors are rejected with a clear error.
+  - Serve flags: `--lora FILE` and `--lora-scale S`.
+- **Later**, only if asked:
+  - hot-swap and per-request scales (`/lora-adapters`, the request's `lora` field);
+  - jamesarslan's all-layer Pi-Agent LoRA, which adds DeltaNet and shared-expert weights;
+  - the LM-head LoRA;
+  - LoRA on routed experts (2% of MoE adapter downloads).
+- **Merging instead, with no eomoe code:** `llama-export-lora` on a base joined into one file. It gives no hot-swap and needs one more full model file per adapter.
+
+Done (gate `gpu_lora_matches_oracle` in tests/phase25_lora.rs, in the gate chain):
+- **How eomoe applies it:** merged at load, not at every matmul. `Gguf::attach_lora` reads and checks the adapter (wrong architecture, a missing base weight, wrong shapes or routed-expert tensors are refused with an error). At GPU upload each adapted matrix becomes `W + scale * alpha / rank * B A`, stored as Q8_0 (`quant::lora_q8_0`). A Q8_0 base comes back exactly, so the only new error is one Q8_0 rounding of the merged rows. Decode speed does not change: 45.5 tok/s with the adapter, the same kernels as before.
+- **Serve flags:** `eomoe serve --lora adapter.gguf --lora-scale S` (scale default 1). The log prints `LoRA ...: 2 matrices at scale S`. A wrong adapter stops the server with a message, for example `adapter for qwen4exp, model is gpt-oss`.
+- **The adapter's effect is small,** smaller than the engine floor at every scale (oracle, mean step-0 logprob change from the base goldens: about 0.03 at scale 1, 0.06 at 16, 0.15 at 64). So a floor gate alone has no teeth: eomoe with no LoRA still passes it (0.583 against 0.589).
+- **The gate is differential:**
+  - Oracle goldens `greedy_qwen4_lora.json` at `--lora-scaled adapter.gguf:64`.
+  - On the steps both goldens share, the test compares eomoe's shift (LoRA run minus base run) with the oracle's shift. The base engine's error cancels out.
+  - The cutoff is a residual under 0.65 of the shift.
+
+  | eomoe run | residual / shift | slope |
+  |---|---|---|
+  | scale 64 (correct) | 0.58 | 0.73 |
+  | scale 32 (alpha / rank lost) | 0.70 | 0.36 |
+  | scale 128 | 1.21 | 1.45 |
+  | no LoRA | 1.00 | 0 |
+
+  - The floor gate on the LoRA goldens also passes: 0/109 flips, mean 0.547 (floor 0.589).
+  - Why 0.58 and not near 0: the oracle's own shift is noisy and not linear in the scale. Four times its scale-16 shift misses its scale-64 shift by 0.95 of the shift.
+- **Oracle check:** scale 0 matched the base goldens exactly, twice. One scale-1 capture was off (step-0 changes of 0.4-0.6) and did not repeat; the rerun gave 0.02-0.03.
+- **Not done (see Later):** hot-swap, per-request scale, LoRA for the Nemotron engine (refused with an error), routed experts.
+- **Gates:** gates84 all green (clippy clean, every gate ok, `phase25_lora` now in the chain). After it, an adapter matrix the GPU never uploads is found by name (a set, not a count): clippy, lib tests and `phase25_lora` rerun green, same numbers.

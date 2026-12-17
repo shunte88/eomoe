@@ -122,6 +122,16 @@ pub struct Gguf {
     pub meta: HashMap<String, Value>,
     pub tensors: Vec<TensorInfo>,
     index: HashMap<String, usize>,
+    /// LoRA deltas by base tensor name (attach_lora), merged into the weights at GPU upload.
+    pub lora: HashMap<String, Lora>,
+}
+
+/// A LoRA pair for one base matrix (n rows of k): delta = B A, A r rows of k, B n rows of r,
+/// with the scale folded into B.
+pub struct Lora {
+    pub a: Vec<f32>,
+    pub b: Vec<f32>,
+    pub r: usize,
 }
 
 struct Reader<'a> {
@@ -207,7 +217,7 @@ impl Gguf {
             }
         }
         let index = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
-        let g = Self { mmaps, version, meta, tensors, index };
+        let g = Self { mmaps, version, meta, tensors, index, lora: HashMap::new() };
         // Per-token row gathers (the qwen4exp engram, 28.8 GB on NVMe for Flash-Next,
         // also Qwen4-35B-A3B): rows of a few hundred bytes would otherwise fault in 128 KiB of readahead each.
         if let Some(t) = g.tensor("per_layer_token_embd.weight") {
@@ -215,6 +225,50 @@ impl Gguf {
             let _ = g.mmaps[t.file].advise_range(memmap2::Advice::Random, t.offset, t.size);
         }
         Ok(g)
+    }
+
+    /// Attaches a llama.cpp LoRA adapter GGUF (convert_lora_to_gguf.py) at a user scale, as
+    /// llama.cpp's --lora-scaled: delta = scale * alpha / r * B A (scale alone with no alpha).
+    /// Routed-expert (`_exps`) tensors are refused.
+    pub fn attach_lora(&mut self, path: impl AsRef<Path>, scale: f32) -> Res<()> {
+        let path = path.as_ref();
+        let ad = Gguf::open(path)?;
+        let e = |m: String| format!("{}: {m}", path.display());
+        if ad.str("general.type") != Some("adapter") || ad.str("adapter.type") != Some("lora") {
+            return Err(e("not a LoRA adapter GGUF".into()));
+        }
+        if ad.str("general.architecture") != self.str("general.architecture") {
+            let arch = |g: &Gguf| g.str("general.architecture").unwrap_or("?").to_string();
+            return Err(e(format!("adapter for {}, model is {}", arch(&ad), arch(self))));
+        }
+        let alpha = ad.f64("adapter.lora.alpha").unwrap_or(0.0) as f32;
+        let f32s = |t: &TensorInfo| {
+            let mut v = vec![0f32; t.dims.iter().product::<u64>() as usize];
+            crate::quant::dequant_row(t.ty, ad.data(t), &mut v);
+            v
+        };
+        for ta in &ad.tensors {
+            let Some(base) = ta.name.strip_suffix(".lora_a") else { continue };
+            let tb = ad.tensor(&format!("{base}.lora_b")).ok_or_else(|| e(format!("{base}: lora_a with no lora_b")))?;
+            let w = self.tensor(base).ok_or_else(|| e(format!("{base}: not in the model")))?;
+            if base.contains("_exps") {
+                return Err(e(format!("{base}: LoRA on routed experts is not supported")));
+            }
+            if !matches!(ta.ty, GgmlType::F16 | GgmlType::F32 | GgmlType::BF16) || ta.ty != tb.ty {
+                return Err(e(format!("{base}: LoRA type {:?}/{:?}, want F16, BF16 or F32", ta.ty, tb.ty)));
+            }
+            let r = ta.dims.get(1).copied().unwrap_or(0);
+            if w.dims.len() != 2 || ta.dims != [w.dims[0], r] || tb.dims != [r, w.dims[1]] {
+                return Err(e(format!("{base}: shapes a {:?} b {:?} do not fit {:?}", ta.dims, tb.dims, w.dims)));
+            }
+            let s = if alpha != 0.0 { scale * alpha / r as f32 } else { scale };
+            let b = f32s(tb).into_iter().map(|v| v * s).collect();
+            self.lora.insert(base.to_string(), Lora { a: f32s(ta), b, r: r as usize });
+        }
+        if self.lora.is_empty() {
+            return Err(e("no LoRA tensors".into()));
+        }
+        Ok(())
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {

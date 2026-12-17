@@ -107,6 +107,12 @@ pub struct ServeArgs {
     /// Release check at start: off, notify (log a newer release) or auto (also install it, checksum-verified, used from the next start) [config: update, default: notify]
     #[clap(long, env = "EOMOE_UPDATE")]
     pub update: Option<crate::update::Mode>,
+    /// LoRA adapter GGUF (llama.cpp's convert_lora_to_gguf.py), merged into the attention / dense weights at load
+    #[clap(long, env = "LORA")]
+    pub lora: Option<PathBuf>,
+    /// LoRA scale, as llama.cpp's --lora-scaled [default: 1]
+    #[clap(long, env = "LORA_SCALE", requires = "lora")]
+    pub lora_scale: Option<f32>,
 }
 
 #[derive(Args)]

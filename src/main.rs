@@ -42,11 +42,14 @@ fn run() -> Result<(), String> {
             eomoe::update::spawn(s.update, cli::home());
             let g = Gguf::open(&s.model)?;
             let (tok, tpl) = (Tokenizer::from_gguf(&g)?, ChatTemplate::from_gguf(&g)?);
-            let (path, ctx, cache, par, moe, kvt) = (s.model.clone(), s.ctx_size, s.cache_mib.unwrap_or(usize::MAX >> 20), s.parallel, s.moe_experts, s.kv_type);
+            let (path, ctx, cache, par, moe, kvt, lora) = (s.model.clone(), s.ctx_size, s.cache_mib.unwrap_or(usize::MAX >> 20), s.parallel, s.moe_experts, s.kv_type, s.lora.clone());
             let limits = server::Limits { max_body: s.max_request_mb << 20, queue: s.queue_limit, timeout: s.req_timeout.map(std::time::Duration::from_secs), think_budget: s.reasoning_budget };
             // The engine is built on, and stays on, the server's model thread.
             let (alias, ollama) = (s.alias.clone(), server::ollama::describe(&g, &s.model));
             let app = if g.str("general.architecture") == Some("nemotron_h_moe") {
+                if lora.is_some() {
+                    return Err("--lora: not supported for nemotron_h_moe".into());
+                }
                 // ponytail: one sequence, no expert-count override; add when the engine batches.
                 if par != 1 || moe.is_some() || s.cache_mib.is_some() || s.cache_ram > 0 || kvt != Default::default() {
                     log::warn!("nemotron_h_moe: serving one sequence with the model's expert count and f16 KV (--parallel / --moe-experts / --cache-mib / --cache-ram / --kv-type ignored)");
@@ -54,7 +57,12 @@ fn run() -> Result<(), String> {
                 server::App::new(tok, tpl, alias, ollama, s.cache_ram, limits, move || eomoe::nemotron_gpu::GpuModel::new(Gguf::open(&path)?, ctx))?
             } else {
                 server::App::new(tok, tpl, alias, ollama, s.cache_ram, limits, move || {
-                    let mut m = GpuModel::with_kv(Gguf::open(&path)?, ctx, cache, par, kvt)?;
+                    let mut g = Gguf::open(&path)?;
+                    if let Some((f, scale)) = &lora {
+                        g.attach_lora(f, *scale)?;
+                        log::info!("LoRA {}: {} matrices at scale {scale}, merged as Q8_0", f.display(), g.lora.len());
+                    }
+                    let mut m = GpuModel::with_kv(g, ctx, cache, par, kvt)?;
                     m.set_n_seq(par);
                     if let Some(n) = moe {
                         m.set_n_expert_used(n)?;
