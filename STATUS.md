@@ -2816,7 +2816,25 @@ Done (gate `gpu_lora_matches_oracle` in tests/phase25_lora.rs, in the gate chain
 
 Research: docs/research/qlora.md. Short version: a QLoRA adapter is a normal LoRA adapter. Only the base was 4-bit while training; the adapter itself is 16-bit and needs no NF4 math. So eomoe already runs QLoRA adapters that come as F16/BF16/F32 LoRA GGUFs. Two gaps stop the common ones:
 
-1. **Q8_0 LoRA GGUFs are refused.** Unsloth (the usual way to QLoRA-train Qwen4 on a small GPU) saves a Q8_0 LoRA GGUF by default. `attach_lora` accepts only F16/BF16/F32, but it already dequantizes rows with `dequant_row`, which reads Q8_0. Fix: accept Q8_0. Test: a tiny Q8_0 adapter loads, next to `bad_adapters_are_refused` (no GPU). Gate: convert the Pi-LoRA PEFT file with `convert_lora_to_gguf.py --outtype q8_0`, capture llama.cpp goldens with it, and reuse the Phase 25 differential gate.
+1. **Q8_0 LoRA GGUFs are refused.** Unsloth (the usual way to QLoRA-train Qwen4 on a small GPU) saves a Q8_0 LoRA GGUF by default. `attach_lora` accepts only F16/BF16/F32, but it already dequantizes rows with `dequant_row`, which reads Q8_0. Fix: accept Q8_0. Test: a tiny Q8_0 adapter loads, next to `bad_adapters_are_refused` (no GPU). (Planned: a Q8_0 Pi-LoRA and the Phase 25 differential gate. Done instead with the Pi-Hermes adapter, see below: its effect is big enough for a plain floor gate.)
 2. **Split `attn_qkv` + `attn_gate` (and `ssm_beta` + `ssm_alpha`) adapter pairs.** llama.cpp's converter writes Qwen4 LoRAs with the split names, but the Qwen4 base GGUF has the fused `attn_qkv_gate` / `ssm_beta_alpha`. llama.cpp refuses these; eomoe can add each half's B A to its own row range of the fused matrix at load. Gate: llama.cpp on a folded copy (block-diagonal fold, like noisebridge's `merge_qkv_gate.py`) as the oracle, eomoe on the split file.
 
 Not planned: loading PEFT safetensors directly (needs name mapping, the DeltaNet V-head reorder and rsLoRA scaling; the converter already does this), unmerged runtime LoRA (no memory gain on Qwen4, whose attention is already Q8_0; worth it later for 4-bit attention bases like Qwen3.8-27B, or for hot-swap), and training (Unsloth covers it, and llama.cpp has no training oracle).
+
+Done (2026-12-18, gate `tests/phase26_qlora.rs`, in the gate chain; gates86 all green, 50 ok):
+
+- **Adapter:** `dymoo/Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA` (apache-2.0, about 103K downloads in 30 days, QLoRA + DPO). Rank 32, alpha 64, on attention (q, k, v, o), DeltaNet (`attn_qkv`, `attn_gate`, `ssm_out`) and the shared expert: 220 matrices. The publisher ships two GGUFs: `-f16.gguf` (fused `attn_qkv_gate`, which llama.cpp loads) and `-unmerged-f16.gguf` (split, which llama.cpp refuses on this base). Files in `~/.local/share/eomoe/lora/pi-hermes/`: fused-f16 (7c06997c...9ed8), split-f16 (017e35fd...3073), fused-q8_0 (99196810...7f19, made with `tools/lora_q8_0.py`).
+- **What changed in eomoe (`attach_lora` only):**
+  - Q8_0 adapter tensors are accepted (A and B may also differ in type), as llama.cpp does.
+  - A LoRA for a half that the base fuses (`attn_qkv` / `attn_gate`, `ssm_beta` / `ssm_alpha`) goes into the fused matrix: the first half's rows come first, the second half's last. Two halves fold block-diagonally (A stacked, B side by side, each half's own alpha / r folded in), so the merge code is unchanged. Halves whose rows do not add up are refused.
+- **The publisher's fused file is an independent check of the fold.** It is exactly block-diagonal with B doubled (rank 64 instead of 32 keeps alpha / r). eomoe's fold of the split file matches it: A exactly, B within 2^-23. The only differences are f16 subnormals (|b| < 2^-14), where the publisher doubled B before rounding.
+- **Oracle:** db7654f llama-server with `--lora-scaled FILE:1`. Goldens `greedy_qwen4_hermes.json` (fused F16) and `greedy_qwen4_hermes_q8.json` (Q8_0). A repeat capture matched exactly. Unlike Pi-LoRA, this adapter moves the answers a lot (step-0 logprobs by up to 3.6, and one case changes its first token), so the plain floor gate has teeth.
+
+| eomoe run | Top-1 flips | Mean logprob error (floor 0.589) |
+|---|---|---|
+| Split F16 file vs oracle on the fused file | 0/109 | 0.198 |
+| Q8_0 file vs oracle on the same Q8_0 file | 0/109 | 0.196 |
+| No adapter (control, one-off) | 2/109 | 1.876, fails |
+
+- **Tests with no GPU:** `halves_fold_into_rows_of_the_fused_matrix` (tiny GGUFs: both halves, a lone second half, halves that do not add up), plus `split_halves_fold_like_the_published_fused_file` and `q8_0_adapter_loads_within_rounding_of_f16` on the real files.
+- Also: `tools/capture_greedy_gptoss.py` turns thinking off for every `qwen4*` name; one clippy lint (`is_multiple_of`) left from the v0.9.0 fixes is fixed.

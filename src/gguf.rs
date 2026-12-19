@@ -261,27 +261,61 @@ impl Gguf {
             crate::quant::dequant_row(t.ty, ad.data(t), &mut v);
             v
         };
+        // Qwen4 bases fuse [attn_qkv | attn_gate] and [ssm_beta | ssm_alpha], but llama.cpp's
+        // converter writes LoRAs for the halves: the first half's rows come first, the second's last.
+        const FUSED: [(&str, &str, &str); 2] = [("attn_qkv_gate", "attn_qkv", "attn_gate"), ("ssm_beta_alpha", "ssm_beta", "ssm_alpha")];
+        // Per base matrix: (first row, a, b with the scale folded in, r, rows) of each part.
+        type Part = (u64, Vec<f32>, Vec<f32>, u64, u64);
+        let mut parts: HashMap<String, Vec<Part>> = HashMap::new();
         for ta in &ad.tensors {
-            let Some(base) = ta.name.strip_suffix(".lora_a") else { continue };
-            let tb = ad.tensor(&format!("{base}.lora_b")).unwrap();
-            let w = self.tensor(base).ok_or_else(|| e(format!("{base}: not in the model")))?;
+            let Some(name) = ta.name.strip_suffix(".lora_a") else { continue };
+            let tb = ad.tensor(&format!("{name}.lora_b")).unwrap();
+            let half = || {
+                FUSED.iter().find_map(|(f, h0, h1)| {
+                    let fused = |h: &str| name.strip_suffix(&format!("{h}.weight")).map(|p| format!("{p}{f}.weight"));
+                    fused(h0).map(|b| (b, false)).or_else(|| fused(h1).map(|b| (b, true)))
+                })
+            };
+            let (base, last) = if self.tensor(name).is_some() { (name.to_string(), false) } else { half().filter(|(b, _)| self.tensor(b).is_some()).ok_or_else(|| e(format!("{name}: not in the model")))? };
+            let w = self.tensor(&base).unwrap();
             if base.contains("_exps") || base.starts_with("token_embd") {
                 // token_embd: llama.cpp stores it transposed, and a tied LM head would get it half-way.
                 return Err(e(format!("{base}: LoRA on routed experts or the token embedding is not supported")));
             }
-            if w.dims[0] % 32 != 0 {
+            if !w.dims[0].is_multiple_of(32) {
                 return Err(e(format!("{base}: rows of {} are not whole Q8_0 blocks", w.dims[0])));
             }
-            if !matches!(ta.ty, GgmlType::F16 | GgmlType::F32 | GgmlType::BF16) || ta.ty != tb.ty {
-                return Err(e(format!("{base}: LoRA type {:?}/{:?}, want F16, BF16 or F32", ta.ty, tb.ty)));
+            let ok = |t: GgmlType| matches!(t, GgmlType::F16 | GgmlType::F32 | GgmlType::BF16 | GgmlType::Q8_0);
+            if !ok(ta.ty) || !ok(tb.ty) {
+                return Err(e(format!("{name}: LoRA type {:?}/{:?}, want F16, BF16, F32 or Q8_0", ta.ty, tb.ty)));
             }
             let r = ta.dims.get(1).copied().unwrap_or(0);
-            if w.dims.len() != 2 || ta.dims != [w.dims[0], r] || tb.dims != [r, w.dims[1]] {
-                return Err(e(format!("{base}: shapes a {:?} b {:?} do not fit {:?}", ta.dims, tb.dims, w.dims)));
+            let rows = tb.dims.get(1).copied().unwrap_or(0);
+            let fits = if base == name { rows == w.dims[1] } else { rows < w.dims[1] };
+            if w.dims.len() != 2 || ta.dims != [w.dims[0], r] || tb.dims != [r, rows] || !fits {
+                return Err(e(format!("{name}: shapes a {:?} b {:?} do not fit {:?}", ta.dims, tb.dims, w.dims)));
             }
             let s = if alpha != 0.0 { scale * alpha / r as f32 } else { scale };
             let b = f32s(tb).into_iter().map(|v| v * s).collect();
-            self.lora.insert(base.to_string(), Lora { a: f32s(ta), b, r: r as usize });
+            parts.entry(base).or_default().push((if last { w.dims[1] - rows } else { 0 }, f32s(ta), b, r, rows));
+        }
+        // One LoRA per base matrix: halves fold block-diagonally, A stacked, B side by side.
+        for (base, mut ps) in parts {
+            ps.sort_by_key(|p| p.0);
+            let n = self.tensor(&base).unwrap().dims[1];
+            if ps.windows(2).any(|w| w[0].0 + w[0].4 > w[1].0) || (ps.len() == 2 && ps[0].4 + ps[1].4 != n) {
+                return Err(e(format!("{base}: the halves' rows do not add up to {n}")));
+            }
+            let r: u64 = ps.iter().map(|p| p.3).sum();
+            let (mut a, mut b, mut c) = (vec![], vec![0f32; (n * r) as usize], 0);
+            for (row0, pa, pb, pr, rows) in ps {
+                a.extend(pa);
+                for i in 0..rows {
+                    b[((row0 + i) * r + c) as usize..][..pr as usize].copy_from_slice(&pb[(i * pr) as usize..][..pr as usize]);
+                }
+                c += pr;
+            }
+            self.lora.insert(base, Lora { a, b, r: r as usize });
         }
         if self.lora.is_empty() {
             return Err(e("no LoRA tensors".into()));
