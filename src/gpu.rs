@@ -379,6 +379,8 @@ enum DAttn {
 }
 
 struct DLayer {
+    /// Muse Glimmer: the attention output gate (sigmoid, per element).
+    attn_gate: Option<Mat>,
     /// Bonsai: the experts' [gate | up] and down input transforms.
     ehad: Option<(HadG, HadG)>,
     attn_norm: Ptr,
@@ -469,6 +471,8 @@ struct GemmaD {
     post_moe: Ptr,
     post_ffw: Ptr,
     out_scale: f32,
+    /// Epsilon of the post norms (Muse Glimmer: 1e-8).
+    post_eps: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -593,6 +597,9 @@ pub struct GpuModel {
     /// runs the next ubatch and copies its logits into the other (`rl_ready`).
     rl_host: std::cell::RefCell<PinnedHostSlice<f32>>,
     rl_ready: [CudaEvent; 2],
+    /// The last `meta_host` upload is done: the host may rewrite it (dense FFNs have no router
+    /// readback to order the next layer's write after it).
+    meta_ready: CudaEvent,
     /// Page-locked staging for the CPU experts' output rows.
     cpu_out: std::cell::RefCell<PinnedHostSlice<f32>>,
     s: Scratch,
@@ -980,7 +987,7 @@ impl GpuModel {
             let (gemma, router_norm) = match &l.gemma {
                 Some(g) => {
                     let n = |t: &TensorInfo| up(&[t]).map(|m| m.p);
-                    let mut d = GemmaD { post_attn: n(&g.post_attn)?, mlp_norm: 0, post_mlp: 0, post_moe: 0, post_ffw: n(&g.post_ffw)?, out_scale: f32s(&g.out_scale)[0] };
+                    let mut d = GemmaD { post_attn: n(&g.post_attn)?, mlp_norm: 0, post_mlp: 0, post_moe: 0, post_ffw: n(&g.post_ffw)?, out_scale: g.out_scale.as_ref().map_or(1.0, |t| f32s(t)[0]), post_eps: if w.hp.glimmer.is_some() { 1e-8 } else { w.hp.eps } };
                     let mut rn = 0;
                     if let Some(m) = &g.moe {
                         // rms_norm(x) / sqrt(n_embd) * ffn_gate_inp.scale, as one norm weight.
@@ -1036,6 +1043,7 @@ impl GpuModel {
                 ffn_norm: up(&[&l.ffn_norm])?.p,
                 router,
                 ffn,
+                attn_gate: l.attn_gate.as_ref().map(|t| up(&[t])).transpose()?,
             });
             if let Some(m) = &l.moe {
                 for t in [&m.gate, &m.up, &m.down] {
@@ -1190,7 +1198,7 @@ impl GpuModel {
             db: alloc(b * kk * e * F)?,
             logits: alloc(logit_rows(hp).min(b) * hp.n_vocab * F)?,
             meta: alloc(meta_bytes(span, b, kk, hp.n_expert, half))?,
-            mo: if hp.gemma.is_some() || hc { alloc(span * e * F)? } else { 0 },
+            mo: if hp.gemma.is_some() || hp.glimmer.is_some() || hc { alloc(span * e * F)? } else { 0 },
             hc_xn: hcb(b * HC * e)?,
             hc_li: hcb(b * hc_rows)?,
             hc_lo: hcb(b * out_hc.as_ref().map_or(0, |h| h[1].k))?,
@@ -1205,6 +1213,8 @@ impl GpuModel {
             dn: match &hp.qwen35 {
                 // [b rows of [qkv | z | beta | alpha] (gated attention: q|gate, gate)][b conv rows]
                 Some(q) => alloc(b * (dn_width(q).max(3 * nq) + 2 * q.nk * q.dk + q.nv * q.dk) * F)?,
+                // Muse Glimmer: the attention gate, b rows of nq.
+                None if hp.glimmer.is_some() => alloc(b * nq * F)?,
                 None => 0,
             },
         };
@@ -1280,6 +1290,7 @@ impl GpuModel {
             free: [ev()?, ev()?],
             pf_ready: ev()?,
             rl_ready: [ev()?, ev()?],
+            meta_ready: ev()?,
             rl_host: rl_host.into(),
             stream,
             k,
@@ -1969,6 +1980,13 @@ impl GpuModel {
             let sc = (e as f32).sqrt();
             xe.iter_mut().for_each(|v| *v *= sc);
         }
+        if hp.glimmer.is_some() {
+            // Muse Glimmer: an unweighted RMSNorm of the embedding.
+            for row in xe.chunks_exact_mut(e) {
+                let sc = 1.0 / (row.iter().map(|v| v * v).sum::<f32>() / e as f32 + hp.eps).sqrt();
+                row.iter_mut().for_each(|v| *v *= sc);
+            }
+        }
         let (ei, eps) = (e as i32, hp.eps);
         if let (Some(h), Some(m)) = (mtp, &self.mtp) {
             // Rows [emb | h] in s.gu (free until the FFN), each half normed in place, projected.
@@ -2015,7 +2033,7 @@ impl GpuModel {
             let kvd = nkv * hd;
             let (nhi, nkvi, hdi) = (nh as i32, nkv as i32, hd as i32);
             let (base, fr, nrot) = l.rope;
-            let scale = if l.gemma.is_some() { 1.0 } else { 1.0 / (hd as f32).sqrt() };
+            let scale = if hp.gemma.is_some() { 1.0 } else { 1.0 / (hd as f32).sqrt() };
             let kc = self.kv + (self.slot[li] * kv_arrays(hp) * self.n_ctx * self.kvt.row_bytes(kvm)) as u64;
             let vc = kc + (self.n_ctx * self.kvt.row_bytes(kvm)) as u64;
             if l.hc.is_some() {
@@ -2065,6 +2083,9 @@ impl GpuModel {
                 } else {
                     self.mm(wq, h, s.q, tc);
                 }
+                if let Some(wg) = &l.attn_gate {
+                    self.mm(wg, h, s.dn, tc);
+                }
                 self.mm(wk, h, ks, tc);
                 self.mm(wv, h, vs, tc);
                 self.bias(l.bias[0], s.q, nh * hd, tc);
@@ -2087,8 +2108,14 @@ impl GpuModel {
                   let (q, attn, ks, vs) = (at(s.q, r0, nh * hd), at(s.attn, r0, nh * hd), at(ks, r0, kvd), at(vs, r0, kvd));
                   let (pos0, tn, ti) = (pos as i32, tc as u32, tc as i32);
                   let (qn, kn, ms) = (l.q_norm, l.k_norm, self.rope_mscale);
-                  launch!(self, self.k.qk_norm_rope, (tn * nh as u32, 1, 1), hd as u32, [q, qn, nhi, hdi, pos0, eps, base, fr, ms, nrot]);
-                  launch!(self, self.k.qk_norm_rope, (tn * nkv as u32, 1, 1), hd as u32, [ks, kn, nkvi, hdi, pos0, eps, base, fr, ms, nrot]);
+                  // Muse Glimmer ropes NORM style (interleaved pairs): norm here, rope after.
+                  let qk_rot = if hp.glimmer.is_some() { 0 } else { nrot };
+                  launch!(self, self.k.qk_norm_rope, (tn * nh as u32, 1, 1), hd as u32, [q, qn, nhi, hdi, pos0, eps, base, fr, ms, qk_rot]);
+                  launch!(self, self.k.qk_norm_rope, (tn * nkv as u32, 1, 1), hd as u32, [ks, kn, nkvi, hdi, pos0, eps, base, fr, ms, qk_rot]);
+                  if qk_rot != nrot {
+                      launch!(self, self.k.rope_norm, (tn * nh as u32, 1, 1), (nrot / 2) as u32, [q, hdi, q, hdi, nhi, pos0, base, nrot]);
+                      launch!(self, self.k.rope_norm, (tn * nkv as u32, 1, 1), (nrot / 2) as u32, [ks, hdi, ks, hdi, nkvi, pos0, base, nrot]);
+                  }
                   if l.v_norm != 0 {
                       let (vn, z, zr) = (l.v_norm, 0u64, 0i32);
                       launch!(self, self.k.qk_norm_rope, (tn * nkv as u32, 1, 1), hd as u32, [vs, vn, nkvi, hdi, pos0, eps, base, z, ms, zr]);
@@ -2187,8 +2214,8 @@ impl GpuModel {
                     launch!(self, *f, (nh as u32, tn, 1), 32 * 8, [q, kc, vc, pt, attn, nhi, nkvi, hdi, pos0, scale, sinks, win]);
                   }
                 }
-                if gated {
-                    let (attn, n) = (s.attn, (tc * nh * hd) as i32);
+                if gated || l.attn_gate.is_some() {
+                    let (attn, n, gate) = (s.attn, (tc * nh * hd) as i32, if gated { gate } else { s.dn });
                     launch!(self, self.k.mul_sigmoid, ((tc * nh * hd).div_ceil(256) as u32, 1, 1), 256, [attn, gate, n]);
                 }
                 s.attn
@@ -2198,8 +2225,8 @@ impl GpuModel {
                 self.mm(&l.wo, wo_in, o, tc);
                 self.bias(l.bias[3], o, e, tc);
                 if let Some(g) = &l.gemma {
-                    let wn = g.post_attn;
-                    launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [o, o, wn, ei, eps]);
+                    let (wn, pe) = (g.post_attn, g.post_eps);
+                    launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [o, o, wn, ei, pe]);
                 }
                 let n = (tc * e) as i32;
                 let wn = l.ffn_norm;
@@ -2381,7 +2408,7 @@ impl GpuModel {
             };
             // Routing for every pass, one async copy per layer: a pass is up to `b * kk` gathered
             // rows of one wave, from the whole span (so each expert sees all its span tokens).
-            // The pinned buffer is free: the router dtoh above waited for the previous layer's copy.
+            // The pinned buffer is reused once the previous layer's copy is done (`meta_ready`).
             let mut passes = vec![]; // (wave, rows, offset of this pass's routing, rows per expert, the one expert's weights, first row's token)
             let mut blob: Vec<u8> = vec![];
             for (wi, wave) in waves.iter().enumerate() {
@@ -2418,9 +2445,11 @@ impl GpuModel {
                 }
             }
             {
+                self.meta_ready.synchronize().expect("sync");
                 let m = self.meta_host.as_mut_slice().expect("pinned");
                 m[..blob.len()].copy_from_slice(&blob);
                 unsafe { result::memcpy_htod_async(s.meta, &m[..blob.len()], self.stream.cu_stream()) }.expect("htod async");
+                self.meta_ready.record(&self.stream).expect("record");
             }
             let wl = &self.w.layers[li];
             let wm = wl.moe.as_ref().unwrap();
@@ -2539,7 +2568,8 @@ impl GpuModel {
                     launch!(self, self.k.add_scale, gr, 256, [x, ml, sc, n]);
                 } else {
                     // Dense: x = (x + post_ffw(mlp)) * layer_output_scale
-                    launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [mo, mo, pf, ei, eps]);
+                    let pe = g.post_eps;
+                    launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [mo, mo, pf, ei, pe]);
                     launch!(self, self.k.add_scale, gr, 256, [x, mo, sc, n]);
                 }
             }
@@ -2589,7 +2619,10 @@ impl GpuModel {
             self.mm(&self.output, h, s.logits, nr);
             out.extend(self.dtoh(s.logits, nr * nv));
         }
-        if let Some(c) = hp.gemma.as_ref().map(|g| g.softcap).filter(|&c| c > 0.0) {
+        if let Some([ls, _]) = hp.glimmer {
+            out.iter_mut().for_each(|l| *l *= ls);
+        }
+        if let Some(c) = hp.gemma.as_ref().map(|g| g.softcap).or(hp.glimmer.map(|g| g[1])).filter(|&c| c > 0.0) {
             out.iter_mut().for_each(|l| *l = c * (*l / c).tanh());
         }
         if mtp.is_none() && self.mtp.is_some() {

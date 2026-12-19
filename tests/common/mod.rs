@@ -404,3 +404,8 @@ pub enum Kv {
 /// |dlogprob| 0.1312, worst 9.31 (the flip).
 pub const NANO_TIE: f32 = 0.1;
 pub const NANO_FLOOR_MEAN: f64 = 0.1312;
+
+/// Muse Glimmer 1.5 30B: llama.cpp `-fa off` vs the golden, 0/160 flips, top-5 differs on 29
+/// steps, mean |dlogprob| 0.0861, worst 1.77 (tools/measure_backend_floor.py).
+pub const GLIMMER_TIE: f32 = 0.1;
+pub const GLIMMER_FLOOR_MEAN: f64 = 0.0861;

@@ -2,6 +2,8 @@
 //! prompt's `<|start|>assistant`, each `HEADER<|message|>BODY<|end|><|start|>assistant`. The
 //! analysis channel is reasoning, final and commentary are content, and a `to=functions.NAME`
 //! recipient makes the body a tool call's JSON arguments (ended by `<|call|>`, an EOG token).
+//! Muse Glimmer writes the same shape with recipients for channels: `to=self` reasoning, `to=user`
+//! the answer, each message ended by `<|eom|>`.
 
 use crate::toolcall::ToolCall;
 
@@ -21,7 +23,7 @@ pub struct Harmony {
     tools: bool,
 }
 
-const END: &str = "<|end|>";
+const ENDS: [&str; 2] = ["<|end|>", "<|eom|>"];
 
 impl Harmony {
     pub fn new(tools: bool) -> Self {
@@ -41,10 +43,10 @@ impl Harmony {
                 }
                 Some(Kind::Call(_)) => break,
                 Some(k) => {
-                    let (end, cut) = match self.held.find(END) {
+                    let (end, cut) = match ENDS.iter().filter_map(|e| self.held.find(e)).min() {
                         Some(p) => (true, p),
-                        // Hold back a suffix that could still grow into <|end|>.
-                        None => (false, self.held.len() - (1..END.len()).filter(|&n| self.held.ends_with(&END[..n])).max().unwrap_or(0)),
+                        // Hold back a suffix that could still grow into an end marker.
+                        None => (false, self.held.len() - ENDS.iter().flat_map(|e| (1..e.len()).filter(|&n| self.held.ends_with(&e[..n]))).max().unwrap_or(0)),
                     };
                     match k {
                         Kind::Reasoning => r.push_str(&self.held[..cut]),
@@ -55,7 +57,7 @@ impl Harmony {
                     if !end {
                         break;
                     }
-                    self.held.drain(..END.len());
+                    self.held.drain(..7); // both end markers are 7 bytes
                     self.kind = None;
                 }
             }
@@ -78,8 +80,11 @@ impl Harmony {
     fn header(&self, h: &str) -> Kind {
         let word = |s: &str| s.split(|c: char| c.is_whitespace() || c == '<').next().unwrap_or("").to_owned();
         if let Some(p) = h.find("to=") {
-            return match word(&h[p + 3..]).strip_prefix("functions.") {
-                Some(name) if self.tools => Kind::Call(name.to_owned()),
+            let to = word(&h[p + 3..]);
+            return match (to.as_str(), to.strip_prefix("functions.")) {
+                ("self", _) => Kind::Reasoning,
+                ("user", _) => Kind::Content,
+                (_, Some(name)) if self.tools => Kind::Call(name.to_owned()),
                 _ => Kind::Drop,
             };
         }
@@ -113,6 +118,13 @@ mod tests {
         // gpt-oss-20b's greedy answer (tests/phase13_gptoss.rs cpu_reference_answers).
         let out = "<|channel|>analysis<|message|>The answer is \"Paris\". Just output that.<|end|><|start|>assistant<|channel|>final<|message|>Paris";
         assert_eq!(run(out, false), ("The answer is \"Paris\". Just output that.".into(), "Paris".into(), vec![]));
+    }
+
+    #[test]
+    fn glimmer_self_is_reasoning_user_is_content() {
+        // Muse Glimmer 1.5's greedy answer (tests/golden/greedy_glimmer.json case 0, shortened).
+        let out = " to=self<|message|>What is capital of France? Paris.<|eom|><|start|>assistant to=user<|message|>The capital of France is Paris.";
+        assert_eq!(run(out, false), ("What is capital of France? Paris.".into(), "The capital of France is Paris.".into(), vec![]));
     }
 
     #[test]

@@ -2876,3 +2876,19 @@ Research: docs/research/hf-top-models.md (news-digest follow-up: Cascade-3 is a 
   - VRAM at ctx 4096: 6937 MiB (dense weights, two staging halves, 15 hot experts per MoE layer of their own plus 12 in the idle staging halves).
   - Decode first ran at 10 to 16 tok/s: the CPU experts took the generic path (dequantize the row, f32 dot). New AVX2 int8 dots for Q5_0 and Q8_0 (`dots_q8`, unit-tested against the dequantized sums) took it to 34.6.
   - Bench (tools/bench.py, 2 loads x 3 runs, ctx 8192, ~5K-token prompt): eomoe `--parallel 1` **822 / 34.6** tok/s; llama.cpp `-ot exps=CPU` 217 / 23.9; `-ncmoe 44` 265 / 28.5 (best; `-ncmoe 40`, `42` and `16` run out of VRAM). Prefill 3.1x, decode +21%.
+
+## Phase 29: Muse Glimmer 1.5 30B (2026-12-19)
+
+Research: docs/research/hf-top-models.md (news-digest follow-up).
+
+- **Model:** the official `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (sha256 ded20b3b...deb91, matches the HF LFS oid), arch `muse-glimmer`. Dense, 52 layers, n_embd 6656, 32 heads / 2 KV heads (head 128), SwiGLU FFN 19968, vocab 202048. Three sliding-window layers (window 2048, NORM interleaved rope, base 500000) then one global NoPE layer. A sigmoid gate on the attention output (`attn_gate`), sandwich norms (post norms eps 1e-8), an unweighted RMSNorm of the embedding, logits times `logit_scale` then softcapped at 20. Tokenizer pre `inkling2` (GPT-4o regex, no BOS).
+- **Plan:** load it as a one-expert MoE on the Gemma 4 sandwich-norm path (no `layer_output_scale`); the attention gate is one more projection into the DeltaNet scratch, applied with `mul_sigmoid`; NORM rope as its own kernel after the q/k norms; `<|eot|>` as an end-of-generation token; chat output through the Harmony splitter (`to=self` is reasoning, `to=user` the answer, each ended by `<|eom|>`).
+- **Gate:** `tests/phase29_glimmer.rs`, llama.cpp greedy oracle (GPU, dense FFNs on the CPU, `tools/capture_greedy_gptoss.py URL glimmer`, reasoning_effort low), 5 cases / 160 steps. Floor (llama.cpp `-fa off`): 0/160 flips, top-5 differs on 29 steps, mean 0.0861, worst 1.77 (`GLIMMER_FLOOR_MEAN`).
+- **Done (2026-12-19):**
+  - gates90 green (56 ok lines, phase29 added to gates.sh); clippy clean.
+  - Gate result: GPU prefill 0/160 flips, mean 0.0806; GPU decode 0/160, mean 0.0806 (both under 0.0861).
+  - Bug found in the serve smoke test, older than this phase: on dense (one-expert) models a prompt that reused a cached prefix and then prefilled 9 to 15 new tokens picked the wrong token (logits off by 12+). Cause: dense FFNs skip the router readback, which was the only thing ordering the host's rewrite of the pinned routing buffer (`meta_host`) after the GPU's copy of it, so the `_ids_t8` expert kernels could read the next layer's weight pointers. Spans of 8 or fewer rows sync elsewhere (hybrid readback) and 16 or more pass the pointer by value, which is why only 9 to 15 showed it. Fix: a `meta_ready` event; the host waits on it before rewriting. Gemma 4 31B and Qwen3.8-27B (dense) take the same path. Regression test `prefix_reuse_matches_fresh` (red before, green after).
+  - VRAM at ctx 8192 `--parallel 1`: 6814 MiB (dense weights 3104 MiB, FFN cache 3208 MiB); the rest of the FFNs (11.1 GiB) are pinned in RAM.
+  - Bench (tools/bench.py, 2 loads x 3 runs, ctx 8192, 4876-token prompt): eomoe `--parallel 1` **418 / 11.4** tok/s (451 / 10.8 before the `meta_ready` fix); llama.cpp `-ot ffn=CPU -np 1` 269 / 2.6; `-ot blk.(0-39).ffn=CPU` 318 / 3.3 (best). Prefill +31%, decode 3.5x.
+  - Known gap: Glimmer's tool calls (`<atem:function_calls>`) are not parsed yet; they come back as content.
+  - Next: double-buffer `meta_host` so the host can run a layer ahead again (wins back the ~7% dense prefill the fix cost).

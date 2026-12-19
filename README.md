@@ -4,11 +4,11 @@
 
 # eomoe - everyman's own MoE: big open models on one 8 GB GPU
 
-A single-binary Rust server that runs mixture-of-experts and hybrid models (Q4_K_M / Q4_0 / MXFP4 / NVFP4 / IQ2_XXS / IQ2_S / IQ2_M / ternary Q2_0 GGUF) on one 8 GB GPU: Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, Qwen3-Coder-Next, gpt-oss-20b, GLM-4.7-Flash, gemma-4-26B-A4B, Gemma 4 31B, Qwen3.8-27B, Qwen3.8-Flash-Next (125B-A6B), Ling-3.0-flash (124B-A5.1B), Ternary-Bonsai-2.5-27B, Nemotron 3.5 Bolt (74B-A9B), Nemotron 3 Nano (30B-A3B) and Recursive Flint 1.1 (40B-A2.5B). It speaks the same HTTP APIs as llama-server, so Claude Code, Codex and OpenAI clients work unchanged.
+A single-binary Rust server that runs mixture-of-experts and hybrid models (Q4_K_M / Q4_0 / MXFP4 / NVFP4 / IQ2_XXS / IQ2_S / IQ2_M / ternary Q2_0 GGUF) on one 8 GB GPU: Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, Qwen3-Coder-Next, gpt-oss-20b, GLM-4.7-Flash, gemma-4-26B-A4B, Gemma 4 31B, Qwen3.8-27B, Qwen3.8-Flash-Next (125B-A6B), Ling-3.0-flash (124B-A5.1B), Ternary-Bonsai-2.5-27B, Nemotron 3.5 Bolt (74B-A9B), Nemotron 3 Nano (30B-A3B), Muse Glimmer 1.5 (30B dense) and Recursive Flint 1.1 (40B-A2.5B). It speaks the same HTTP APIs as llama-server, so Claude Code, Codex and OpenAI clients work unchanged.
 
 NVIDIA GPUs only (CUDA, sm_80 and newer; sm_75 / RTX 20xx is experimental, slower, and not yet tested on a real card); there is no AMD, Vulkan or ROCm backend. Hardware, coding ability and long-session questions: [docs/faq.md](docs/faq.md).
 
-Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 27 of the 30 numbers, ties two and trails on one (decode on dense Qwen3.8):
+Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 29 of the 32 numbers, ties two and trails on one (decode on dense Qwen3.8):
 
 | Model | eomoe | Best tuned llama.cpp | RustingStrata v1.4.2 |
 |---|---|---|---|
@@ -27,6 +27,7 @@ Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones i
 | Qwen3.8-27B (dense, MTP drafts on both) | **371** / 7.0 | 306 / **7.3** | not tested |
 | gemma-4-26B-A4B (Q4_0, dense MLP + 128 experts) | **1416 / 55.7** | 537 / 36.9 | not tested |
 | Gemma 4 31B (dense, Q4_K_M, `--parallel 1 --ctx-size 4096`) | **328** / 2.3 | 239 / 2.3 (tie) | not tested |
+| Muse Glimmer 1.5 (30B dense, official Q4_K, `--parallel 1`) | **418 / 11.4** | 318 / 3.3 | not tested |
 
 Models without an MTP head draft from the conversation itself (prompt lookup, as llama.cpp's n-gram drafts): when the last eight tokens appeared earlier, the tokens after them are verified in one step (seven at first, fewer after a miss). Code rewrites decode 2x faster (Coder-30B 45 → 90 tok/s, 95% of drafts kept), with the same output as plain decoding up to batched-numerics near-ties (gated: top-5 logprobs within 0.01); prose rarely drafts, so it runs at plain speed. Drafting runs while one reply is being written; with several at once each decodes plainly.
 

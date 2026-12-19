@@ -91,13 +91,14 @@ impl Tokenizer {
             ("gpt2", "qwen2") => (&[QWEN2_PRE][..], false),
             ("gpt2", "qwen35") => (&[QWEN35_PRE][..], false),
             ("gpt2", "qwen4") => (&[QWEN35_PRE][..], true),
-            ("gpt2", "gpt-4o") => (&[GPT4O_PRE][..], false),
+            ("gpt2", "gpt-4o" | "llama4") => (&[GPT4O_PRE][..], false),
+            ("gpt2", "inkling2") => (&[GPT4O_PRE][..], true),
             ("gpt2", "glm4") => (&[GLM4_PRE][..], true),
             ("gpt2", "tekken" | "pixtral") => (&[TEKKEN_PRE][..], true),
             ("gpt2", "bailingmoe" | "bailingmoe2") => (&[BAILING_PRE][..], false),
             ("gpt2", "flint") => (&FLINT_PRE[..], false),
             ("gemma4", _) => (&[GEMMA4_PRE][..], false),
-            _ => return Err(format!("unsupported tokenizer {model}/{pre} (gpt2 with qwen2, qwen35, qwen4, gpt-4o, glm4, tekken, bailingmoe2 or flint; gemma4)")),
+            _ => return Err(format!("unsupported tokenizer {model}/{pre} (gpt2 with qwen2, qwen35, qwen4, gpt-4o, llama4, inkling2, glm4, tekken, bailingmoe2 or flint; gemma4)")),
         };
         let strs = |k: &str| -> Result<Vec<String>, String> {
             g.arr(k)
@@ -134,7 +135,8 @@ impl Tokenizer {
         let byte_enc = bytes_to_unicode();
         let byte_dec = byte_enc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         let eos = g.u64("tokenizer.ggml.eos_token_id").ok_or("missing eos_token_id")? as u32;
-        let add_bos = model == "gemma4" || g.bool("tokenizer.ggml.add_bos_token") == Some(true);
+        // inkling2 (Muse Glimmer): llama.cpp nulls the BOS token whatever the metadata says.
+        let add_bos = model == "gemma4" || (pre != "inkling2" && g.bool("tokenizer.ggml.add_bos_token") == Some(true));
         let bos = if add_bos { Some(g.u64("tokenizer.ggml.bos_token_id").ok_or("missing bos_token_id")? as u32) } else { None };
 
         Ok(Self {

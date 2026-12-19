@@ -121,6 +121,9 @@ pub struct Hparams {
     pub sigmoid: Option<f32>,
     /// qwen4exp: QSA, the indexer that picks each query's visible KV blocks past the dense limit.
     pub qsa: Option<Qsa>,
+    /// Muse Glimmer: [logit_scale, softcap]. Also marks its RMSNorm of the embedding, NORM
+    /// (interleaved) rope and 1e-8 post norms (llama.cpp src/models/muse-glimmer.cpp).
+    pub glimmer: Option<[f32; 2]>,
 }
 
 /// qwen4exp's QSA (docs/research/qwen4-arch.md 1.9): `heads` indexer query heads of `dim`, one
@@ -302,6 +305,8 @@ pub struct Layer {
     pub gemma: Option<GemmaLayer>,
     /// bailingmoe3: SwiGLU clamp of the routed experts, of the shared expert / dense FFN (0: none).
     pub clamp: [f32; 2],
+    /// Muse Glimmer: attention output gate, sigmoid(attn_gate @ attn_norm(x)) per element.
+    pub attn_gate: Option<TensorInfo>,
 }
 
 /// gemma4's extra per-layer tensors. Dense gemma4 (31B): the GELU MLP is a one-expert MoE on
@@ -309,7 +314,8 @@ pub struct Layer {
 pub struct GemmaLayer {
     pub post_attn: TensorInfo,
     pub post_ffw: TensorInfo,
-    pub out_scale: TensorInfo,
+    /// None (Muse Glimmer): 1.
+    pub out_scale: Option<TensorInfo>,
     pub moe: Option<GemmaMoe>,
 }
 
@@ -369,11 +375,12 @@ pub struct Mtp {
 impl Weights {
     pub fn load(g: Gguf) -> Result<Self, String> {
         let arch = g.str("general.architecture").unwrap_or("").to_string();
-        if !["qwen3moe", "gpt-oss", "deepseek2", "qwen35moe", "qwen3next", "qwen35", "qwen4exp", "gemma4", "flint", "bailingmoe3"].contains(&arch.as_str()) {
+        if !["qwen3moe", "gpt-oss", "deepseek2", "qwen35moe", "qwen3next", "qwen35", "qwen4exp", "gemma4", "flint", "bailingmoe3", "muse-glimmer"].contains(&arch.as_str()) {
             return Err(format!("unsupported architecture {arch:?}"));
         }
         let oai = arch == "gpt-oss";
         let flint = arch == "flint";
+        let glim = arch == "muse-glimmer";
         let ling = arch == "bailingmoe3";
         if ling && (g.u64("bailingmoe3.expert_gating_func").is_some_and(|v| v != 2) || g.arr("bailingmoe3.rope.dimension_sections").is_some()) {
             return Err("bailingmoe3: only sigmoid gating, text-only (no mrope) files are supported".into());
@@ -424,7 +431,7 @@ impl Weights {
         // CPU hybrid path carry the FFNs that do not fit in VRAM.
         // Dense gemma4 (31B) likewise: no expert_count.
         let is_gemma = arch == "gemma4";
-        let dense = arch == "qwen35" || (is_gemma && g.u64("gemma4.expert_count").is_none());
+        let dense = arch == "qwen35" || glim || (is_gemma && g.u64("gemma4.expert_count").is_none());
         // The trailing MTP (nextn) blocks are not part of the forward pass.
         let n_layer = u("block_count")? - u("nextn_predict_layers").unwrap_or(0);
         let recurrent: Vec<bool> = match g.arr(&format!("{arch}.attention.recurrent_layers")) {
@@ -473,6 +480,15 @@ impl Weights {
                 return Err("flint: only sigmoid gating with normalised weights and no selection bias is supported".into());
             }
             (swa, Some(g.f64("flint.expert_weights_scale").unwrap_or(1.0) as f32))
+        } else if glim {
+            // Every 4th layer global (NoPE), the rest sliding with rope (llama.cpp load_swa_pattern(4)).
+            let p = g.arr("muse-glimmer.attention.sliding_window_pattern")
+                .map(|a| a.iter().map(|v| matches!(v, crate::gguf::Value::Bool(true))).collect::<Vec<_>>())
+                .unwrap_or_else(|| (0..n_layer).map(|i| (i + 1) % 4 != 0).collect());
+            if p.len() < n_layer {
+                return Err("muse-glimmer: sliding_window_pattern shorter than block_count".into());
+            }
+            (Some(p), None)
         } else {
             (None, None)
         };
@@ -488,10 +504,11 @@ impl Weights {
             n_expert_used: if dense { 1 } else { u("expert_used_count")? },
             n_ff_exp: u(if dense { "feed_forward_length" } else { "expert_feed_forward_length" })?,
             eps: g.f64(&format!("{arch}.attention.layer_norm_rms_epsilon")).ok_or("missing rms eps")? as f32,
-            rope_base: g.f64(&format!("{arch}.rope.freq_base")).unwrap_or(10000.0) as f32,
+            // Muse Glimmer ropes only its sliding layers, at their base.
+            rope_base: g.f64(&format!("{arch}.rope.freq_base_swa")).filter(|_| glim).or_else(|| g.f64(&format!("{arch}.rope.freq_base"))).unwrap_or(10000.0) as f32,
             n_vocab: output.dims[1] as usize,
             oai,
-            swa: if oai || flint { u("attention.sliding_window")? } else { 0 },
+            swa: if oai || flint || glim { u("attention.sliding_window")? } else { 0 },
             rope_yarn: if oai { Some(crate::gptoss::yarn(&g)?) } else { None },
             glm,
             qwen35,
@@ -499,6 +516,11 @@ impl Weights {
             pattern,
             sigmoid,
             qsa: if qwen4 { Some(Qsa::read(&g)?) } else { None },
+            glimmer: if glim {
+                Some([g.f64("muse-glimmer.logit_scale").ok_or("missing muse-glimmer.logit_scale")? as f32, g.f64("muse-glimmer.final_logit_softcapping").unwrap_or(0.0) as f32])
+            } else {
+                None
+            },
         };
         // Layer i; i = n_layer is qwen35's MTP block: full attention and a dense FFN.
         let layer = |i: usize| -> Result<Layer, String> {
@@ -580,11 +602,11 @@ impl Weights {
                         })
                     },
                     dense: if i < n_dense || mtp { Some([b("ffn_gate")?, b("ffn_up")?, b("ffn_down")?]) } else { None },
-                    gemma: if is_gemma {
+                    gemma: if is_gemma || glim {
                         Some(GemmaLayer {
                             post_attn: b("post_attention_norm")?,
                             post_ffw: b("post_ffw_norm")?,
-                            out_scale: b("layer_output_scale")?,
+                            out_scale: if glim { None } else { Some(b("layer_output_scale")?) },
                             moe: if dense {
                                 None
                             } else {
@@ -601,6 +623,7 @@ impl Weights {
                         None
                     },
                     clamp: [clamp("swiglu_clamp_exp"), clamp("swiglu_clamp_shexp")],
+                    attn_gate: if glim { Some(b("attn_gate")?) } else { None },
                 })
         };
         let layers = (0..hp.n_layer).map(layer).collect::<Result<Vec<_>, String>>()?;

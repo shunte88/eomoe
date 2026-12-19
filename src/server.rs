@@ -39,7 +39,7 @@ pub struct App {
     n_seq: usize,
     /// Requests accepted and not yet finished.
     busy: Arc<AtomicUsize>,
-    /// gpt-oss: chat output is Harmony (crate::harmony).
+    /// gpt-oss, Muse Glimmer: chat output is Harmony (crate::harmony).
     harmony: bool,
     /// GLM / Qwen3.6: `<think>` reasoning; the tokens that open and close it.
     think: Option<(u32, u32)>,
@@ -106,8 +106,8 @@ impl App {
     ) -> Result<Arc<Self>, String> {
         // llama.cpp's EOG set: for the Qwen vocab EOS/EOT plus the FIM end tokens; for gpt-oss
         // <|return|> and <|call|> (never <|end|>, which ends every Harmony message); for GLM
-        // <|user|> and <|observation|> (the next turn's role); for gemma4 <turn|> and <|tool_response>.
-        let mut eog: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<|return|>", "<|call|>", "<|user|>", "<|observation|>", "<turn|>", "<|tool_response>"].iter().filter_map(|t| tok.token_id(t)).collect();
+        // <|user|> and <|observation|> (the next turn's role); for gemma4 <turn|> and <|tool_response>; for Muse Glimmer <|eot|>.
+        let mut eog: Vec<u32> = ["<|im_end|>", "<|eot|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<|return|>", "<|call|>", "<|user|>", "<|observation|>", "<turn|>", "<|tool_response>"].iter().filter_map(|t| tok.token_id(t)).collect();
         eog.push(tok.eos);
         let (jobs, rx) = mpsc::channel::<Request>();
         let (ready_tx, ready) = mpsc::channel();
@@ -145,7 +145,7 @@ impl App {
             })
             .map_err(|e| e.to_string())?;
         let (n_ctx, n_seq) = ready.recv().map_err(|_| "model thread died while loading".to_string())??;
-        let harmony = tok.token_id("<|channel|>").is_some();
+        let harmony = tok.token_id("<|channel|>").is_some() || tok.token_id("<|eom|>").is_some(); // gpt-oss, Muse Glimmer
         // gemma4's thought channel `<|channel>thought…<channel|>` takes the same budget as `<think>`.
         let think = tok.token_id("<think>").zip(tok.token_id("</think>")).or_else(|| tok.token_id("<|channel>").zip(tok.token_id("<channel|>")));
         let dialect = if tok.token_id("<arg_key>").is_some() {
