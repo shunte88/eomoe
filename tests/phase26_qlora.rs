@@ -78,7 +78,7 @@ fn gpu_qlora_matches_oracle() {
 }
 
 /// Halves land in their own rows of the fused matrix, block-diagonally, on tiny GGUFs: both
-/// halves, only the second, and halves whose rows do not add up (refused).
+/// halves, only the second, and halves cut at the wrong row (refused, even alone).
 #[test]
 fn halves_fold_into_rows_of_the_fused_matrix() {
     let dir = std::env::temp_dir().join(format!("eomoe-qlora-{}", std::process::id()));
@@ -103,6 +103,12 @@ fn halves_fold_into_rows_of_the_fused_matrix() {
     assert_eq!(fold("alpha.gguf", &alpha).unwrap(), (1, two.clone(), vec![0.0, 0.0, 3.0, 4.0]));
     let long: (&str, &[u64], &[f32]) = ("blk.0.ssm_beta.weight.lora_b", &[1, 3], &[1.0, 2.0, 3.0]);
     let got = fold("long.gguf", &[beta[0], long, alpha[0], alpha[1]]);
-    assert!(got.as_ref().is_err_and(|e| e.contains("do not add up")), "{got:?}");
+    assert!(got.as_ref().is_err_and(|e| e.contains("do not fit")), "{got:?}");
+    let short: (&str, &[u64], &[f32]) = ("blk.0.ssm_alpha.weight.lora_b", &[1, 1], &[3.0]);
+    let got = fold("cut.gguf", &[beta[0], long, alpha[0], short]);
+    assert!(got.as_ref().is_err_and(|e| e.contains("do not fit")), "wrong cut: {got:?}");
+    let alpha3: (&str, &[u64], &[f32]) = ("blk.0.ssm_alpha.weight.lora_b", &[1, 3], &[3.0, 4.0, 5.0]);
+    let got = fold("lone.gguf", &[alpha[0], alpha3]);
+    assert!(got.as_ref().is_err_and(|e| e.contains("do not fit")), "lone half: {got:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

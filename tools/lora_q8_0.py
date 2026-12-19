@@ -1,6 +1,7 @@
 # Requantize an F16 LoRA adapter GGUF to Q8_0, the form Unsloth saves by default (ggml
 # quantize_row_q8_0_ref: d = amax/127 as f16, q = roundf(x / d)). Pure Python, no numpy.
 # Usage: python3 -I tools/lora_q8_0.py in-f16.gguf out-q8_0.gguf
+# ponytail: F16 tensors and str/u32/f32/u64 keys only (what llama.cpp's converter writes); add types if an input asserts.
 import struct, sys, math
 def rd(f, fmt): return struct.unpack("<"+fmt, f.read(struct.calcsize("<"+fmt)))
 def s(f): n, = rd(f,"Q"); return f.read(n).decode()

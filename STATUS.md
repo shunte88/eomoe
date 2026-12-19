@@ -2826,7 +2826,7 @@ Done (2026-12-18, gate `tests/phase26_qlora.rs`, in the gate chain; gates86 all 
 - **Adapter:** `dymoo/Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA` (apache-2.0, about 103K downloads in 30 days, QLoRA + DPO). Rank 32, alpha 64, on attention (q, k, v, o), DeltaNet (`attn_qkv`, `attn_gate`, `ssm_out`) and the shared expert: 220 matrices. The publisher ships two GGUFs: `-f16.gguf` (fused `attn_qkv_gate`, which llama.cpp loads) and `-unmerged-f16.gguf` (split, which llama.cpp refuses on this base). Files in `~/.local/share/eomoe/lora/pi-hermes/`: fused-f16 (7c06997c...9ed8), split-f16 (017e35fd...3073), fused-q8_0 (99196810...7f19, made with `tools/lora_q8_0.py`).
 - **What changed in eomoe (`attach_lora` only):**
   - Q8_0 adapter tensors are accepted (A and B may also differ in type), as llama.cpp does.
-  - A LoRA for a half that the base fuses (`attn_qkv` / `attn_gate`, `ssm_beta` / `ssm_alpha`) goes into the fused matrix: the first half's rows come first, the second half's last. Two halves fold block-diagonally (A stacked, B side by side, each half's own alpha / r folded in), so the merge code is unchanged. Halves whose rows do not add up are refused.
+  - A LoRA for a half that the base fuses (`attn_qkv` / `attn_gate`, `ssm_beta` / `ssm_alpha`) goes into the fused matrix: the first half's rows come first, the second half's last. Two halves fold block-diagonally (A stacked, B side by side, each half's own alpha / r folded in), so the merge code is unchanged. A half must have exactly its rows (z is `ssm.inner_size` wide, beta and alpha are equal halves), alone or in a pair, or it is refused (v0.9.1 review fix).
 - **The publisher's fused file is an independent check of the fold.** It is exactly block-diagonal with B doubled (rank 64 instead of 32 keeps alpha / r). eomoe's fold of the split file matches it: A exactly, B within 2^-23. The only differences are f16 subnormals (|b| < 2^-14), where the publisher doubled B before rounding.
 - **Oracle:** db7654f llama-server with `--lora-scaled FILE:1`. Goldens `greedy_qwen4_hermes.json` (fused F16) and `greedy_qwen4_hermes_q8.json` (Q8_0). A repeat capture matched exactly. Unlike Pi-LoRA, this adapter moves the answers a lot (step-0 logprobs by up to 3.6, and one case changes its first token), so the plain floor gate has teeth.
 
@@ -2836,5 +2836,13 @@ Done (2026-12-18, gate `tests/phase26_qlora.rs`, in the gate chain; gates86 all 
 | Q8_0 file vs oracle on the same Q8_0 file | 0/109 | 0.196 |
 | No adapter (control, one-off) | 2/109 | 1.876, fails |
 
-- **Tests with no GPU:** `halves_fold_into_rows_of_the_fused_matrix` (tiny GGUFs: both halves, a lone second half, halves that do not add up), plus `split_halves_fold_like_the_published_fused_file` and `q8_0_adapter_loads_within_rounding_of_f16` on the real files.
+- **Tests with no GPU:** `halves_fold_into_rows_of_the_fused_matrix` (tiny GGUFs: both halves, a lone second half, halves cut at the wrong row, a lone half of the wrong size), plus `split_halves_fold_like_the_published_fused_file` and `q8_0_adapter_loads_within_rounding_of_f16` on the real files.
 - Also: `tools/capture_greedy_gptoss.py` turns thinking off for every `qwen4*` name; one clippy lint (`is_multiple_of`) left from the v0.9.0 fixes is fixed.
+
+## v0.9.1: QLoRA adapters (2026-12-19)
+
+- Contents since v0.9.0: Phase 26 QLoRA adapters (c09b651) and the review fix below. Patch bump: `--lora` gains file kinds, no new flag.
+- Review (standards + spec, since v0.9.0): one bug. A half adapter was only checked to fit inside the fused matrix, so a lone `ssm_alpha` LoRA with 3 rows of 4 was accepted and wrote over beta's row. Now each half must have exactly its rows (z is `ssm.inner_size` wide, beta and alpha are equal halves), and a fused LoRA next to its halves is refused. Red then green in `halves_fold_into_rows_of_the_fused_matrix`; the GPU gate still passes. Also a `ponytail:` note on `tools/lora_q8_0.py` (F16 input only). Left as is: the tiny-GGUF test helper is not shared with phase25 yet (`write_gguf` writes F32 only, so a no-GPU Q8_0 test needs a Q8_0 writer first).
+- Gates: gates87 49 of 50 green, then stopped by low system memory during the last test (Chrome held about 10 GB); `phase15_coder_next` re-run alone on its own: ok (2/2). All 50 green; clippy clean.
+- No kernel changes, so no re-bench; speed is v0.9.0's.
+

@@ -291,7 +291,12 @@ impl Gguf {
             }
             let r = ta.dims.get(1).copied().unwrap_or(0);
             let rows = tb.dims.get(1).copied().unwrap_or(0);
-            let fits = if base == name { rows == w.dims[1] } else { rows < w.dims[1] };
+            // A half must have exactly its rows: z is ssm.inner_size wide, beta and alpha are equal halves.
+            let n = w.dims[1];
+            let cut = if base == name { Some(n) } else if base.ends_with("attn_qkv_gate.weight") {
+                self.u64(&format!("{}.ssm.inner_size", self.str("general.architecture").unwrap_or("?"))).and_then(|z| n.checked_sub(z))
+            } else { Some(n / 2) };
+            let fits = cut.is_some_and(|c| rows == if last { n - c } else { c });
             if w.dims.len() != 2 || ta.dims != [w.dims[0], r] || tb.dims != [r, rows] || !fits {
                 return Err(e(format!("{name}: shapes a {:?} b {:?} do not fit {:?}", ta.dims, tb.dims, w.dims)));
             }
@@ -303,8 +308,8 @@ impl Gguf {
         for (base, mut ps) in parts {
             ps.sort_by_key(|p| p.0);
             let n = self.tensor(&base).unwrap().dims[1];
-            if ps.windows(2).any(|w| w[0].0 + w[0].4 > w[1].0) || (ps.len() == 2 && ps[0].4 + ps[1].4 != n) {
-                return Err(e(format!("{base}: the halves' rows do not add up to {n}")));
+            if ps.windows(2).any(|w| w[0].0 + w[0].4 > w[1].0) {
+                return Err(e(format!("{base}: both the fused matrix and its halves have a LoRA")));
             }
             let r: u64 = ps.iter().map(|p| p.3).sum();
             let (mut a, mut b, mut c) = (vec![], vec![0f32; (n * r) as usize], 0);
