@@ -398,3 +398,9 @@ pub enum Kv {
     U16(u16),
     F32(f32),
 }
+
+/// Nemotron 3 Nano 30B-A3B Q4_K_M (tests/golden/greedy_nano.json, 109 steps): llama.cpp's
+/// `-fa off` floor (GPU, experts on the CPU) 1/109 flips, top-5 set differs on 21 steps, mean
+/// |dlogprob| 0.1312, worst 9.31 (the flip).
+pub const NANO_TIE: f32 = 0.1;
+pub const NANO_FLOOR_MEAN: f64 = 0.1312;

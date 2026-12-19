@@ -4,11 +4,11 @@
 
 # eomoe - everyman's own MoE: big open models on one 8 GB GPU
 
-A single-binary Rust server that runs mixture-of-experts and hybrid models (Q4_K_M / Q4_0 / MXFP4 / NVFP4 / IQ2_XXS / IQ2_S / IQ2_M / ternary Q2_0 GGUF) on one 8 GB GPU: Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, Qwen3-Coder-Next, gpt-oss-20b, GLM-4.7-Flash, gemma-4-26B-A4B, Gemma 4 31B, Qwen3.8-27B, Qwen3.8-Flash-Next (125B-A6B), Ling-3.0-flash (124B-A5.1B), Ternary-Bonsai-2.5-27B, Nemotron 3.5 Bolt (74B-A9B) and Recursive Flint 1.1 (40B-A2.5B). It speaks the same HTTP APIs as llama-server, so Claude Code, Codex and OpenAI clients work unchanged.
+A single-binary Rust server that runs mixture-of-experts and hybrid models (Q4_K_M / Q4_0 / MXFP4 / NVFP4 / IQ2_XXS / IQ2_S / IQ2_M / ternary Q2_0 GGUF) on one 8 GB GPU: Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, Qwen3-Coder-Next, gpt-oss-20b, GLM-4.7-Flash, gemma-4-26B-A4B, Gemma 4 31B, Qwen3.8-27B, Qwen3.8-Flash-Next (125B-A6B), Ling-3.0-flash (124B-A5.1B), Ternary-Bonsai-2.5-27B, Nemotron 3.5 Bolt (74B-A9B), Nemotron 3 Nano (30B-A3B) and Recursive Flint 1.1 (40B-A2.5B). It speaks the same HTTP APIs as llama-server, so Claude Code, Codex and OpenAI clients work unchanged.
 
 NVIDIA GPUs only (CUDA, sm_80 and newer; sm_75 / RTX 20xx is experimental, slower, and not yet tested on a real card); there is no AMD, Vulkan or ROCm backend. Hardware, coding ability and long-session questions: [docs/faq.md](docs/faq.md).
 
-Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 24 of the 26 numbers, ties one and trails on one (decode on dense Qwen3.8):
+Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 27 of the 30 numbers, ties two and trails on one (decode on dense Qwen3.8):
 
 | Model | eomoe | Best tuned llama.cpp | RustingStrata v1.4.2 |
 |---|---|---|---|
@@ -21,6 +21,7 @@ Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones i
 | GLM-4.7-Flash | **1090 / 35.4** | 863 / 29.2 | does not load |
 | Qwen3-Coder-Next (80B-A3B, 64 GB RAM) | **1043 / 45.4** | 389 / 26.1 | does not load |
 | Nemotron 3.5 Bolt (74B-A9B Mamba-2 hybrid, 24 GB GGUF) | **806 / 33.5** | 480 / 32.2 | not tested |
+| Nemotron 3 Nano (30B-A3B Mamba-2 hybrid, Q4_K_M, `--parallel 1`) | **822 / 34.6** | 265 / 28.5 | not tested |
 | Recursive Flint 1.1 (40B-A2.5B, sliding window + sinks) | **1427 / 50.7** | 293 / 44.2 | not tested |
 | Ternary-Bonsai-2.5-27B (dense, Q2_0) | 788 / **27.3** | 793 (tie) / 23.3 | not tested |
 | Qwen3.8-27B (dense, MTP drafts on both) | **371** / 7.0 | 306 / **7.3** | not tested |
@@ -95,7 +96,7 @@ Settings come from flags, environment variables, or a YAML file (`--config`, or 
 | `--port` | `PORT` | 8080 |
 | `--ctx-size` | `CTX_SIZE` | 32768 |
 | `--cache-mib` | `MOE_CACHE_MIB` | all free VRAM but 512 MiB of desktop headroom (an explicit size may use all but 128 MiB) |
-| `--kv-type` | `KV_TYPE` | `q8_0`: `f16`, `q8_0` or `q4_0` (lossier: fine on Qwen3.6, visibly off on gemma4, Flint and gpt-oss). GLM's MLA cache stays f16; Bolt ignores it |
+| `--kv-type` | `KV_TYPE` | `q8_0`: `f16`, `q8_0` or `q4_0` (lossier: fine on Qwen3.6, visibly off on gemma4, Flint and gpt-oss). GLM's MLA cache stays f16; the Nemotron models (Bolt, Nano) ignore it |
 | `--moeexperts` | `MOE_EXPERTS` | the model's (Qwen3-Coder 8, gpt-oss and GLM 4): fewer experts per token is faster at some quality cost (Qwen3-Coder at 4: ~1.6x decode, 80% of greedy choices kept, one gate run) |
 | `--lora` / `--lora-scale` | `EOMOE_LORA` / `EOMOE_LORA_SCALE` | none / 1: a llama.cpp LoRA adapter GGUF, merged into the weights at load (same speed). F16, BF16, F32 or Q8_0 (Unsloth's default). QLoRA adapters are plain LoRA adapters and load the same way; Qwen4 adapters for `attn_qkv` + `attn_gate` (or `ssm_beta` + `ssm_alpha`) fold into the fused base matrix. Attention and dense weights only, not routed experts, the token embedding, aLoRA or Nemotron. Gated on Qwen4-35B-A3B with the Pi-LoRA and Pi-Hermes (QLoRA) adapters |
 | `--parallel` | `PARALLEL` | 4 (requests served at once; they share the KV pool, 1..=16) |

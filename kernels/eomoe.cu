@@ -1208,6 +1208,7 @@ __device__ __forceinline__ void rows_i8(const uint8_t* w0, unsigned long long ro
 MM8_I8(iq2_xxs)
 MM8_I8(nvfp4)
 MM8_I8(iq2_s)  // bailingmoe3's KDA gates (dense)
+MM8_I8(q5_0)   // Nemotron 3 Nano (nemotron_gpu.rs) dense projections
 // Experts by row on int8 x: row t's weights at wp[t] + off, one (token, expert) row per grid row
 // (Bolt hot experts in decode: IQ2_XXS; Flash-Next: IQ2_S / IQ4_NL / Q5_0).
 #define MM8_I8_IDS(name)                                                                               \

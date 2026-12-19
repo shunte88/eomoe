@@ -3,7 +3,8 @@
 //! VRAM (Mamba-2 NVFP4 projections, attention, latent projections, routers, shared experts, output
 //! head); per MoE layer the latent rows and router logits come down, the CPU runs the routed
 //! experts from the mapped GGUF (`CpuModel::experts`), and their weighted sum goes back up for
-//! latent_up. One sequence; f16 KV cache in one contiguous page run.
+//! latent_up. One sequence; f16 KV cache in one contiguous page run. Nemotron 3 Nano has no
+//! latent projections (its experts run at full width) and Q4_K / Q5_0 / Q8_0 weights.
 
 use crate::gguf::{GgmlType, Gguf, TensorInfo};
 use crate::nemotron::{Block, CpuModel};
@@ -33,6 +34,9 @@ const X8_TOK: usize = 2;
 /// gemm8_iq2_xxs(_ids)'s dynamic shared memory: eomoe.cu G8_SMEM(GB_T / GB_TI, 1).
 const G8_SMEM_T: usize = 8 * ((128 + 2 * 128) * 12 + 5 * 128 + 128 + 128);
 const G8_SMEM_TI: usize = 8 * ((128 + 2 * 64) * 12 + 5 * 128 + 128 + 64);
+/// gemm8_q5_0(_ids)'s: G8_SMEM with 6 raw words per row (gpu.rs g8_smem_rw(nt, 1, 6, false)).
+const G8_SMEM_Q5_T: usize = 8 * ((128 + 2 * 128) * 12 + 6 * 128 + 128 + 128);
+const G8_SMEM_Q5_TI: usize = 8 * ((128 + 2 * 64) * 12 + 6 * 128 + 128 + 64);
 /// KV positions per page (kernels/eomoe.cu KV_PAGE): the page table maps page i to i.
 const KV_PAGE: usize = 256;
 /// Recurrent state snapshots kept by `checkpoint` (as gpu.rs).
@@ -51,8 +55,9 @@ enum DBlock {
     Mamba { ssm_in: Mat, in_scale: f32, conv: Ptr, conv_b: Ptr, dt_b: Ptr, a: Ptr, d: Ptr, norm: Ptr, out: Mat, out_scale: f32, conv_st: Ptr, ssm_st: Ptr },
     Attn { q: Mat, k: Mat, v: Mat, o: Mat, nkv: usize, kc: Ptr, vc: Ptr },
     /// `n`: ordinal among MoE layers (its staging half is n % 2); routed experts up [n_expert x ff
-    /// rows of latent] then down [n_expert x latent rows of ff], IQ2_XXS.
-    Moe { router: Mat, lat_down: Mat, lat_up: Mat, up_sh: Mat, down_sh: Mat, n: usize, ff: usize, urb: usize, drb: usize },
+    /// rows of latent] then down [n_expert x latent rows of ff], of types `ty`; no latent
+    /// projections (Nano): the experts run at full width.
+    Moe { router: Mat, lat_down: Option<Mat>, lat_up: Option<Mat>, up_sh: Mat, down_sh: Mat, n: usize, ff: usize, urb: usize, drb: usize, ty: [GgmlType; 2] },
 }
 
 struct Kernels {
@@ -65,6 +70,15 @@ struct Kernels {
     mm_nvfp4_t8: CudaFunction,
     mm_iq2_xxs: CudaFunction,
     mm_iq2_xxs_t8: CudaFunction,
+    mm_q4_k: CudaFunction,
+    mm_q4_k_t8: CudaFunction,
+    gemm_q4_k: CudaFunction,
+    mm8_q5_0: CudaFunction,
+    gemm8_q5_0: CudaFunction,
+    mm8_q5_0_ids: CudaFunction,
+    gemm8_q5_0_ids: CudaFunction,
+    mm_q8_0_ids: CudaFunction,
+    mm_q8_0_ids_t8: CudaFunction,
     rmsnorm: CudaFunction,
     add_inplace: CudaFunction,
     store_f16: CudaFunction,
@@ -260,6 +274,15 @@ impl GpuModel {
             mm_nvfp4_t8: f("mm_nvfp4_t8")?,
             mm_iq2_xxs: f("mm_iq2_xxs")?,
             mm_iq2_xxs_t8: f("mm_iq2_xxs_t8")?,
+            mm_q4_k: f("mm_q4_k")?,
+            mm_q4_k_t8: f("mm_q4_k_t8")?,
+            gemm_q4_k: f("gemm_q4_k")?,
+            mm8_q5_0: f("mm8_q5_0")?,
+            gemm8_q5_0: f("gemm8_q5_0")?,
+            mm8_q5_0_ids: f("mm8_q5_0_ids")?,
+            gemm8_q5_0_ids: f("gemm8_q5_0_ids")?,
+            mm_q8_0_ids: f("mm_q8_0_ids")?,
+            mm_q8_0_ids_t8: f("mm_q8_0_ids_t8")?,
             rmsnorm: f("rmsnorm")?,
             add_inplace: f("add_inplace")?,
             store_f16: f("store_f16")?,
@@ -299,11 +322,17 @@ impl GpuModel {
             Ok(p)
         };
         let mat = |alloc: &mut dyn FnMut(usize) -> Result<Ptr, String>, t: &TensorInfo| -> Result<Mat, String> {
-            if !matches!(t.ty, GgmlType::F32 | GgmlType::Q8_0 | GgmlType::NVFP4 | GgmlType::IQ2_XXS) {
+            let n_rows = t.size / t.row_bytes();
+            // Q5_1 (Nano's shared expert up): no kernel, re-encoded as Q8_0.
+            if t.ty == GgmlType::Q5_1 {
+                let q = crate::quant::to_q8_0(t.ty, g.data(t));
+                return Ok(Mat { p: up_bytes(alloc, &q)?, ty: GgmlType::Q8_0, row_bytes: q.len() / n_rows, k: t.dims[0] as usize, n_rows });
+            }
+            if !matches!(t.ty, GgmlType::F32 | GgmlType::Q8_0 | GgmlType::NVFP4 | GgmlType::IQ2_XXS | GgmlType::Q4_K | GgmlType::Q5_0) {
                 return Err(format!("{}: no CUDA kernel for {:?}", t.name, t.ty));
             }
             let p = up_bytes(alloc, g.data(t))?;
-            Ok(Mat { p, ty: t.ty, row_bytes: t.row_bytes(), k: t.dims[0] as usize, n_rows: t.size / t.row_bytes() })
+            Ok(Mat { p, ty: t.ty, row_bytes: t.row_bytes(), k: t.dims[0] as usize, n_rows })
         };
         let (di, ds, ng, dc) = (cpu.d_inner, cpu.d_state, cpu.n_group, cpu.d_conv);
         let nc = di + 2 * ng * ds;
@@ -344,8 +373,8 @@ impl GpuModel {
                     }
                 }
                 Block::Moe(m) => {
-                    if m.up.ty != GgmlType::IQ2_XXS || m.down.ty != GgmlType::IQ2_XXS {
-                        return Err(format!("nemotron_h: streamed experts take IQ2_XXS, not {:?}/{:?}", m.up.ty, m.down.ty));
+                    if [m.up.ty, m.down.ty].iter().any(|t| !matches!(t, GgmlType::IQ2_XXS | GgmlType::Q5_0 | GgmlType::Q8_0)) {
+                        return Err(format!("nemotron_h: routed experts take IQ2_XXS, Q5_0 or Q8_0, not {:?}/{:?}", m.up.ty, m.down.ty));
                     }
                     let up_sh = mat(&mut alloc, &m.up_sh)?;
                     let ff = m.up.dims[1] as usize;
@@ -355,14 +384,15 @@ impl GpuModel {
                     widest = widest.max(up_sh.n_rows);
                     DBlock::Moe {
                         router: mat(&mut alloc, &m.router)?,
-                        lat_down: mat(&mut alloc, &m.latent_down)?,
-                        lat_up: mat(&mut alloc, &m.latent_up)?,
+                        lat_down: m.latent_down.as_ref().map(|t| mat(&mut alloc, t)).transpose()?,
+                        lat_up: m.latent_up.as_ref().map(|t| mat(&mut alloc, t)).transpose()?,
                         up_sh,
                         down_sh: mat(&mut alloc, &m.down_sh)?,
                         n: moe.len() - 1,
                         ff,
                         urb: m.up.row_bytes(),
                         drb: m.down.row_bytes(),
+                        ty: [m.up.ty, m.down.ty],
                     }
                 }
             };
@@ -375,7 +405,7 @@ impl GpuModel {
         unsafe { result::memcpy_htod_sync(pt, &pages[..]) }.map_err(err)?;
         let e = cpu.n_embd;
         let n_used = cpu.layers.iter().filter_map(|l| if let Block::Moe(m) = &l.block { Some(m.n_expert_used) } else { None }).max().unwrap_or(0);
-        let (np, le) = (max_rows(UB, n_used), cpu.layers.iter().find_map(|l| if let Block::Moe(m) = &l.block { Some(m.latent_down.dims[1] as usize) } else { None }).unwrap_or(0));
+        let (np, le) = (max_rows(UB, n_used), cpu.layers.iter().find_map(|l| if let Block::Moe(m) = &l.block { Some(m.latent_down.as_ref().map_or(e, |w| w.dims[1] as usize)) } else { None }).unwrap_or(0));
         let s = Scratch {
             x: alloc(SB * e * F)?,
             h: alloc(UB * e * F)?,
@@ -450,6 +480,15 @@ impl GpuModel {
             GgmlType::F32 if big && m.k.is_multiple_of(16) => launch!(self, self.k.gemm_f32, (m.n_rows.div_ceil(64) as u32, ntok.div_ceil(64) as u32, 1), 256, [p, rb, k, x, y, n, ti]),
             GgmlType::F32 => launch!(self, self.k.mm_f32, (m.n_rows as u32, ntok as u32, 1), 256, [p, rb, k, x, y, n]),
             GgmlType::Q8_0 if big => launch!(self, self.k.gemm_q8_0, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(128) as u32, 1), 256, [p, rb, k, x, y, n, ti]),
+            GgmlType::Q4_K if big => launch!(self, self.k.gemm_q4_k, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(128) as u32, 1), 256, [p, rb, k, x, y, n, ti]),
+            GgmlType::Q5_0 if big => {
+                let (x8, yst) = (self.quant_x8(x, m.k, ntok), n);
+                launch!(self, self.k.gemm8_q5_0, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(128) as u32, 1), 256, G8_SMEM_Q5_T, [p, rb, k, x8, y, n, ti, yst]);
+            }
+            GgmlType::Q5_0 => {
+                let x8 = self.quant_x8(x, m.k, ntok);
+                launch!(self, self.k.mm8_q5_0, (m.n_rows.div_ceil(16) as u32, ntok as u32, 1), 128, [p, rb, k, x8, y, n, ti]);
+            }
             GgmlType::NVFP4 if big => launch!(self, self.k.gemm_nvfp4, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(128) as u32, 1), 256, [p, rb, k, x, y, n, ti]),
             GgmlType::IQ2_XXS if big => {
                 let (x8, yst) = (self.quant_x8(x, m.k, ntok), n);
@@ -468,6 +507,8 @@ impl GpuModel {
                     (GgmlType::NVFP4, _) => &self.k.mm_nvfp4_t8,
                     (GgmlType::IQ2_XXS, 1) => &self.k.mm_iq2_xxs,
                     (GgmlType::IQ2_XXS, _) => &self.k.mm_iq2_xxs_t8,
+                    (GgmlType::Q4_K, 1) => &self.k.mm_q4_k,
+                    (GgmlType::Q4_K, _) => &self.k.mm_q4_k_t8,
                     (t, _) => unreachable!("checked at load: {t:?}"),
                 };
                 let gy = if ntok == 1 { 1 } else { ntok.div_ceil(8) };
@@ -565,7 +606,7 @@ impl GpuModel {
     /// (gemm8_iq2_xxs_ids takes each expert's run within a tile as its own pass). Waits on `ready`
     /// before reading weights. Returns moe_combine's (off, rows, ws).
     #[allow(clippy::too_many_arguments)]
-    fn expert_rows(&self, assign: &[Vec<(usize, f32)>], at: impl Fn(usize) -> (Ptr, Ptr), ff: usize, urb: usize, drb: usize, le: usize, tn: usize, ready: Option<&CudaEvent>) -> [Ptr; 3] {
+    fn expert_rows(&self, assign: &[Vec<(usize, f32)>], at: impl Fn(usize) -> (Ptr, Ptr), ff: usize, urb: usize, drb: usize, ty: [GgmlType; 2], le: usize, tn: usize, ready: Option<&CudaEvent>) -> [Ptr; 3] {
         let s = &self.s;
         let (mut idx, mut wu, mut wd) = (vec![], vec![], vec![]);
         let mut per_tok: Vec<Vec<(i32, f32)>> = vec![vec![]; tn];
@@ -600,41 +641,49 @@ impl GpuModel {
         let (pwu, pwd, pidx) = (m, m + (np * 8) as u64, m + (np * 16) as u64);
         let (poff, prows) = (pidx + (np * 4) as u64, pidx + ((np + tn + 1) * 4) as u64);
         let pws = prows + (rows.len() * 4) as u64;
-        let (xg, yu, yd, lat, lei, ffi, npi) = (s.xg, s.yu, s.yd, s.c, le as i32, ff as i32, np as i32);
+        let (xg, yu, yd, lat, lei) = (s.xg, s.yu, s.yd, s.c, le as i32);
         launch!(self, self.k.gather_rows, (np as u32, 1, 1), 256, [xg, lat, pidx, lei]);
         if let Some(ev) = ready {
             self.stream.wait(ev).expect("wait");
         }
-        let (z, ub, db) = (0u64, urb as u64, drb as u64);
-        let (gf, ge, gt) = (ff.div_ceil(128) as u32, le.div_ceil(128) as u32, np.div_ceil(64) as u32);
-        // Few rows (decode hits): a matvec per row; the GEMM's tiles would sit mostly idle.
-        let few = np < GEMM_MIN;
-        let x8 = self.quant_x8(xg, le, np);
-        if few {
-            launch!(self, self.k.mm8_iq2_xxs_ids, (ff.div_ceil(16) as u32, np as u32, 1), 128, [pwu, z, ub, lei, x8, yu, ffi, npi]);
-        } else {
-            launch!(self, self.k.gemm8_iq2_xxs_ids, (gf, gt, 1), 128, G8_SMEM_TI, [pwu, z, ub, lei, x8, yu, ffi, npi]);
-        }
+        self.mm_ids(ty[0], pwu, urb, le, xg, yu, ff, np);
         let n2 = (np * ff) as i32;
         launch!(self, self.k.relu2, ((np * ff).div_ceil(256) as u32, 1, 1), 256, [yu, n2]);
-        let x8 = self.quant_x8(yu, ff, np);
-        if few {
-            launch!(self, self.k.mm8_iq2_xxs_ids, (le.div_ceil(16) as u32, np as u32, 1), 128, [pwd, z, db, ffi, x8, yd, lei, npi]);
-        } else {
-            launch!(self, self.k.gemm8_iq2_xxs_ids, (ge, gt, 1), 128, G8_SMEM_TI, [pwd, z, db, ffi, x8, yd, lei, npi]);
-        }
+        self.mm_ids(ty[1], pwd, drb, ff, yu, yd, le, np);
         [poff, prows, pws]
+    }
+
+    /// Grouped expert matmul: np gathered rows of k floats at x, row j against the n_rows rows of
+    /// type ty at wp[j], into y. Few rows (decode hits): a matvec per row; the GEMM's tiles would
+    /// sit mostly idle.
+    #[allow(clippy::too_many_arguments)]
+    fn mm_ids(&self, ty: GgmlType, wp: Ptr, rb: usize, k: usize, x: Ptr, y: Ptr, n_rows: usize, np: usize) {
+        let (z, rb, ki, n, npi, few) = (0u64, rb as u64, k as i32, n_rows as i32, np as i32, np < GEMM_MIN);
+        if ty == GgmlType::Q8_0 {
+            let (f, gy) = if few { (&self.k.mm_q8_0_ids, np) } else { (&self.k.mm_q8_0_ids_t8, np.div_ceil(8)) };
+            return launch!(self, *f, (n_rows.div_ceil(4) as u32, gy as u32, 1), 128, [wp, z, rb, ki, x, y, n, npi]);
+        }
+        let x8 = self.quant_x8(x, k, np);
+        let (mv, gemm, smem) = match ty {
+            GgmlType::Q5_0 => (&self.k.mm8_q5_0_ids, &self.k.gemm8_q5_0_ids, G8_SMEM_Q5_TI),
+            _ => (&self.k.mm8_iq2_xxs_ids, &self.k.gemm8_iq2_xxs_ids, G8_SMEM_TI),
+        };
+        if few {
+            launch!(self, *mv, (n_rows.div_ceil(16) as u32, np as u32, 1), 128, [wp, z, rb, ki, x8, y, n, npi]);
+        } else {
+            launch!(self, *gemm, (n_rows.div_ceil(128) as u32, np.div_ceil(64) as u32, 1), 128, smem, [wp, z, rb, ki, x8, y, n, npi]);
+        }
     }
 
     /// Routed experts of MoE layer li (ordinal n) on the GPU from its staging half: latent rows in
     /// s.c, their weighted sum back into s.c. Also refreshes the layer's hot experts from the half.
     #[allow(clippy::too_many_arguments)]
-    fn experts_streamed(&self, li: usize, n: usize, rl: &[f32], ff: usize, urb: usize, drb: usize, le: usize, tn: usize, last: bool) {
+    fn experts_streamed(&self, li: usize, n: usize, rl: &[f32], ff: usize, urb: usize, drb: usize, ty: [GgmlType; 2], le: usize, tn: usize, last: bool) {
         let (s, st, h) = (&self.s, &self.st, n % 2);
         let assign = self.cpu.assign(li, rl);
         let (base_up, base_dn) = (st.half[h], st.half[h] + (assign.len() * ff * urb) as u64);
         let at = |e: usize| (base_up + (e * ff * urb) as u64, base_dn + (e * le * drb) as u64);
-        let [poff, prows, pws] = self.expert_rows(&assign, at, ff, urb, drb, le, tn, Some(&st.ready[h]));
+        let [poff, prows, pws] = self.expert_rows(&assign, at, ff, urb, drb, ty, le, tn, Some(&st.ready[h]));
         self.refresh_hot(n, &assign, at);
         let (lat, yd, lei) = (s.c, s.yd, le as i32);
         unsafe { result::memset_d8_async(lat, 0, tn * le * F, self.stream.cu_stream()) }.expect("memset");
@@ -711,7 +760,7 @@ impl GpuModel {
     /// Routed experts of MoE layer li (ordinal n), few tokens: the hot ones on the GPU while the
     /// CPU does the rest; the weighted sum into s.c.
     #[allow(clippy::too_many_arguments)]
-    fn experts_split(&self, li: usize, n: usize, lat: &[f32], rl: &[f32], ff: usize, urb: usize, drb: usize, le: usize, tn: usize) {
+    fn experts_split(&self, li: usize, n: usize, lat: &[f32], rl: &[f32], ff: usize, urb: usize, drb: usize, ty: [GgmlType; 2], le: usize, tn: usize) {
         let mut assign = self.cpu.assign(li, rl);
         let hot = self.st.hot.borrow();
         let mut hits = vec![vec![]; assign.len()];
@@ -720,7 +769,7 @@ impl GpuModel {
         }
         let comb = hits.iter().any(|t| !t.is_empty()).then(|| {
             let at = |e: usize| hot.addr(n, hot.slot[n][e] as usize);
-            self.expert_rows(&hits, at, ff, urb, drb, le, tn, None)
+            self.expert_rows(&hits, at, ff, urb, drb, ty, le, tn, None)
         });
         let acc = self.cpu.experts_of(li, lat, &assign);
         self.htod(self.s.c, &acc);
@@ -810,23 +859,33 @@ impl GpuModel {
                         self.mm(o, s.y, s.o, tn);
                         self.add(xs, s.o, tn * e);
                     }
-                    DBlock::Moe { router, lat_down, lat_up, up_sh, down_sh, n, ff, urb, drb } => {
-                        self.mm(lat_down, h, s.c, tn);
+                    DBlock::Moe { router, lat_down, lat_up, up_sh, down_sh, n, ff, urb, drb, ty } => {
+                        // Expert input rows in s.c: the latent projection, else h itself.
+                        let le = lat_down.as_ref().map_or(e, |m| m.n_rows);
+                        match lat_down {
+                            Some(m) => self.mm(m, h, s.c, tn),
+                            None => unsafe { result::memcpy_dtod_async(s.c, h, tn * e * F, self.stream.cu_stream()) }.expect("dtod"),
+                        }
                         self.mm(router, h, s.rl, tn);
                         let rl = self.dtoh(s.rl, tn * router.n_rows);
-                        let lat = if stream { vec![] } else { self.dtoh(s.c, tn * lat_down.n_rows) };
+                        let lat = if stream { vec![] } else { self.dtoh(s.c, tn * le) };
                         // The shared expert runs on the GPU while the CPU takes the routed ones.
                         self.mm(up_sh, h, s.big, tn);
                         let (bg, n2) = (s.big, (tn * up_sh.n_rows) as i32);
                         launch!(self, self.k.relu2, ((tn * up_sh.n_rows).div_ceil(256) as u32, 1, 1), 256, [bg, n2]);
                         self.mm(down_sh, s.big, s.o, tn);
                         if stream {
-                            self.experts_streamed(li, *n, &rl, *ff, *urb, *drb, lat_down.n_rows, tn, off + tn == total);
+                            self.experts_streamed(li, *n, &rl, *ff, *urb, *drb, *ty, le, tn, off + tn == total);
                         } else {
-                            self.experts_split(li, *n, &lat, &rl, *ff, *urb, *drb, lat_down.n_rows, tn);
+                            self.experts_split(li, *n, &lat, &rl, *ff, *urb, *drb, *ty, le, tn);
                         }
-                        self.mm(lat_up, s.c, s.y, tn);
-                        self.add(s.o, s.y, tn * e);
+                        match lat_up {
+                            Some(m) => {
+                                self.mm(m, s.c, s.y, tn);
+                                self.add(s.o, s.y, tn * e);
+                            }
+                            None => self.add(s.o, s.c, tn * e),
+                        }
                         self.add(xs, s.o, tn * e);
                     }
                 }

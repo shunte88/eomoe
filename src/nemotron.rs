@@ -32,8 +32,9 @@ pub(crate) struct Mamba {
 pub(crate) struct Moe {
     pub(crate) router: TensorInfo,
     pub(crate) bias: TensorInfo,
-    pub(crate) latent_down: TensorInfo,
-    pub(crate) latent_up: TensorInfo,
+    /// None (Nemotron 3 Nano): the experts run at full width.
+    pub(crate) latent_down: Option<TensorInfo>,
+    pub(crate) latent_up: Option<TensorInfo>,
     pub(crate) up: TensorInfo,
     pub(crate) down: TensorInfo,
     pub(crate) up_sh: TensorInfo,
@@ -108,11 +109,11 @@ impl CpuModel {
         let t = |n: &str| g.tensor(n).cloned().ok_or(format!("missing tensor {n}"));
         let scale = |n: &str| -> Result<f32, String> { Ok(t(n).map(|s| g.f32s(&s)[0]).unwrap_or(1.0)) };
         let n_layer = u("block_count")?;
-        let (n_kv, n_ff, k_used) = (arr("attention.head_count_kv")?, arr("feed_forward_length")?, arr("expert_used_count")?);
-        if u("moe_latent_size").is_err() || g.u64(&format!("{A}.expert_gating_func")) != Some(2)
-            || g.bool(&format!("{A}.expert_weights_norm")) != Some(true)
-        {
-            return Err(format!("{A}: only latent-MoE sigmoid-gated models (Nemotron 3.5 Bolt) are supported"));
+        let (n_kv, n_ff) = (arr("attention.head_count_kv")?, arr("feed_forward_length")?);
+        let k_used = arr("expert_used_count").or_else(|_| u("expert_used_count").map(|k| vec![k; n_layer]))?;
+        // llama.cpp always gates nemotron_h_moe with a sigmoid; a GGUF may omit the key.
+        if !matches!(g.u64(&format!("{A}.expert_gating_func")), None | Some(2)) || g.bool(&format!("{A}.expert_weights_norm")) != Some(true) {
+            return Err(format!("{A}: only sigmoid-gated models with normalized expert weights are supported"));
         }
         let layers = (0..n_layer)
             .map(|i| {
@@ -136,8 +137,8 @@ impl CpuModel {
                     Block::Moe(Moe {
                         router: w("ffn_gate_inp")?,
                         bias: t(&format!("blk.{i}.exp_probs_b.bias"))?,
-                        latent_down: w("ffn_latent_down")?,
-                        latent_up: w("ffn_latent_up")?,
+                        latent_down: w("ffn_latent_down").ok(),
+                        latent_up: w("ffn_latent_up").ok(),
                         up: w("ffn_up_exps")?,
                         down: w("ffn_down_exps")?,
                         up_sh: w("ffn_up_shexp")?,
@@ -289,9 +290,13 @@ impl CpuModel {
         let Block::Moe(m) = &self.layers[li].block else { unreachable!() };
         let e = self.n_embd;
         let mut out = self.relu2(&m.up_sh, &m.down_sh, 0..m.up_sh.dims[1] as usize, 0..e, h);
-        let lat = self.mm_all(&m.latent_down, h);
+        let lat = m.latent_down.as_ref().map(|w| self.mm_all(w, h));
         let logits = self.mm_all(&m.router, h);
-        let up = self.mm_all(&m.latent_up, &self.experts(li, &lat, &logits));
+        let ex = self.experts(li, lat.as_deref().unwrap_or(h), &logits);
+        let up = match &m.latent_up {
+            Some(w) => self.mm_all(w, &ex),
+            None => ex,
+        };
         out.iter_mut().zip(&up).for_each(|(a, b)| *a += b);
         out
     }
@@ -316,7 +321,7 @@ impl CpuModel {
     /// The weighted expert sums of `assign` (expert -> (token, weight)) per latent row of lat.
     pub(crate) fn experts_of(&self, li: usize, lat: &[f32], assign: &[Vec<(usize, f32)>]) -> Vec<f32> {
         let Block::Moe(m) = &self.layers[li].block else { unreachable!() };
-        let (le, ff) = (m.latent_down.dims[1] as usize, m.up.dims[1] as usize);
+        let (le, ff) = (m.latent_down.as_ref().map_or(self.n_embd, |w| w.dims[1] as usize), m.up.dims[1] as usize);
         let t_n = lat.len() / le;
         let jobs: Vec<(usize, &Vec<(usize, f32)>)> = assign.iter().enumerate().filter(|(_, t)| !t.is_empty()).collect();
         let (wu, wd, urb, drb) = (self.g.data(&m.up), self.g.data(&m.down), m.up.row_bytes(), m.down.row_bytes());

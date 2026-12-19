@@ -2862,3 +2862,17 @@ Research: docs/research/hf-top-models.md. `google/gemma-4-31B-it` is the most po
   - Gate floor: q8_0 KV is the only setting that fits, so the floor is llama.cpp's own q8_0 KV run against the f16 golden: 2/108 flips (oracle gaps 0.21 and 0.26), mean 0.2651, worst 4.61. llama.cpp `-fa off` with f16 KV gives 0.2126. Tie 0.3, as on the 26B long golden.
   - Gate result: prefill 0/108 flips, mean 0.2596; decode 0/108 flips, mean 0.2432 (both under 0.2651). The flips eomoe has are the same near-ties llama.cpp flips at q8_0 KV.
   - Bench (tools/bench.py, 2 loads x 3 runs, `--ctx 4096`, 8000-char prompt, about 2.9K tokens, q8_0 KV on both): eomoe `--parallel 1` 328 / 2.3 tok/s; llama.cpp `-ot ffn_(gate|up|down)=CPU -np 1` 231 / 2.3; with layers 58 and 59 FFNs on the GPU 239 / 2.3. Prefill leads by 37%. Decode ties: both read the 12 GB of FFN weights from RAM every token (about 28 GB/s), so the RAM roof sets the speed.
+
+## Phase 28: Nemotron 3 Nano 30B-A3B (2026-12-19)
+
+Research: docs/research/hf-top-models.md (news-digest follow-up: Cascade-3 is a Nemotron 3 Nano finetune, so supporting Nano covers both).
+
+- **Model:** unsloth `Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf` (24.6 GB, sha256 0e7f6e51...5940, matches the HF LFS oid), arch `nemotron_h_moe` as Bolt. 52 layers: 23 Mamba-2, 23 MoE (top-6 of 128 relu² experts, ff 1856, plus a shared expert of 3712), 6 GQA attention (2 KV heads). Differences from Bolt: no latent projections (the experts run at full width, 2688), no `expert_gating_func` key (llama.cpp always gates `nemotron_h_moe` with a sigmoid), a scalar `expert_used_count`, and Q4_K / Q5_0 / Q5_1 / Q8_0 weights instead of NVFP4 / IQ2_XXS.
+- **Plan:** CPU reference and GPU engine take the latent projections as optional; Q5_1 dequant (gguf-py layout: d, m, qh, nibbles); GPU dense Q4_K (the main engine's kernels) and Q5_0 (`mm8_q5_0`, one new `MM8_I8` line, plus `gemm8_q5_0`); routed experts Q5_0 or Q8_0 per layer (`mm8/gemm8_q5_0_ids`, `mm_q8_0_ids(_t8)`); Q5_1 (the shared experts' up only) re-encoded as Q8_0 at load.
+- **Gate:** `tests/phase28_nemotron_nano.rs`, llama.cpp greedy oracle (GPU, `-ot exps=CPU`, `tools/capture_greedy_gptoss.py URL nano`, thinking off), 5 cases / 109 steps. Floor (llama.cpp `-fa off`): 1/109 flips, top-5 differs on 21 steps, mean 0.1312, worst 9.31 (`NANO_FLOOR_MEAN`). Bolt's gates must stay green.
+- **Done (2026-12-19):**
+  - gates89 green (54 ok lines, phase28 added to gates.sh); clippy clean.
+  - Gate result: CPU 0/109 flips, mean 0.0964; GPU prefill 0/109, mean 0.0998; GPU decode 0/109, mean 0.1037 (all under 0.1312). phase20_bolt 10/10 still green.
+  - VRAM at ctx 4096: 6937 MiB (dense weights, two staging halves, 15 hot experts per MoE layer of their own plus 12 in the idle staging halves).
+  - Decode first ran at 10 to 16 tok/s: the CPU experts took the generic path (dequantize the row, f32 dot). New AVX2 int8 dots for Q5_0 and Q8_0 (`dots_q8`, unit-tested against the dequantized sums) took it to 34.6.
+  - Bench (tools/bench.py, 2 loads x 3 runs, ctx 8192, ~5K-token prompt): eomoe `--parallel 1` **822 / 34.6** tok/s; llama.cpp `-ot exps=CPU` 217 / 23.9; `-ncmoe 44` 265 / 28.5 (best; `-ncmoe 40`, `42` and `16` run out of VRAM). Prefill 3.1x, decode +21%.

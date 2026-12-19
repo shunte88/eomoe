@@ -149,6 +149,16 @@ pub fn dequant_row(ty: GgmlType, x: &[u8], y: &mut [f32]) {
                 }
             }
         }
+        // Q5_1: d f16, m f16, qh u32, nibbles as Q5_0; d q + m.
+        GgmlType::Q5_1 => {
+            for (yb, b) in y.as_chunks_mut::<32>().0.iter_mut().zip(x.as_chunks::<24>().0) {
+                let (d, m, qh) = (h(b, 0), h(b, 2), u32::from_le_bytes([b[4], b[5], b[6], b[7]]));
+                for j in 0..16 {
+                    yb[j] = d * ((b[8 + j] & 15) as u32 | (qh >> j & 1) << 4) as f32 + m;
+                    yb[j + 16] = d * ((b[8 + j] >> 4) as u32 | (qh >> (j + 16) & 1) << 4) as f32 + m;
+                }
+            }
+        }
         // IQ4_XS: per 32 elements a 6-bit scale ls (low nibble from scales_l, high 2 bits from scales_h),
         // d (ls - 32), nibbles into kvalues_iq4nl as IQ4_NL.
         GgmlType::IQ4_XS => {

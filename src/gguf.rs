@@ -37,6 +37,8 @@ pub enum GgmlType {
     IQ4_NL,
     /// 32 per block: f16 d, u32 of 5th bits, 16 bytes of low nibbles; q - 16.
     Q5_0,
+    /// 32 per block: f16 d, f16 m, u32 of 5th bits, 16 bytes of low nibbles; d q + m.
+    Q5_1,
     /// 2.5625 bpw: 256 per block, f16 d, 32 grid-low bytes, 32 sign bytes, 8 qh (grid bits 8-9), 8 x 2 4-bit scales.
     IQ2_S,
     /// 4.25 bpw: 256 per block, f16 d, 6-bit scale per 32 (u16 high 2-bit pairs + 4 low-nibble bytes), IQ4_NL nibbles.
@@ -62,6 +64,7 @@ impl GgmlType {
             40 => Self::NVFP4,
             20 => Self::IQ4_NL,
             6 => Self::Q5_0,
+            7 => Self::Q5_1,
             22 => Self::IQ2_S,
             23 => Self::IQ4_XS,
             21 => Self::IQ3_S,
@@ -83,6 +86,7 @@ impl GgmlType {
             Self::NVFP4 => (64, 36),
             Self::MXFP4 => (32, 17),
             Self::Q5_0 => (32, 22),
+            Self::Q5_1 => (32, 24),
             Self::IQ2_S => (256, 82),
             Self::IQ4_XS => (256, 136),
             Self::IQ3_S => (256, 110),

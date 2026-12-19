@@ -196,14 +196,24 @@ pub fn quant_q8(x: &[f32]) -> Q8 {
     Q8 { q, d }
 }
 
-/// `out[t] = row . xs[t]` on int8 x: AVX2 for IQ2_XXS, else the dequantized row against the
+/// `out[t] = row . xs[t]` on int8 x: AVX2 for IQ2_XXS, Q5_0 and Q8_0, else the dequantized row against the
 /// dequantized x (the same sums, in f32).
 pub fn dots_q8(ty: GgmlType, row: &[u8], xs: &[&Q8], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
-    if ty == GgmlType::IQ2_XXS && has_simd() {
-        xs.iter().zip(out).for_each(|(x, o)| *o = unsafe { avx2::dot_iq2_xxs_q8(row, x) });
+    if has_simd() {
+        let f = match ty {
+            GgmlType::IQ2_XXS => avx2::dot_iq2_xxs_q8,
+            GgmlType::Q5_0 => avx2::dot_q5_0_q8,
+            GgmlType::Q8_0 => avx2::dot_q8_0_q8,
+            _ => return dots_q8_f32(ty, row, xs, out),
+        };
+        xs.iter().zip(out).for_each(|(x, o)| *o = unsafe { f(row, x) });
         return;
     }
+    dots_q8_f32(ty, row, xs, out)
+}
+
+fn dots_q8_f32(ty: GgmlType, row: &[u8], xs: &[&Q8], out: &mut [f32]) {
     let mut w = vec![0f32; xs[0].q.len()];
     dequant_row(ty, row, &mut w);
     for (x, o) in xs.iter().zip(out) {
@@ -385,6 +395,43 @@ mod avx2 {
                 let db = d * (0.5 + (a1 >> 28) as f32) * 0.25 * x.d[gi];
                 acc = _mm256_fmadd_ps(_mm256_set1_ps(db), _mm256_cvtepi32_ps(p), acc);
             }
+        }
+        hsum(acc)
+    }
+
+    /// 32 signed weights . 32 int8 x at p, as 8 i32 lane sums in f32 (|w| on maddubs' unsigned
+    /// side, w's sign on x; |w| <= 128, |x| <= 127, so pair sums stay in i16).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn dot32_ii(w: __m256i, p: *const i8) -> __m256 {
+        let x = _mm256_loadu_si256(p as *const __m256i);
+        _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(x, w)), _mm256_set1_epi16(1)))
+    }
+
+    /// Q8_0 . int8 x.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_q8_0_q8(row: &[u8], x: &super::Q8) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        for (bi, b) in row.as_chunks::<34>().0.iter().enumerate() {
+            let w = _mm256_loadu_si256(b.as_ptr().add(2) as *const __m256i);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(f16(b, 0) * x.d[bi]), dot32_ii(w, x.q.as_ptr().add(32 * bi)), acc);
+        }
+        hsum(acc)
+    }
+
+    /// Q5_0 . int8 x: the weights decoded to int8 as dot_q5_0.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_q5_0_q8(row: &[u8], x: &super::Q8) -> f32 {
+        let (mut acc, m4, b16) = (_mm256_setzero_ps(), _mm_set1_epi8(15), _mm_set1_epi8(16));
+        let bit = _mm_set1_epi64x(0x8040201008040201u64 as i64);
+        let (s01, s23) = (_mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1), _mm_setr_epi8(2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3));
+        for (bi, b) in row.as_chunks::<22>().0.iter().enumerate() {
+            let qh = _mm_set1_epi32(i32::from_le_bytes([b[2], b[3], b[4], b[5]]));
+            let h = |s: __m128i| _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(qh, s), bit), bit), b16);
+            let q = _mm_loadu_si128(b.as_ptr().add(6) as *const __m128i);
+            let lo = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(q, m4), h(s01)), b16);
+            let hi = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(_mm_srli_epi16(q, 4), m4), h(s23)), b16);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(f16(b, 0) * x.d[bi]), dot32_ii(_mm256_set_m128i(hi, lo), x.q.as_ptr().add(32 * bi)), acc);
         }
         hsum(acc)
     }
@@ -601,6 +648,14 @@ mod tests {
             let want: f64 = w.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
             let got = dot(ty, &row, &x) as f64;
             assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{ty:?}: {got} vs {want}");
+        }
+        // Nemotron 3 Nano's CPU experts on int8 x: Q5_0, Q8_0 (32 / 34 B, int8 levels incl. -128).
+        for (ty, bb) in [(GgmlType::Q5_0, 22), (GgmlType::Q8_0, 34)] {
+            let row: Vec<u8> = (0..64u32).flat_map(|b| half::f16::from_f32(0.003 * (b % 7 + 1) as f32).to_le_bytes().into_iter().chain((0..bb - 2).map(move |i| ((b * 97 + i).wrapping_mul(2654435761) >> 13) as u8))).collect();
+            dequant_row(ty, &row, &mut w);
+            let want_q: f64 = w.iter().zip(&xd).map(|(a, b)| *a as f64 * *b as f64).sum();
+            dots_q8(ty, &row, &[&xq], &mut q8);
+            assert!((q8[0] as f64 - want_q).abs() <= 1e-4 * want_q.abs().max(1.0), "{ty:?} q8: {} vs {want_q}", q8[0]);
         }
     }
 
