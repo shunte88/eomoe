@@ -2891,4 +2891,4 @@ Research: docs/research/hf-top-models.md (news-digest follow-up).
   - VRAM at ctx 8192 `--parallel 1`: 6814 MiB (dense weights 3104 MiB, FFN cache 3208 MiB); the rest of the FFNs (11.1 GiB) are pinned in RAM.
   - Bench (tools/bench.py, 2 loads x 3 runs, ctx 8192, 4876-token prompt): eomoe `--parallel 1` **418 / 11.4** tok/s (451 / 10.8 before the `meta_ready` fix); llama.cpp `-ot ffn=CPU -np 1` 269 / 2.6; `-ot blk.(0-39).ffn=CPU` 318 / 3.3 (best). Prefill +31%, decode 3.5x.
   - Known gap: Glimmer's tool calls (`<atem:function_calls>`) are not parsed yet; they come back as content.
-  - Next: double-buffer `meta_host` so the host can run a layer ahead again (wins back the ~7% dense prefill the fix cost).
+  - Tried after: double-buffering `meta_host` (the host waits only for the copy two layers back) benched the same, 417.7 / 11.4, so the host wait is not what costs prefill; reverted. The 451 before the fix was measured with the race in place.
