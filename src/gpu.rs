@@ -979,11 +979,15 @@ impl GpuModel {
             };
             let (gemma, router_norm) = match &l.gemma {
                 Some(g) => {
-                    // rms_norm(x) / sqrt(n_embd) * ffn_gate_inp.scale, as one norm weight.
-                    let rs = 1.0 / (w.hp.n_embd as f32).sqrt();
-                    let rn = upf(&f32s(&g.router_scale).iter().map(|v| v * rs).collect::<Vec<_>>())?;
                     let n = |t: &TensorInfo| up(&[t]).map(|m| m.p);
-                    let d = GemmaD { post_attn: n(&g.post_attn)?, mlp_norm: n(&g.mlp_norm)?, post_mlp: n(&g.post_mlp)?, post_moe: n(&g.post_moe)?, post_ffw: n(&g.post_ffw)?, out_scale: f32s(&g.out_scale)[0] };
+                    let mut d = GemmaD { post_attn: n(&g.post_attn)?, mlp_norm: 0, post_mlp: 0, post_moe: 0, post_ffw: n(&g.post_ffw)?, out_scale: f32s(&g.out_scale)[0] };
+                    let mut rn = 0;
+                    if let Some(m) = &g.moe {
+                        // rms_norm(x) / sqrt(n_embd) * ffn_gate_inp.scale, as one norm weight.
+                        let rs = 1.0 / (w.hp.n_embd as f32).sqrt();
+                        rn = upf(&f32s(&m.router_scale).iter().map(|v| v * rs).collect::<Vec<_>>())?;
+                        (d.mlp_norm, d.post_mlp, d.post_moe) = (n(&m.mlp_norm)?, n(&m.post_mlp)?, n(&m.post_moe)?);
+                    }
                     (Some(d), rn)
                 }
                 None => (None, 0),
@@ -1102,7 +1106,8 @@ impl GpuModel {
             unsafe { result::memcpy_htod_sync(pt, &row) }.map_err(err)?;
             let mut r = Ring { bufs: vec![], layer: ring_l.clone(), n_layers: n_ring, pages, row: kvt.row_bytes(row_of(true)), window, pt };
             // `serve`'s default 4 sequences, before the expert cache claims the rest (as `rs`).
-            r.bufs = (0..n_seq).map(|_| alloc(r.seq_bytes())).collect::<Result<_, _>>()?;
+            let need = |e: String| format!("{e}: sliding-window KV rings for {n_seq} sequences need {} MiB ({kvt:?} KV); lower --parallel or --kv-type", (n_seq * r.seq_bytes()) >> 20);
+            r.bufs = (0..n_seq).map(|_| alloc(r.seq_bytes())).collect::<Result<_, _>>().map_err(need)?;
             Some(r)
         } else {
             None
@@ -2523,14 +2528,20 @@ impl GpuModel {
                 self.hc_combine(s.x, s.mo, s.inj_f, t);
             }
             if let Some(g) = &l.gemma {
-                // x = (x + post_ffw(post_mlp(mlp) + post_moe(moe))) * layer_output_scale
                 let (x, mo, ml, tn, n) = (s.x, s.mo, s.ml, t as u32, (t * e) as i32);
                 let (pm, pf, sc) = (g.post_moe, g.post_ffw, g.out_scale);
                 let gr = ((t * e).div_ceil(256) as u32, 1, 1);
-                launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [mo, mo, pm, ei, eps]);
-                launch!(self, self.k.add_inplace, gr, 256, [ml, mo, n]);
-                launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [ml, ml, pf, ei, eps]);
-                launch!(self, self.k.add_scale, gr, 256, [x, ml, sc, n]);
+                if pm != 0 {
+                    // x = (x + post_ffw(post_mlp(mlp) + post_moe(moe))) * layer_output_scale
+                    launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [mo, mo, pm, ei, eps]);
+                    launch!(self, self.k.add_inplace, gr, 256, [ml, mo, n]);
+                    launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [ml, ml, pf, ei, eps]);
+                    launch!(self, self.k.add_scale, gr, 256, [x, ml, sc, n]);
+                } else {
+                    // Dense: x = (x + post_ffw(mlp)) * layer_output_scale
+                    launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [mo, mo, pf, ei, eps]);
+                    launch!(self, self.k.add_scale, gr, 256, [x, mo, sc, n]);
+                }
             }
         }
         for &(sq, toks) in segs {

@@ -2845,4 +2845,20 @@ Done (2026-12-18, gate `tests/phase26_qlora.rs`, in the gate chain; gates86 all 
 - Review (standards + spec, since v0.9.0): one bug. A half adapter was only checked to fit inside the fused matrix, so a lone `ssm_alpha` LoRA with 3 rows of 4 was accepted and wrote over beta's row. Now each half must have exactly its rows (z is `ssm.inner_size` wide, beta and alpha are equal halves), and a fused LoRA next to its halves is refused. Red then green in `halves_fold_into_rows_of_the_fused_matrix`; the GPU gate still passes. Also a `ponytail:` note on `tools/lora_q8_0.py` (F16 input only). Left as is: the tiny-GGUF test helper is not shared with phase25 yet (`write_gguf` writes F32 only, so a no-GPU Q8_0 test needs a Q8_0 writer first).
 - Gates: gates87 49 of 50 green, then stopped by low system memory during the last test (Chrome held about 10 GB); `phase15_coder_next` re-run alone on its own: ok (2/2). All 50 green; clippy clean.
 - No kernel changes, so no re-bench; speed is v0.9.0's.
+- Released 2026-12-19: tag v0.9.1 at bb10736, all Release jobs green (Linux x86_64 and aarch64, Windows, Docker), notes applied.
 
+
+## Phase 27 plan: Gemma 4 31B (dense gemma4) (2026-12-19)
+
+Research: docs/research/hf-top-models.md. `google/gemma-4-31B-it` is the most popular model eomoe did not run (4.97M downloads, 4508 likes; HF tags it image-text-to-text, so it is missing from the text-generation lists). Its finetunes are trending too.
+
+- **Model:** unsloth `gemma-4-31B-it-Q4_K_M.gguf` (18.3 GB, sha256 38bd64c8...7f84), arch `gemma4`. 60 layers (every 6th global), 32 query heads, sliding-window layers 16 KV heads x 256, global layers 4 KV heads x 512 with K as V, a dense GELU MLP of 21504, no MoE. Only Q4_K and Q6_K (the Q4_0 file has Q4_1 tensors, which eomoe does not read).
+- **What llama.cpp does** (`src/models/gemma4.cpp`, dense branch): x = attn_out + post_ffw_norm(mlp(ffn_norm(attn_out))), then times layer_output_scale. The attention part is the 26B's.
+- **Plan:** the MLP loads as a one-expert MoE on `ffn_norm` (as dense Qwen3.8-27B does), so the expert cache and the CPU path carry what does not fit in 8 GB. The 26B-only norms and scales become an optional part of `GemmaLayer`; the layer end is `x = (x + post_ffw(mlp)) * out_scale`.
+- **Gate:** `tests/phase27_gemma4_31b.rs`: llama.cpp greedy oracle (GPU, `-ot ffn_(gate|up|down)=CPU`, `tools/capture_greedy_gptoss.py URL gemma4_31b`), floor from llama.cpp `-fa off` (`tools/measure_backend_floor.py`); prefill and token-by-token decode. The 26B gates must stay green.
+- **Done (2026-12-19):** gates88 green (52 ok lines, phase27 added to gates.sh).
+  - `GemmaLayer` keeps the 26B-only norms and scales in an optional `GemmaMoe`. A dense gemma4 layer (no `gemma4.expert_count`) loads its GELU MLP as a one-expert MoE on `ffn_norm` and ends with `x = (x + post_ffw(mlp)) * out_scale`.
+  - VRAM: 5.4 GB of attention and embedding weights stay resident. Each sequence's sliding-window KV rings take 1.4 GB at f16 or 0.7 GB at q8_0, so an 8 GB card holds one sequence at q8_0 KV with about 4K to 6K context (`serve --parallel 1 --ctx-size 4096`). f16 KV leaves too little for the minimum expert cache. When the rings do not fit, the error now says how much they need and to lower `--parallel` or `--kv-type`.
+  - Gate floor: q8_0 KV is the only setting that fits, so the floor is llama.cpp's own q8_0 KV run against the f16 golden: 2/108 flips (oracle gaps 0.21 and 0.26), mean 0.2651, worst 4.61. llama.cpp `-fa off` with f16 KV gives 0.2126. Tie 0.3, as on the 26B long golden.
+  - Gate result: prefill 0/108 flips, mean 0.2596; decode 0/108 flips, mean 0.2432 (both under 0.2651). The flips eomoe has are the same near-ties llama.cpp flips at q8_0 KV.
+  - Bench (tools/bench.py, 2 loads x 3 runs, `--ctx 4096`, 8000-char prompt, about 2.9K tokens, q8_0 KV on both): eomoe `--parallel 1` 328 / 2.3 tok/s; llama.cpp `-ot ffn_(gate|up|down)=CPU -np 1` 231 / 2.3; with layers 58 and 59 FFNs on the GPU 239 / 2.3. Prefill leads by 37%. Decode ties: both read the 12 GB of FFN weights from RAM every token (about 28 GB/s), so the RAM roof sets the speed.

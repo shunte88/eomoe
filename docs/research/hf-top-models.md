@@ -195,3 +195,179 @@ Best next: **dense gemma4 (Gemma 4 31B)** for user value. If the goal is the che
 - Whether the eomoe CPU expert path supports a GELU-gated FFN, and whether gemma4 kernels handle hidden 5376 and 16 kv heads.
 - The GGUF arch strings for Relic-Y2K-20B and Bienenelfe-Mini (no converter found in the local llama.cpp tree).
 - That refused dense archs fail exactly as described: read from code, not run.
+
+## 2026-12-19 follow-up: news digest models
+
+Question: the news digest of 2026-12-18/19 names three new models. Are they on HF, can eomoe run them, and which one should come after Phase 27 (dense Gemma 4 31B)?
+
+Method: HF API without a token (same URLs as above), `config.json` or `params.json` from each repo, the model cards, and GGUF header range reads (`curl -r 0-40000000`, deleted after) parsed for keys and tensor types. llama.cpp: the local oracle tree (commit db7654fe, 2026-12-05) and upstream master (commit 075e6c75, 2026-12-19). No builds, runs, or weight downloads.
+
+### What the digest got right
+
+| Digest claim | HF finding | Status |
+|---|---|---|
+| Mistral 5 Nano "NemoChonks", 95B / 7B active, Mistral AI + NVIDIA | `mistralai/NemoChonk-Nano-95B-A7B-Preview`, card title "Mistral 5 Nano - NemoChonk 95B (Preview)", 95.2B total, 6.7B active, "jointly pretrained with NVIDIA through the Nemotron Coalition" (https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/raw/main/README.md) | verified (it is a Preview) |
+| "Open Weight 5 license" | "Mistral 5 Ecosystem Open-Weight License" (https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/raw/main/LICENSE.md) | verified, name differs a little |
+| Nano AA Intelligence 35.6 | card says 35.7 | small mismatch |
+| Muse Glimmer 1.5, 30B dense multimodal, Apache 2.0, llama.cpp and ExecuTorch, DFlash 2 | `meta-models/Muse-Glimmer-1.5-30B`, 29.6B with vision encoder, Apache 2.0, "DFlash2 drafter", llama.cpp and ExecuTorch paths (https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/raw/main/README.md) | verified |
+| Glimmer scores (AA 34, Briefcase 1547, DeepSWE 74.1, ScreenSpot Pro 83.9, Chartography 78.0, VideoMME 66.0, AutomationBench 65.0) | same numbers on the card (ScreenSpot and Chartography are the "with Python" rows) | verified |
+| Glimmer memory and speed numbers (22.1 GB, 258.6 tok/s on RTX 5090, and so on) | not checked | unverified |
+| Cascade 3: 31.6B / 3B active, 1M context | `nvidia/Nemotron-Labs-Cascade-3-30B-A3B`: `safetensors.total` 31,577,937,344, `max_position_embeddings` 1048576 (https://huggingface.co/api/models/nvidia/Nemotron-Labs-Cascade-3-30B-A3B, https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/raw/main/config.json) | verified; benchmarks unverified |
+
+### Table: the three models
+
+| | NemoChonk Nano (Mistral 5 Nano) | Muse Glimmer 1.5 30B | Nemotron-Labs Cascade-3 30B-A3B |
+|---|---|---|---|
+| HF repo | mistralai/NemoChonk-Nano-95B-A7B-Preview | meta-models/Muse-Glimmer-1.5-30B | nvidia/Nemotron-Labs-Cascade-3-30B-A3B |
+| Created | 2026-12-16 | 2026-12-10 | 2026-12-18 |
+| Downloads / likes (base) | 15,516 / 1,602 | 4,645 / 552 | 1,392 / 163 |
+| Top GGUF downloads | unsloth 480,233; ggml-org 281,267 | meta-models 160,103; unsloth 134,024; ggml-org 53,601 | netprojects 0; Jpluethe 171 (no unsloth, bartowski, or ggml-org GGUF yet) |
+| License, local use | Mistral 5 Ecosystem Open-Weight (modified MIT). Local use OK. A "Model as a Service" business or a company over 1B USD revenue needs a commercial license (LICENSE.md section 2). | Apache 2.0. OK. | OpenMDW-1.1 (`cardData.license_name`, https://openmdw.ai/license/1-1/). Only the title was read; permissive by its name, terms unverified. |
+| HF arch | none (Mistral `params.json`, vLLM fork) | MuseGlimmerForConditionalGeneration (`muse_glimmer`) | NemotronHForCausalLM (`nemotron_h`) |
+| Type | hybrid MoE: Gated DeltaProduct + sparse MQA + latent MoE, 3-stream hyper-connections | dense transformer, SWA 3:1 global | hybrid MoE: Mamba-2 + GQA + MoE |
+| GGUF layers | 40 blocks: 32 GDP, 8 MQA; 28 MoE, 4 dense FFN | 52 | 52 (23 Mamba-2, 23 MoE, 6 attention) |
+| Hidden | 3072 | 6656 | 2688 |
+| Heads q / kv x dim | 16 / 1 x 256 (MQA) | 32 / 2 x 128 | 32 / 2 x 128 |
+| Linear / SSM part | GDP: 24 heads, k dim 128, v dim 64, conv 4, 3 Householder steps | none | Mamba-2: 64 heads x 64, state 128, 8 groups |
+| Experts | 512, top 10, ff 4096 in a 768 latent, 1 shared (ff 4096), relu2, sigmoid + bias, scale 3.16 | none (SwiGLU 19968) | 128, top 6, ff 1856, 1 shared (ff 3712), relu2, sigmoid, scale 2.5 |
+| Attention extras | DSA lightning indexer: 4 heads x 128, top 2048; NoPE | gated attention (sigmoid), QK-norm, RoPE on SWA layers only (theta 5e5), global layers NoPE, window 2048 | NoPE |
+| Vocab | 262,144 | 202,048 | 131,072 |
+| llama.cpp arch | `nemochonk`, merged 2026-12-17 (PR #35028), NOT in the local oracle tree | `muse-glimmer`, in the local tree (`src/llama-arch.cpp:84`) | `nemotron_h_moe`, in the local tree |
+| `tokenizer.ggml.pre` | `tekken-num3` | `inkling2` (meta-models, unsloth) or `llama4` (ggml-org) | `tekken` |
+| Text-only GGUF | yes, mmproj is a separate file | yes, mmproj is a separate file | text-only model |
+| Fits 8 GB + 50 GB | UD-IQ3_XXS 41.4 GB or UD-Q2_K_XL 38.3 GB yes; MXFP4 53.4 GB too tight | yes, any 4-bit (15.7 GB) | yes, IQ4_NL 18.0 GB |
+| eomoe effort | large | small to medium (after Phase 27) | small to medium (Phase 28 as planned) |
+| eomoe value | high, but Preview | high | medium |
+
+Sources for the table rows, by model:
+
+- NemoChonk: `params.json` (https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/raw/main/params.json: `dim` 3072, `n_heads` 16, `n_kv_heads` 1, `head_dim` 256, `moe.num_experts` 512, `num_experts_per_tok` 10, `expert_hidden_dim` 4096, `expert_latent_dim` 768, `routed_scale` 3.16, `renorm_strategy` NORMALIZED_SIGMOID, `dsa.topk` 2048, `gdp.num_householder` 3, `residual.wide_residual.num_residuals` 3, `nope` "nope", `ffn_type` squared_relu). GGUF header of unsloth `UD-IQ2_XXS` and ggml-org `MXFP4`: `nemochonk.block_count` 40, `attention.head_count_kv` array (1 on 8 layers), `expert_feed_forward_length` array (4096 on 28 layers), `moe_latent_size` 768, `expert_gating_func` 2, `router_bias_space` score, `hyper_connection.count` 3, `attention.indexer.*` 4 / 128 / 2048, `ssm.group_count` 24.
+- Glimmer: config.json (https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/raw/main/config.json: `layer_types` 3 sliding then 1 full, `layer_rope_theta` 0 on full layers, `sliding_window` 2048, `final_logit_softcapping` 20, `output_multiplier` 0.196, `qk_scale_factor` 3.87, `post_norm_eps` 1e-8). The text model equals Glimmer 1.0 except `max_position_embeddings` (131072 in https://huggingface.co/meta-models/Muse-Glimmer-30B/raw/main/config.json).
+- Cascade-3: config.json above and the existing section B. GGUF headers of netprojects `Q4_K_XL` and Jpluethe `cascade-3-Q4_K_M`.
+- Download counts: `https://huggingface.co/api/models?search=<name>&sort=downloads&direction=-1`, fetched 2026-12-19.
+
+Glimmer 1.0 note: `meta-models/Muse-Glimmer-30B` (2026-08-09) has 158,555 downloads and 2,179 likes, and `unsloth/Muse-Glimmer-30B-GGUF` has 381,559 downloads. Like Gemma 4 31B, it was missing from the lists above because its `pipeline_tag` is `image-text-to-text`. Same arch, so one module covers 1.0 and 1.5.
+
+### GGUF sizes on the Hub
+
+From `https://huggingface.co/api/models/<id>/tree/main?recursive=true`:
+
+- NemoChonk Nano, unsloth: UD-IQ2_XXS 26.8 GB, UD-Q2_K_XL 38.3, UD-IQ3_XXS 41.4, UD-Q3_K_XL 49.9, UD-Q4_K_XL 53.4 (2 parts), plus mmproj 3.3 and an MTP head 3.5 (Q8_0). ggml-org: Q2_K 44.2, MXFP4 53.4, mmproj 1.8, MTP 3.5.
+- Glimmer 1.5, meta-models: INT4-Q4_K 15.7 GB (the official QAD weights, stored losslessly in Q4_K, per GETTING_STARTED.md), drafter 1.9, mmproj 1.7. unsloth: UD-IQ2_XXS 10.7 to Q8_0 29.6 (UD-IQ4_XS and UD-Q4_K_XL 15.7, NVFP4 16.4). ggml-org: Q4_K_M 19.2, Q8_0 29.6.
+- Cascade-3, netprojects: IQ4_NL 18.0, Q4_K_XL 22.8, Q5_K_M 26.0, Q8_0 33.6. Jpluethe: Q4_0-experts-Q8_0 18.9, Q4_K_M 24.5.
+
+### Tensor types from the GGUF headers
+
+| File | Types | Not in eomoe `GgmlType` (`src/gguf.rs:20-46`) |
+|---|---|---|
+| NemoChonk ggml-org MXFP4 | MXFP4 (experts), Q8_0, BF16 (hc mix, indexer proj), F32 | none |
+| NemoChonk unsloth UD-IQ3_XXS | experts IQ3_XXS, IQ3_S, IQ2_S, Q3_K, Q2_K, MXFP4; rest Q5_K, Q6_K, Q8_0, BF16, F32 | IQ3_XXS, Q3_K, Q2_K |
+| NemoChonk unsloth UD-Q2_K_XL | experts IQ3_XXS, IQ3_S, IQ2_S, IQ2_XS, Q2_K; rest Q5_K, Q6_K, Q8_0, BF16, F32 | IQ3_XXS, IQ2_XS, Q2_K |
+| NemoChonk unsloth UD-IQ2_XXS | experts IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S; rest Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, F32 | IQ2_XS, IQ1_S |
+| Glimmer meta-models INT4-Q4_K | Q4_K everywhere, F32 norms | none |
+| Glimmer ggml-org Q4_K_M | Q4_K FFN, Q8_0 attention, gate, embeddings, output | none |
+| Glimmer unsloth UD-IQ4_XS | Q4_K, Q5_K, Q6_K, IQ3_S, IQ4_XS, F32 | none |
+| Cascade-3 netprojects Q4_K_XL | Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, Q8_0, F32 | **Q5_1** (load fails at `src/gguf.rs:424`) |
+| Cascade-3 Jpluethe Q4_K_M | Q5_0, Q8_0, Q4_K, F32 | none |
+
+Why Cascade-3 files are mostly Q5_0: k-quants need rows that are a multiple of 256. Cascade-3's widths 2688, 1856, and 3712 are not (2688 = 10.5 x 256), so llama.cpp swaps Q4_K to Q5_0, Q5_K to Q5_1, and Q6_K to Q8_0 (`src/llama-quant.cpp:461-482`, `:487-495`). Only `attn_output` and `ssm_out` (4096 wide input) keep k-quants. The same is true for every Nemotron 3 Nano and Cascade-3 GGUF, so Phase 28 needs Q5_0 (and Q5_1 for some files) in the Nemotron engine, not Q4_K for the experts.
+
+### Muse Glimmer 1.5: incorporation detail
+
+llama.cpp graph (`src/models/muse-glimmer.cpp`, local tree):
+
+1. Input: unweighted RMSNorm of the token embedding (`:69-71`).
+2. Per layer: `attn_norm`, Q/K/V, RMSNorm on q and k with weights the converter makes (q weight = `qk_scale_factor` 3.87, k weight = ones, `conversion/muse_glimmer.py:65-75`), NORM (interleaved) RoPE (`src/llama-model.cpp:3857`, `:3889`) only on sliding layers (`:13-14`; `rope_pattern = is_swa`), so global layers are NoPE. Window 2048.
+3. Attention output gate: `sigmoid(attn_gate @ attn_norm_out)` elementwise (4096 wide) on the attention output before `attn_output` (`:118-131`).
+4. Sandwich norms: `post_attention_norm` and `post_ffw_norm` with eps 1e-8 (hard-coded, `:64`), `ffn_norm` before a SwiGLU FFN (`:151`).
+5. Output: `output_norm`, lm_head, times `logit_scale` 0.196 (`:174`), then tanh softcap 20 (`:177-180`).
+
+eomoe changes (new arch `muse-glimmer` in `Weights::load`, `src/qwen3moe.rs:372`):
+
+- FFN offload: the SwiGLU FFN loads as a one-expert MoE, the dense qwen35 path (`src/qwen3moe.rs:427`). SwiGLU, so unlike Gemma 4 no GELU variant is needed.
+- Sliding RoPE plus global NoPE: the Flint per-layer pattern (`src/qwen3moe.rs:118`, `:468-470`) fits as is; Glimmer has no sinks.
+- Sandwich norms and softcap: the gemma4 code (`src/qwen3moe.rs:308-311`, `:585-586`; softcap `src/gpu.rs:2591`). New: eps 1e-8 for the post norms, and the `logit_scale` multiply before the softcap.
+- Attention gate: eomoe has per-head gates (Ling, `src/ling.rs:9`) and the qwen35 gate split out of `attn_q` (`src/qwen35.rs:9`). Glimmer needs a separate `attn_gate` matmul with an elementwise sigmoid. Small.
+- NORM rope: kernel exists (`src/gpu.rs:308`, used by GLM, `src/glm.rs:148`).
+- New: the unweighted embedding RMSNorm.
+- Tokenizer: both pre-types use the GPT-4o regex (`llama-vocab.cpp:2677-2689`), which eomoe has (`src/tokenizer.rs:11`, `:94`). `inkling2` adds `ignore_merges` and drops BOS (`special_bos_id = NULL`); `llama4` keeps BOS. Map both, and honor the BOS rule.
+- Chat template: uses `strftime_now`, `raise_exception`, and `reasoning_effort` (default `xhigh`) (config.json `chat_template_jinja`). eomoe registers the first two (`src/template.rs:44`, `:74`). The tool-call format was not read: unverified.
+- Quant types: none new.
+- Size budget (my arithmetic from the header shapes): FFN about 20.7B params (11.7 GB at Q4_K), attention and gate about 4.4B (2.5 GB), output 0.76 GB. So about 3.3 GB stays on the GPU and the FFN streams from RAM. KV is small: 13 global layers x 2 KV heads x 128, about 13 KB per token in f16, plus about 80 MB for the 39 sliding layers.
+
+Oracle recipe (local tree has the arch and `inkling2`, so no rebuild):
+
+```
+llama-server -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -ngl 99 \
+  -ot 'ffn_(gate|up|down)=CPU' -c 8192 -fa off --temp 0 --top-k 1
+```
+
+Same as Phase 27 (`STATUS.md:2850-2857`). Use the meta-models file (all Q4_K, official QAD weights). No `--mmproj`, no drafter.
+
+Risks:
+
+- Decode is RAM-bound, like Qwen3.8-27B (7.0 tok/s, `README.md:26`). The edge over llama.cpp may be in prefill only (estimate, not measured).
+- BOS: `inkling2` and `llama4` files tokenize differently. Gate against the same file the oracle used.
+- The DFlash-2 drafter is a new arch (`MODEL_ARCH.DFLASH`, `conversion/muse_glimmer.py:136-183`). eomoe has no DFlash; skip it.
+- Effort: **small to medium**, mostly glue on Phase 27 work. Value: **high** (Glimmer 1.0 plus 1.5 GGUFs pass 900K downloads; Apache 2.0; AA 34, above Qwen4-35B-A3B at 25 on Meta's card).
+
+### NemoChonk Nano (Mistral 5 Nano): incorporation detail
+
+llama.cpp support: merged upstream on 2026-12-17 (https://github.com/ggml-org/llama.cpp/pull/35028), MTP on 2026-12-18 (commit 3ea58b12). The arch is `nemochonk` (upstream `src/llama-arch.cpp:169`). The local oracle tree (2026-12-05) predates it, so the oracle needs a rebuild from upstream.
+
+Graph (upstream `src/models/nemochonk.cpp` at 075e6c75, https://github.com/ggml-org/llama.cpp/blob/075e6c75d97b12089026c8cfa78256ae3ba183da/src/models/nemochonk.cpp):
+
+- 3-stream hyper-connections: each sub-block reads `RMSNorm(sum_s w_read[s] * stream[s])` and writes `streams = mix (3x3) @ streams + w_write * update` (`build_trunk`). Output reads with `hc_head_read`. eomoe's qwen4exp hyper-connections are a different form (`hc_*_down`/`inject`/`up`, `src/qwen3moe.rs:289-293`), so this is new, but small math.
+- Gated DeltaProduct layers (`build_gdp`): q, k (x3), v (x3) after a conv-4 and SiLU, L2-normed q and k, `beta = sigmoid`, `g = softplus(alpha + dt_b) * A`; each token runs 3 delta-rule steps (decay on the first, read on the last); output `* silu(wg x)`, then grouped RMSNorm. llama.cpp reuses its delta-net kernel by expanding each token into 3 steps and padding v from 64 to 128. eomoe's qwen35 Gated DeltaNet (`src/qwen35.rs:4`, `:38`) could take the same trick. Medium.
+- Sparse MQA (`build_mqa`, `build_indexer_mask`): 1 KV head x 256, NoPE, and a lightning indexer (4 heads x 128, LayerNorm with bias) that keeps the top 2048 keys once the cache is longer than 2048. eomoe's qwen4exp QSA is block-pooled (`src/qwen3moe.rs:122-151`), so this indexer is new. Below 2048 tokens of context it is plain MQA, so a first version can gate short contexts only. Medium to large.
+- MoE (`build_moe`): router on a separate HC read (`hc_moe_read` then `ffn_pre_exp_norm`), latent_down to 768, 512 experts top 10 relu2 with a score bias, `ffn_routed_norm` on the latent sum, latent_up, plus a relu2 shared expert on the FFN read. Close to Bolt's latent MoE (`src/nemotron.rs:10`, `:35-36`, `:292-294`); new are the routed norm and the separate router input.
+- 4 dense relu2 FFN layers (first 2 and last 2), no gate.
+
+eomoe changes: a new engine next to `src/nemotron.rs` (or a nemotron.rs mode); a `main.rs:49` branch for `nemochonk`; a GDP kernel path; the indexer; HC streams; tokenizer pre `tekken-num3` (tekken regex with right-aligned 3-digit number groups, `llama-vocab.cpp:443-448` locally); a Mistral v15 chat template with reasoning effort (low, high, max; card). For quants, either the MXFP4 file (all types known to eomoe, MXFP4 from gpt-oss) or new IQ3_XXS, Q2_K, Q3_K for the unsloth files.
+
+Fit: experts are 28 x 512 x 2 x 768 x 4096, about 90B params (my arithmetic). At MXFP4 that is about 48 GB, so the 53.4 GB MXFP4 file leaves no room in the 50 GB fence. UD-IQ3_XXS (41.4 GB) or UD-Q2_K_XL (38.3 GB) fit, but need the new quant types. KV is tiny (8 MQA layers x 1 x 256).
+
+Oracle recipe (after rebuilding llama.cpp from upstream at or after 80ca635e):
+
+```
+llama-server -m NemoChonk-Nano-95B-A7B-Preview-UD-IQ3_XXS.gguf -ngl 99 \
+  -ot exps=CPU -c 8192 -fa off --temp 0 --top-k 1
+```
+
+No MTP file and no mmproj (the main GGUF refuses an MTP trunk unless loaded as a draft; `load_arch_tensors`).
+
+Risks:
+
+- Five new parts at once (GDP, indexer, HC, latent MoE variant, tokenizer); the largest module since Qwen4.
+- "Preview": weights and llama.cpp code may change (the MTP commit came a day after the model code).
+- License: fine for local use, but a hosted API for others counts as "Model as a Service" and needs a Mistral license (LICENSE.md section 2).
+- The MXFP4 file is the native format (`experts_fake_quant: mxfp4` in params.json) but too big for the fence; the smaller files are mixes of 5 or 6 expert types.
+- Effort: **large**. Value: **high** (480K unsloth GGUF downloads in about a day; card AA 35.7, above Qwen3.8-Flash-Next at 28.2, which eomoe runs at 22.7 tok/s, `README.md:15`).
+
+### Cascade-3: what is new since section B
+
+- `tokenizer.ggml.pre = tekken` in both community GGUFs (netprojects Q4_K_XL, Jpluethe Q4_K_M). eomoe accepts it (`src/tokenizer.rs:96`). This closes the unverified item above.
+- The GGUF has no `nemotron_h_moe.expert_gating_func` key, and `expert_used_count` is the scalar 6. Both confirm section B: `src/nemotron.rs:111-116` must default to sigmoid and accept a scalar.
+- `expert_weights_norm` true, `expert_weights_scale` 2.5, `expert_shared_count` 1, `rope.dimension_count` 84 (unused; no RoPE in `src/models/nemotron-h*.cpp`).
+- Exact types: see the tensor table. The Nemotron engine accepts only F32, Q8_0, NVFP4, IQ2_XXS (`src/nemotron_gpu.rs:302`) and IQ2_XXS streamed experts (`:347-348`). Phase 28 needs Q5_0 (kernels exist in the main engine: `mm8_q5_0_ids`, `gemm8_q5_0_ids`, `src/gpu.rs:267`, `:294`), Q4_K for `attn_output`/`ssm_out`, and Q8_0 experts. Q5_1 is optional (only some files). Best first target: Jpluethe Q4_K_M (Q5_0, Q8_0, Q4_K, F32) or the unsloth Nemotron-3-Nano Q4_K_M of the same size (types unverified).
+- GGUF coverage is thin: no unsloth, bartowski, or ggml-org Cascade-3 GGUF yet, and the top one has 171 downloads.
+
+Oracle recipe: local tree, `-ot exps=CPU -ngl 99 -c 8192 -fa off`, file netprojects IQ4_NL (18.0 GB) or Jpluethe Q4_K_M (24.5 GB).
+
+### Ranked recommendation after Phase 27
+
+| Rank | Model | Effort | Value | Why |
+|---|---|---|---|---|
+| 1 (Phase 28, keep) | Nemotron 3 Nano / Cascade-3 | Small to medium | Medium | Cheapest; MoE niche where eomoe leads llama.cpp by about 1.5x (`README.md:18-19`); tokenizer already done. Work is quant wiring (Q5_0 first) plus the two gate relaxations. Unblocks the 353K-download Nano too. |
+| 2 (Phase 29) | Muse Glimmer 1.5 (and 1.0) | Small to medium | High | Reuses Phase 27's dense offload directly (SwiGLU, no new quant). Parts all exist (Flint NoPE pattern, gemma4 sandwich norms and softcap, NORM rope). Speed edge likely small (RAM-bound decode). |
+| 3 (later) | NemoChonk Nano (Mistral 5 Nano) | Large | High | Most popular new model and strongest, but five new parts, a Preview, and a needed llama.cpp oracle rebuild. Wait for the non-Preview release; Phase 28's quant wiring and Bolt's latent MoE are the base. |
+
+If the goal is user reach rather than the cheapest win, swap 1 and 2: Glimmer has far more downloads, and Phase 27's code is fresh. Both are my judgment, not measured.
+
+### Unverified items (this follow-up)
+
+- Glimmer tool-call format and whether eomoe's minijinja handles its full template.
+- The OpenMDW-1.1 terms (only the title was read).
+- Types in the Cascade-3 IQ4_NL file and the unsloth Nemotron-3-Nano Q4_K_M (headers not read).
+- All speed and size estimates marked "my arithmetic" or "estimate".
+- Digest memory and speed claims for Glimmer, and Cascade-3 benchmark claims.

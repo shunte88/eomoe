@@ -304,18 +304,24 @@ pub struct Layer {
     pub clamp: [f32; 2],
 }
 
-/// gemma4's extra per-layer tensors. The MoE runs beside a dense GELU MLP (`Moe::shared`, input
-/// `mlp_norm`); the experts read `Layer::ffn_norm` (pre_ffw_norm_2); the router reads
-/// rms_norm(x) / sqrt(n_embd) * router_scale; down_scale multiplies each expert's output.
+/// gemma4's extra per-layer tensors. Dense gemma4 (31B): the GELU MLP is a one-expert MoE on
+/// `Layer::ffn_norm`, and the layer ends x = (x + post_ffw(mlp)) * out_scale.
 pub struct GemmaLayer {
     pub post_attn: TensorInfo,
+    pub post_ffw: TensorInfo,
+    pub out_scale: TensorInfo,
+    pub moe: Option<GemmaMoe>,
+}
+
+/// gemma4 26B-A4B: the MoE runs beside a dense GELU MLP (`Moe::shared`, input `mlp_norm`); the
+/// experts read `Layer::ffn_norm` (pre_ffw_norm_2); the router reads
+/// rms_norm(x) / sqrt(n_embd) * router_scale; down_scale multiplies each expert's output.
+pub struct GemmaMoe {
     pub mlp_norm: TensorInfo,
     pub post_mlp: TensorInfo,
     pub post_moe: TensorInfo,
-    pub post_ffw: TensorInfo,
     pub router_scale: TensorInfo,
     pub down_scale: TensorInfo,
-    pub out_scale: TensorInfo,
 }
 
 pub struct Weights {
@@ -416,7 +422,9 @@ impl Weights {
         };
         // Dense qwen35 (Qwen3.8-27B): each FFN is a one-expert MoE, so the expert cache and the
         // CPU hybrid path carry the FFNs that do not fit in VRAM.
-        let dense = arch == "qwen35";
+        // Dense gemma4 (31B) likewise: no expert_count.
+        let is_gemma = arch == "gemma4";
+        let dense = arch == "qwen35" || (is_gemma && g.u64("gemma4.expert_count").is_none());
         // The trailing MTP (nextn) blocks are not part of the forward pass.
         let n_layer = u("block_count")? - u("nextn_predict_layers").unwrap_or(0);
         let recurrent: Vec<bool> = match g.arr(&format!("{arch}.attention.recurrent_layers")) {
@@ -425,7 +433,6 @@ impl Weights {
             Some(a) => a.iter().map(|v| matches!(v, crate::gguf::Value::Bool(true))).collect(),
             None => (0..n_layer).map(|i| qwen35.is_some() && (i + 1) % u("full_attention_interval").unwrap_or(4) != 0).collect(),
         };
-        let is_gemma = arch == "gemma4";
         let n_dense = if glm.is_some() || flint { u("leading_dense_block_count").unwrap_or(0) } else { 0 };
         let n_embd = u("embedding_length")?;
         let n_head = u("attention.head_count")?;
@@ -533,7 +540,7 @@ impl Weights {
                         "hc_ffn_norm"
                     } else if (oai || is_q35) && !ling {
                         "post_attention_norm"
-                    } else if is_gemma {
+                    } else if is_gemma && !dense {
                         "pre_ffw_norm_2"
                     } else {
                         "ffn_norm"
@@ -554,7 +561,7 @@ impl Weights {
                     sinks: if oai || flint { Some(b("attn_sinks")?) } else { None },
                     moe: if i < n_dense || mtp {
                         None
-                    } else if is_gemma {
+                    } else if is_gemma && !dense {
                         // gate | up fused per expert: rows [gate (ff) | up (ff)] of expert ex.
                         let gu = b("ffn_gate_up_exps")?;
                         Some(Moe { router: b("ffn_gate_inp")?, gate: gu.clone(), up: gu, down: b("ffn_down_exps")?, sel_bias: None, shared: Some([b("ffn_gate")?, b("ffn_up")?, b("ffn_down")?]), shared_gate: None })
@@ -576,13 +583,19 @@ impl Weights {
                     gemma: if is_gemma {
                         Some(GemmaLayer {
                             post_attn: b("post_attention_norm")?,
-                            mlp_norm: b("ffn_norm")?,
-                            post_mlp: b("post_ffw_norm_1")?,
-                            post_moe: b("post_ffw_norm_2")?,
                             post_ffw: b("post_ffw_norm")?,
-                            router_scale: t(format!("blk.{i}.ffn_gate_inp.scale"))?,
-                            down_scale: t(format!("blk.{i}.ffn_down_exps.scale"))?,
                             out_scale: b("layer_output_scale")?,
+                            moe: if dense {
+                                None
+                            } else {
+                                Some(GemmaMoe {
+                                    mlp_norm: b("ffn_norm")?,
+                                    post_mlp: b("post_ffw_norm_1")?,
+                                    post_moe: b("post_ffw_norm_2")?,
+                                    router_scale: t(format!("blk.{i}.ffn_gate_inp.scale"))?,
+                                    down_scale: t(format!("blk.{i}.ffn_down_exps.scale"))?,
+                                })
+                            },
                         })
                     } else {
                         None
@@ -668,8 +681,8 @@ impl Weights {
             _ => {
                 let mut r = route(logits, n, k);
                 // gemma4: the per-expert output scale folds into the routing weight.
-                if let Some(gl) = &self.layers[li].gemma {
-                    let s = self.g.f32s(&gl.down_scale);
+                if let Some(gm) = self.layers[li].gemma.as_ref().and_then(|g| g.moe.as_ref()) {
+                    let s = self.g.f32s(&gm.down_scale);
                     r.iter_mut().flatten().for_each(|(ex, w)| *w *= s[*ex]);
                 }
                 r

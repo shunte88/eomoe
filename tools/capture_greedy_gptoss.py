@@ -3,7 +3,7 @@
 running llama-server (GPU, experts on CPU), into tests/golden/greedy_gpt-oss.json.
 
   llama-server -m gpt-oss-20b-MXFP4.gguf -ngl 99 -ot exps=CPU -c 4096 --port 8099 --jinja
-  python3 -I tools/capture_greedy_gptoss.py [base_url] [name]   (name: gpt-oss, or glm / qwen36 / qwen38 / coder-next / gemma4 / bonsai / bolt / flint -> greedy_<name>.json)
+  python3 -I tools/capture_greedy_gptoss.py [base_url] [name]   (name: gpt-oss, or glm / qwen36 / qwen38 / coder-next / gemma4 / gemma4_31b / bonsai / bolt / flint -> greedy_<name>.json)
 
 Chat prompts go through the server's own template; two are longer than the 128-token window.
 """
@@ -41,12 +41,12 @@ def post(path, body):
 
 def main():
     # GLM and Qwen3.6: thinking off, so the 32 tokens are answer text.
-    kw = {"chat_template_kwargs": {"enable_thinking": False}} if NAME in ("glm", "qwen36", "qwen38", "gemma4", "bonsai", "bolt", "flint") or NAME.startswith("qwen4") else {}
+    kw = {"chat_template_kwargs": {"enable_thinking": False}} if NAME in ("glm", "qwen36", "qwen38", "bonsai", "bolt", "flint") or NAME.startswith(("qwen4", "gemma4")) else {}
     prompts = [post("/apply-template", {"messages": [{"role": "user", "content": c}], **kw})["prompt"] for c in CHATS] + RAW
     out = []
     for p in prompts:
         # gemma4 is never served without <bos> (llama.cpp forces add_bos): raw prompts get it too.
-        bos = NAME == "gemma4" and p in RAW
+        bos = NAME.startswith("gemma4") and p in RAW
         toks = post("/tokenize", {"content": p, "add_special": bos, "parse_special": True})["tokens"]
         r = post("/completion", {"prompt": toks, "n_predict": 32, "temperature": 0, "top_k": 1,
                                  "n_probs": 5, "cache_prompt": False, "return_tokens": True})

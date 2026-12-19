@@ -122,6 +122,14 @@ pub const GEMMA4_LONG_FLOOR_MEAN: f64 = 0.1902;
 /// 0.29 margin (18710 vs 2455) is a tie at that noise.
 pub const GEMMA4_LONG_TIE: f32 = 0.3;
 
+/// Gemma 4 31B Q4_K_M (dense gemma4; tests/golden/greedy_gemma4_31b.json, 108 steps, f16 KV). An
+/// 8 GB card only fits it with q8_0 KV, so the floor is llama.cpp's own q8_0 KV run (GPU, `-fa on
+/// -ctk q8_0 -ctv q8_0 -ot ffn_(gate|up|down)=CPU`): 2/108 flips (oracle gaps 0.21 and 0.26, hence
+/// the tie), top-5 set differs on 42 steps, mean |dlogprob| 0.2651, worst 4.61. Its f16 `-fa off`
+/// floor is 0.2126.
+pub const GEMMA4_31B_TIE: f32 = 0.3;
+pub const GEMMA4_31B_FLOOR_MEAN: f64 = 0.2651;
+
 /// Recursive Flint 1.1 Q4_K_M (tests/golden/greedy_flint.json, 160 steps): llama.cpp's `-fa off`
 /// floor (GPU, `-ot exps=CPU`, top 200) 6/160 flips, mean |dlogprob| 0.3056. The model is chaotic
 /// at its decision points: llama.cpp flips its own top-1 at golden margins up to 1.144, and fa-off
