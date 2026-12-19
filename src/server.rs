@@ -371,7 +371,7 @@ impl App {
         let mut split = if !chat_out {
             Split::Qwen(Splitter::new(has_tools))
         } else if self.harmony {
-            Split::Harmony(Harmony::new(has_tools))
+            Split::Harmony(Harmony::new(&chat.tools))
         } else if self.think.is_some() || self.dialect == Dialect::Gemma {
             Split::Think(ThinkSplit::new(think_open, has_tools, self.dialect))
         } else {

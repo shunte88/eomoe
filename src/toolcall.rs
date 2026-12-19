@@ -294,6 +294,30 @@ fn schema_props<'a>(tools: &'a serde_json::Value, name: &str) -> Option<&'a serd
         .map(|f| &f["parameters"]["properties"])
 }
 
+/// Is `name` one of the request's tools?
+pub fn declared(tools: &serde_json::Value, name: &str) -> bool {
+    schema_props(tools, name).is_some()
+}
+
+/// Muse Glimmer's calls: `<atem:invoke name="N">` blocks of `<atem:parameter name="K">V
+/// </atem:parameter>`, V typed by the tool's schema (llama.cpp common/parsers/muse-glimmer.cpp).
+pub fn parse_atem(s: &str, tools: &serde_json::Value) -> Vec<ToolCall> {
+    let mut calls = vec![];
+    for inv in s.split("<atem:invoke name=\"").skip(1) {
+        let Some((name, mut b)) = inv.split_once("\">") else { continue };
+        let schema = schema_props(tools, name);
+        let mut args = vec![];
+        while let Some((_, r)) = b.split_once("<atem:parameter name=\"") {
+            let Some((key, r)) = r.split_once("\">") else { break };
+            let Some((v, r)) = r.split_once("</atem:parameter>") else { break };
+            args.push(format!("{}:{}", json_str(key), typed(v, schema.and_then(|s| s[key]["type"].as_str()))));
+            b = r;
+        }
+        calls.push(ToolCall { name: name.to_owned(), arguments: format!("{{{}}}", args.join(",")) });
+    }
+    calls
+}
+
 /// Without up to two trailing newlines.
 fn strip_nl(s: &str) -> &str {
     let s = s.strip_suffix('\n').unwrap_or(s);

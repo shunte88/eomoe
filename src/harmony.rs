@@ -3,9 +3,11 @@
 //! analysis channel is reasoning, final and commentary are content, and a `to=functions.NAME`
 //! recipient makes the body a tool call's JSON arguments (ended by `<|call|>`, an EOG token).
 //! Muse Glimmer writes the same shape with recipients for channels: `to=self` reasoning, `to=user`
-//! the answer, each message ended by `<|eom|>`.
+//! the answer, each message ended by `<|eom|>`; a declared tool's name as recipient makes the body
+//! an `<atem:function_calls>` block (llama.cpp common/parsers/muse-glimmer.cpp), several calls
+//! joined by `<|eom|>`.
 
-use crate::toolcall::ToolCall;
+use crate::toolcall::{self, ToolCall};
 
 #[derive(Debug, PartialEq)]
 enum Kind {
@@ -20,14 +22,17 @@ pub struct Harmony {
     held: String,
     /// None: in a header.
     kind: Option<Kind>,
-    tools: bool,
+    /// The request's tools (JSON array; null when none).
+    tools: serde_json::Value,
+    /// Finished calls (Glimmer: a call ended by `<|eom|>` before the next).
+    calls: Vec<ToolCall>,
 }
 
 const ENDS: [&str; 2] = ["<|end|>", "<|eom|>"];
 
 impl Harmony {
-    pub fn new(tools: bool) -> Self {
-        Self { held: String::new(), kind: None, tools }
+    pub fn new(tools: &serde_json::Value) -> Self {
+        Self { held: String::new(), kind: None, tools: tools.clone(), calls: vec![] }
     }
 
     /// Feed generated text; returns (reasoning, content) safe to stream now.
@@ -41,7 +46,14 @@ impl Harmony {
                     self.kind = Some(self.header(&self.held[..p]));
                     self.held.drain(..p + "<|message|>".len());
                 }
-                Some(Kind::Call(_)) => break,
+                Some(Kind::Call(name)) => {
+                    let Some(p) = ENDS.iter().filter_map(|e| self.held.find(e)).min() else { break };
+                    let body = self.held[..p].to_owned();
+                    self.held.drain(..p + 7); // both end markers are 7 bytes
+                    let calls = self.call(name, &body);
+                    self.calls.extend(calls);
+                    self.kind = None;
+                }
                 Some(k) => {
                     let (end, cut) = match ENDS.iter().filter_map(|e| self.held.find(e)).min() {
                         Some(p) => (true, p),
@@ -66,12 +78,26 @@ impl Harmony {
     }
 
     /// End of generation: (reasoning, content) still held, and the tool call if any.
-    pub fn finish(self) -> (String, String, Vec<ToolCall>) {
-        match self.kind {
-            Some(Kind::Reasoning) => (self.held, String::new(), vec![]),
-            Some(Kind::Content) => (String::new(), self.held, vec![]),
-            Some(Kind::Call(name)) => (String::new(), String::new(), vec![ToolCall { name, arguments: self.held.trim_end().to_owned() }]),
-            _ => (String::new(), String::new(), vec![]),
+    pub fn finish(mut self) -> (String, String, Vec<ToolCall>) {
+        let held = std::mem::take(&mut self.held);
+        match &self.kind {
+            Some(Kind::Reasoning) => (held, String::new(), self.calls),
+            Some(Kind::Content) => (String::new(), held, self.calls),
+            Some(Kind::Call(name)) => {
+                let last = self.call(name, &held);
+                self.calls.extend(last);
+                (String::new(), String::new(), self.calls)
+            }
+            _ => (String::new(), String::new(), self.calls),
+        }
+    }
+
+    /// A call's body: gpt-oss JSON arguments, or Glimmer's `<atem:function_calls>` block.
+    fn call(&self, name: &str, body: &str) -> Vec<ToolCall> {
+        if body.trim_start().starts_with("<atem:") {
+            toolcall::parse_atem(body, &self.tools)
+        } else {
+            vec![ToolCall { name: name.to_owned(), arguments: body.trim_end().to_owned() }]
         }
     }
 
@@ -81,10 +107,12 @@ impl Harmony {
         let word = |s: &str| s.split(|c: char| c.is_whitespace() || c == '<').next().unwrap_or("").to_owned();
         if let Some(p) = h.find("to=") {
             let to = word(&h[p + 3..]);
+            let has = !self.tools.as_array().is_none_or(|t| t.is_empty());
             return match (to.as_str(), to.strip_prefix("functions.")) {
                 ("self", _) => Kind::Reasoning,
                 ("user", _) => Kind::Content,
-                (_, Some(name)) if self.tools => Kind::Call(name.to_owned()),
+                (_, Some(name)) if has => Kind::Call(name.to_owned()),
+                (name, None) if toolcall::declared(&self.tools, name) => Kind::Call(name.to_owned()),
                 _ => Kind::Drop,
             };
         }
@@ -102,7 +130,12 @@ mod tests {
 
     /// (reasoning, content, calls) from `out` streamed a char at a time.
     fn run(out: &str, tools: bool) -> (String, String, Vec<ToolCall>) {
-        let mut h = Harmony::new(tools);
+        let tools = if tools {
+            serde_json::json!([{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}}])
+        } else {
+            serde_json::Value::Null
+        };
+        let mut h = Harmony::new(&tools);
         let (mut r, mut c) = (String::new(), String::new());
         for ch in out.chars() {
             let (a, b) = h.push(&ch.to_string());
@@ -137,6 +170,17 @@ mod tests {
         // Without tools a call is unsolicited and dropped.
         let out = "<|channel|>analysis<|message|>Need the weather.<|end|><|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{\"city\":\"Paris\"}";
         assert_eq!(run(out, false), ("Need the weather.".into(), String::new(), vec![]));
+    }
+
+    #[test]
+    fn glimmer_atem_calls() {
+        let call = |a: &str| ToolCall { name: "get_weather".into(), arguments: a.into() };
+        let atem = |city: &str| format!("<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">{city}</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+        let out = format!(" to=self<|message|>Need the weather.<|eom|>{}<|eom|>{}", atem("Paris"), atem("New York"));
+        let want = vec![call("{\"city\":\"Paris\",\"days\":3}"), call("{\"city\":\"New York\",\"days\":3}")];
+        assert_eq!(run(&out, true), ("Need the weather.".into(), String::new(), want));
+        // An undeclared recipient is not a call.
+        assert_eq!(run(&out, false), ("Need the weather.".into(), String::new(), vec![]));
     }
 
     #[test]
