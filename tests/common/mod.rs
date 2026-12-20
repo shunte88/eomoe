@@ -409,3 +409,11 @@ pub const NANO_FLOOR_MEAN: f64 = 0.1312;
 /// steps, mean |dlogprob| 0.0861, worst 1.77 (tools/measure_backend_floor.py).
 pub const GLIMMER_TIE: f32 = 0.1;
 pub const GLIMMER_FLOOR_MEAN: f64 = 0.0861;
+
+/// Qwen3-14B Q4_K_M (tests/golden/greedy_qwen3_14b.json, 111 steps): llama.cpp `-fa off` vs the
+/// golden, 1/111 flips (golden margin 0.011), mean |dlogprob| 0.0910, worst 1.52 (half the FFNs
+/// on the GPU: 0.0926). Both llama.cpp runs quantize activations to 8 bits; eomoe's f32 GPU and
+/// its f32 CPU reference both land at 0.102-0.109 and both flip case 1 step 21 (golden margin
+/// 0.234), so the tie is 0.25 and the gates bound the mean at 1.25-1.3x (as Qwen4's).
+pub const QWEN3_14B_TIE: f32 = 0.25;
+pub const QWEN3_14B_FLOOR_MEAN: f64 = 0.0910;

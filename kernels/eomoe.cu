@@ -2009,6 +2009,25 @@ __device__ __forceinline__ void q8dec_q4_k(const uint32_t* w, int j, uint32_t* q
 #pragma unroll
     for (int c = 0; c < 8; c++) q[c] = (w[4 + c] >> (4 * (s & 1))) & 0x0F0F0F0Fu;
 }
+// Q6_K (210-byte blocks, 2-byte aligned; S16: a scale per 16, the second in *sc_hi): sub-block
+// s = j & 7 (half h = s / 4, quarter c = s % 4) is ql 64h+32(c&1).. (nibble c / 2), qh 128+32h..
+// (bits 2c), int8 scales 192+8h+2c and +1, f16 d at 208. Raw words (each with the next, for the
+// funnel shift): ql 0-8, qh 9-17, scales 18-19, d 20-21 (capped at word 52, the block's last).
+__device__ __forceinline__ const uint8_t* q8blk_q6_k(const uint8_t* row, int j) { return row + (j >> 3) * 210; }
+__device__ __forceinline__ int woff_q6_k(int j, int i) {
+    const int s = j & 7, h = s >> 2, c = s & 3, qlw = 16 * h + 8 * (c & 1), sw = 48 + 2 * h + (c >> 1);
+    return i < 9 ? qlw + i : i < 18 ? 32 + 8 * h + i - 9 : i < 20 ? sw + i - 18 : 52;
+}
+__device__ __forceinline__ void q8dec_q6_k(const uint32_t* w, int j, uint32_t* q, float* sc, float* sc_hi) {
+    const int c = j & 3;
+    const float d = __half2float(__ushort_as_half((unsigned short)(w[20] & 0xFFFF)));
+    const uint32_t s2 = w[18] >> (16 * (c & 1));
+    *sc = d * (float)(int8_t)(s2 & 0xFF);
+    *sc_hi = d * (float)(int8_t)((s2 >> 8) & 0xFF);
+#pragma unroll
+    for (int u = 0; u < 8; u++)
+        q[u] = __vsub4(((w[u] >> (4 * (c >> 1))) & 0x0F0F0F0Fu) | (((w[9 + u] >> (2 * c)) & 0x03030303u) << 4), 0x20202020u);
+}
 // 4 8x8 b16 matrices from shared; lane i gives the row address of matrix i / 8, row i % 8.
 __device__ __forceinline__ void ldsm4(uint32_t* r, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
@@ -2394,6 +2413,8 @@ GEMM_I8W(iq4_nl, 1, false, , 5, woff_lin)
 GEMM_I8W(q5_0, 1, false, , 6, woff_lin)
 GEMM_I8X(iq2_s, 1, false, , 9, woff_iq2_s, true)
 GEMM_I8X(iq3_s, 1, false, , 10, woff_iq3_s, false)
+// Q6_K (the dense FFN's ffn_down in Q4_K_M files, attn_v): x at two levels.
+GEMM_I8X(q6_k, 1, false, , 22, woff_q6_k, true)
 // Q4_K at two levels with mins (G8_SMEM_M(GB_T, 2, 12) bytes): x from quant_x8 qb 2.
 extern "C" __global__ void __launch_bounds__(256) gemm8_q4_k(const uint8_t* w, unsigned long long row_bytes, int k,
                                                            const uint32_t* x8, float* y, int n_rows, int T) {

@@ -110,7 +110,8 @@ impl Splitter {
 /// and `<tool_call>` blocks in GLM's tags or Qwen3-Coder's (llama.cpp's auto parser). gemma4: the
 /// model opens reasoning itself with `<|channel>thought`, closed by `<channel|>` or a tool call.
 pub struct ThinkSplit {
-    /// gemma4: the output so far while it may still open `<|channel>thought`.
+    /// The output so far while it may still open reasoning itself (gemma4 `<|channel>thought`,
+    /// Qwen3 `<think>` when the prompt left it closed).
     lead: Option<String>,
     /// Some: still in reasoning, holding a possible partial end tag.
     think: Option<String>,
@@ -126,20 +127,21 @@ const GEMMA_THINK_END: [&str; 2] = ["<channel|>", "<|tool_call>"];
 impl ThinkSplit {
     pub fn new(thinking: bool, tools: bool, dialect: Dialect) -> Self {
         let gemma = dialect == Dialect::Gemma;
-        Self { lead: gemma.then(String::new), think: thinking.then(String::new), calls: Splitter { dialect, ..Splitter::new(tools) } }
+        Self { lead: (gemma || !thinking).then(String::new), think: thinking.then(String::new), calls: Splitter { dialect, ..Splitter::new(tools) } }
     }
 
     /// Feed generated text; returns (reasoning, content) safe to stream now.
     pub fn push(&mut self, delta: &str) -> (String, String) {
+        let open = if self.calls.dialect == Dialect::Gemma { GEMMA_THINK } else { "<think>" };
         if let Some(l) = &mut self.lead {
             l.push_str(delta);
             let t = l.trim_start();
             // Undecided until the text departs from the tag, or reasoning text follows it.
-            if GEMMA_THINK.starts_with(t) || t.strip_prefix(GEMMA_THINK).is_some_and(|r| r.trim().is_empty()) {
+            if open.starts_with(t) || t.strip_prefix(open).is_some_and(|r| r.trim().is_empty()) {
                 return (String::new(), String::new());
             }
             let l = self.lead.take().unwrap();
-            return match l.trim_start().strip_prefix(GEMMA_THINK) {
+            return match l.trim_start().strip_prefix(open) {
                 Some(r) => {
                     self.think = Some(String::new());
                     self.push(r.trim_start())
@@ -172,7 +174,8 @@ impl ThinkSplit {
         if let Some(l) = self.lead {
             // Ended undecided: an empty reasoning opener, or short content.
             let t = l.trim_start();
-            let opener = GEMMA_THINK.starts_with(t) || t.starts_with(GEMMA_THINK);
+            let open = if self.calls.dialect == Dialect::Gemma { GEMMA_THINK } else { "<think>" };
+            let opener = open.starts_with(t) || t.starts_with(open);
             return (String::new(), if opener { String::new() } else { l }, vec![]);
         }
         match self.think {
@@ -328,7 +331,18 @@ fn strip_nl(s: &str) -> &str {
 
 /// Every complete `<function=…>` block, in order.
 pub fn parse(s: &str, tools: &serde_json::Value) -> Vec<ToolCall> {
-    calls(s, tools, false)
+    if s.contains("<function=") {
+        return calls(s, tools, false);
+    }
+    // Qwen3 (non-Coder): Hermes JSON `<tool_call>{"name", "arguments"}</tool_call>`, declared tools only.
+    // ponytail: parsed whole at the end, not streamed; stream it if clients want live arguments.
+    s.split("<tool_call>").skip(1).filter_map(|b| {
+        let v: serde_json::Value = serde_json::from_str(b.split("</tool_call>").next()?.trim()).ok()?;
+        let name = v["name"].as_str()?;
+        schema_props(tools, name)?;
+        let a = &v["arguments"];
+        Some(ToolCall { name: name.into(), arguments: a.as_str().map_or_else(|| a.to_string(), str::to_owned) })
+    }).collect()
 }
 
 /// Ends of a parameter's value; a held-back suffix of the value may grow into one.
@@ -542,5 +556,19 @@ mod tests {
         let mut g = ThinkSplit::new(false, false, Dialect::Gemma);
         assert_eq!(g.push("<|channel>thought\n"), (String::new(), String::new()));
         assert_eq!(g.finish(&tools()), (String::new(), String::new(), vec![]));
+    }
+    #[test]
+    fn qwen3_opens_think_itself() {
+        // Qwen3 (dense) leaves `<think>` for the model to emit.
+        let mut g = ThinkSplit::new(false, true, Dialect::Qwen);
+        let (mut r, mut c) = (String::new(), String::new());
+        for d in ["<th", "ink>\n", "Hm.", "</think>\n\n", "Hi.", "<tool_call>\n{\"name\": \"shell\", \"arguments\": {}}\n</tool_call>"] {
+            let (a, b) = g.push(d);
+            (r, c) = (r + &a, c + &b);
+        }
+        let (_, rest, calls) = g.finish(&tools());
+        assert_eq!((r.trim(), c.trim(), rest.as_str(), calls.len()), ("Hm.", "Hi.", "", 1));
+        let mut g = ThinkSplit::new(false, false, Dialect::Qwen);
+        assert_eq!(g.push("<b>Paris"), (String::new(), "<b>Paris".into()));
     }
 }

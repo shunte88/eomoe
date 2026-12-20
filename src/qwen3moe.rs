@@ -375,7 +375,7 @@ pub struct Mtp {
 impl Weights {
     pub fn load(g: Gguf) -> Result<Self, String> {
         let arch = g.str("general.architecture").unwrap_or("").to_string();
-        if !["qwen3moe", "gpt-oss", "deepseek2", "qwen35moe", "qwen3next", "qwen35", "qwen4exp", "gemma4", "flint", "bailingmoe3", "muse-glimmer"].contains(&arch.as_str()) {
+        if !["qwen3moe", "gpt-oss", "deepseek2", "qwen35moe", "qwen3next", "qwen35", "qwen4exp", "gemma4", "flint", "bailingmoe3", "muse-glimmer", "qwen3"].contains(&arch.as_str()) {
             return Err(format!("unsupported architecture {arch:?}"));
         }
         let oai = arch == "gpt-oss";
@@ -429,9 +429,9 @@ impl Weights {
         };
         // Dense qwen35 (Qwen3.8-27B): each FFN is a one-expert MoE, so the expert cache and the
         // CPU hybrid path carry the FFNs that do not fit in VRAM.
-        // Dense gemma4 (31B) likewise: no expert_count.
+        // Dense gemma4 (31B) and qwen3 (Qwen3-14B / 32B) likewise.
         let is_gemma = arch == "gemma4";
-        let dense = arch == "qwen35" || glim || (is_gemma && g.u64("gemma4.expert_count").is_none());
+        let dense = arch == "qwen35" || arch == "qwen3" || glim || (is_gemma && g.u64("gemma4.expert_count").is_none());
         // The trailing MTP (nextn) blocks are not part of the forward pass.
         let n_layer = u("block_count")? - u("nextn_predict_layers").unwrap_or(0);
         let recurrent: Vec<bool> = match g.arr(&format!("{arch}.attention.recurrent_layers")) {
@@ -530,6 +530,15 @@ impl Weights {
                 let (is_glm, is_q35, delta) = (hp.glm.is_some(), hp.qwen35.is_some(), recurrent.get(i).copied().unwrap_or(false));
                 let qwen = |s: &str| if oai || is_glm || delta { Ok(None) } else { b(s).map(Some) };
                 let clamp = |k: &str| g.arr(&format!("bailingmoe3.{k}")).and_then(|a| match a.get(i) { Some(crate::gguf::Value::F64(v)) => Some(*v as f32), _ => None }).unwrap_or(0.0);
+                let ffn_norm = if qwen4 {
+                    "hc_ffn_norm"
+                } else if (oai || is_q35) && !ling {
+                    "post_attention_norm"
+                } else if is_gemma && !dense {
+                    "pre_ffw_norm_2"
+                } else {
+                    "ffn_norm"
+                };
                 Ok(Layer {
                     attn_norm: b(if qwen4 { "hc_attn_norm" } else { "attn_norm" })?,
                     attn: if delta {
@@ -558,15 +567,7 @@ impl Weights {
                     wo: b(if delta && !ling { "ssm_out" } else { "attn_output" })?,
                     q_norm: qwen("attn_q_norm")?,
                     k_norm: qwen("attn_k_norm")?,
-                    ffn_norm: b(if qwen4 {
-                        "hc_ffn_norm"
-                    } else if (oai || is_q35) && !ling {
-                        "post_attention_norm"
-                    } else if is_gemma && !dense {
-                        "pre_ffw_norm_2"
-                    } else {
-                        "ffn_norm"
-                    })?,
+                    ffn_norm: b(ffn_norm)?,
                     hc: match (qwen4, b("hc_attn_down_inject")) {
                         (false, _) => None,
                         (true, Ok(a)) => Some([a, b("hc_attn_up")?, b("hc_ffn_down_inject")?, b("hc_ffn_up")?]),
@@ -592,7 +593,7 @@ impl Weights {
                         Some(Moe {
                             // ponytail: a dense layer's "router" is any F32 n_embd vector; one
                             // expert softmaxes to weight 1 whatever the logit.
-                            router: b(if dense { "post_attention_norm" } else { "ffn_gate_inp" })?,
+                            router: b(if dense { ffn_norm } else { "ffn_gate_inp" })?,
                             gate: b(&format!("ffn_gate{x}"))?,
                             up: b(&format!("ffn_up{x}"))?,
                             down: b(&format!("ffn_down{x}"))?,

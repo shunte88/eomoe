@@ -58,6 +58,8 @@ const fn g8_smem_rw(nt: usize, kb: usize, rw: usize, s16: bool) -> usize {
 /// gemm8_q4_k_l1's and gemm8_q4_k's dynamic shared memory (eomoe.cu G8_SMEM_L1M / G8_SMEM_M (GB_T, 2, 12)).
 const G8_SMEM_Q4K_L1: usize = 8 * ((128 + GEMM_T) * 20 + 4 * GEMM_T + 12 * 128 + 4 * 128);
 const G8_SMEM_Q4K: usize = 8 * ((128 + 2 * GEMM_T) * 20 + 2 * GEMM_T + 12 * 128 + 4 * 128 + GEMM_T);
+/// gemm8_q6_k's: 22 raw words per row and step, a scale per 16.
+const G8_SMEM_Q6K: usize = g8_smem_rw(GEMM_T, 1, 22, true);
 /// gemm8_q4_k_t64's: G8_SMEM_M(GB_TI, 2, 12).
 const G8_SMEM_Q4K_T64: usize = 8 * ((128 + 2 * GEMM_TI) * 20 + 2 * GEMM_TI + 12 * 128 + 4 * 128 + GEMM_TI);
 
@@ -261,6 +263,7 @@ struct Kernels {
     gemm_q5_k: CudaFunction,
     mm8_iq2_s: CudaFunction,
     gemm8_iq2_s: CudaFunction,
+    gemm8_q6_k: CudaFunction,
     mul_sigmoid_heads: CudaFunction,
     swiglu_clamp: CudaFunction,
     mm8_iq4_nl_ids: CudaFunction,
@@ -757,6 +760,7 @@ impl GpuModel {
             gemm_q5_k: f("gemm_q5_k")?,
             mm8_iq2_s: f("mm8_iq2_s")?,
             gemm8_iq2_s: f("gemm8_iq2_s")?,
+            gemm8_q6_k: f("gemm8_q6_k")?,
             mul_sigmoid_heads: f("mul_sigmoid_heads")?,
             swiglu_clamp: f("swiglu_clamp")?,
             mm8_iq4_nl_ids: f("mm8_iq4_nl_ids")?,
@@ -842,7 +846,7 @@ impl GpuModel {
         for (f, nt, ty, l1) in [(&k.gemm8_q2_0_t64, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_q2_0_l1, GEMM_T, GgmlType::Q2_0, true), (&k.gemm8_q2_0_ids, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_mxfp4, GEMM_T, GgmlType::MXFP4, false), (&k.gemm8_mxfp4_ids, GEMM_TI, GgmlType::MXFP4, false)] {
             f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, g8_smem(nt, g8_kb(ty), l1) as i32).map_err(|e| format!("gemm8 shared memory: {e}"))?;
         }
-        let mut sized = vec![(&k.gemm8_q4_k_l1, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_t64, G8_SMEM_Q4K_T64), (&k.gemm8_iq2_s, g8_smem_rw(GEMM_T, 1, 9, true))];
+        let mut sized = vec![(&k.gemm8_q4_k_l1, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_t64, G8_SMEM_Q4K_T64), (&k.gemm8_iq2_s, g8_smem_rw(GEMM_T, 1, 9, true)), (&k.gemm8_q6_k, G8_SMEM_Q6K)];
         if !small_smem {
             sized.extend([(&k.gemm8_q2_0, g8_smem(GEMM_T, 2, false)), (&k.gemm8_q4_k, G8_SMEM_Q4K)]);
         }
@@ -1047,7 +1051,7 @@ impl GpuModel {
             });
             if let Some(m) = &l.moe {
                 for t in [&m.gate, &m.up, &m.down] {
-                    gemm8.set(gemm8.get() || matches!(t.ty, GgmlType::Q2_0 | GgmlType::MXFP4 | GgmlType::Q4_K | GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ3_S | GgmlType::IQ4_NL | GgmlType::Q5_0)); // Q4_K: gemm8_q4_k(_l1); IQ*, Q5_0: mm8_*_ids
+                    gemm8.set(gemm8.get() || matches!(t.ty, GgmlType::Q2_0 | GgmlType::MXFP4 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ3_S | GgmlType::IQ4_NL | GgmlType::Q5_0)); // Q4_K: gemm8_q4_k(_l1); IQ*, Q5_0: mm8_*_ids
                     if !matches!(t.ty, GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4 | GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ3_S | GgmlType::IQ4_NL | GgmlType::Q5_0) {
                         return Err(format!("{}: {:?} experts have no CUDA kernel yet", t.name, t.ty));
                     }
@@ -1460,6 +1464,11 @@ impl GpuModel {
             let (f, qb, smem) = if q4l1 { (&self.k.gemm8_q4_k_l1, 1, G8_SMEM_Q4K_L1) } else { (&self.k.gemm8_q4_k, 2, G8_SMEM_Q4K) };
             let x = self.quant_x8(x, m.k, ntok, qb);
             return launch!(self, f, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_T) as u32, 1), 256, smem, [p, rb, k, x, y, n, ti]);
+        }
+        // Q6_K: int8 tensor cores, a scale per 16, x at two levels (~3x the f16 gemm_q6_k).
+        if m.ty == GgmlType::Q6_K && ntok >= GEMM_MIN && ntok * m.k <= self.x8_len && m.k.is_multiple_of(256) && !self.k.small_smem {
+            let x = self.quant_x8(x, m.k, ntok, 1);
+            return launch!(self, self.k.gemm8_q6_k, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_T) as u32, 1), 256, G8_SMEM_Q6K, [p, rb, k, x, y, n, ti, n]);
         }
         // IQ2_S (bailingmoe3's KDA gates): the experts' int8 kernels, x at one level.
         if m.ty == GgmlType::IQ2_S {
