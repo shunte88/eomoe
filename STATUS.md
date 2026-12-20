@@ -2913,3 +2913,12 @@ Research: docs/research/hf-top-models.md (news-digest follow-up).
 - **Gates:** gates93 green, 58 ok, phase30 4/4 (GPU prefill 0.1085, decode 0.1020, CPU reference 0.1019, all under the 0.1183 bound).
 - **Bench** (tools/bench.py, 2 loads x 3 runs, ctx 8192, 4824-token prompt): eomoe `--parallel 1` **820 / 10.3** tok/s. llama.cpp `-ot ffn=CPU -np 1` 504 / 4.5; `-ot blk.(0-23).ffn=CPU` 680 / 7.1; `-ngl 30` 842 / 9.8; `-ngl 30 -ub 1024 -b 2048` **1058 / 9.7** (best prefill; `-ngl 32` and `34` run out of VRAM). Strata runs out of VRAM loading it. Decode leads (+5%); prefill trails llama.cpp's best by 22%: its MMQ kernels do the same GEMMs in about 4 s of GPU time where eomoe's take about 5.5 s.
 - **Re-bench after the Q6_K GEMM** (`benchall.sh`, all 17 README models, eomoe only): no regressions; dense models with Q6_K projections gained prefill: Qwen3.8-27B 374 -> 433, Gemma 4 31B 328 -> 367, Flash-Next 565 -> 598, Ling 889 -> 904. Others within run noise. README updated.
+
+### Dense prefill: the one-level Q4_K GEMM at 256 tokens per tile (2026-12-20)
+
+- **Profile** (ncu, Qwen3-14B 4.8K-token prefill): the int8 GEMMs run 1 block (8 warps) per SM, IPC 1.5 to 1.9 of 4, no pipe above 35% (LSU), top stalls `wait` and `mio_throttle`: latency bound. Each dense GEMM sees 256 tokens (the dense ubatch), so `gemm8_q4_k` gets 80 blocks on 30 SMs and Q6_K `attn_v` 16.
+- **Tried:** the MIN scales and mins read once per step instead of per token group: no change (the compiler already hoisted them), removed. A 64-token tile for 2 blocks per SM: slower (6.47 vs 5.58 s warm): decoding the weights once per tile is the cost, not occupancy.
+- **Kept:** `gemm8_q4_k_l1_t256`, the dense FFN's gate / up GEMM at 256 tokens per tile, block 512 (4 token groups share each decoded weight step), ~86 KB of shared memory (not on sm_75). Same sums per output: the 4.8K-token logits are bit identical, phase30 gates unchanged (0.1085 / 0.1020). Used past 128 tokens. Qwen3-14B bench 814 -> **858 / 10.3**.
+- **Not kept:** dense ubatch 768 (= the dense span): Qwen3-14B 912 / 9.7. The 192 MiB more scratch costs an FFN cache slot ([13, 13] -> [12, 13]), so decode drops 6% and falls behind llama.cpp's 9.8 while prefill still trails its 1058. Noted at `SPAN_DENSE`.
+- **Gates:** gates94 green, 58 ok.
+- **Left:** llama.cpp's best prefill (1058) is still 23% ahead. Its MMQ does the same per-32 sums; the gap is the tile machinery (one block per SM, two-level x for the non-FFN Q4_K and Q6_K, weight decode on 128 of 512 threads).

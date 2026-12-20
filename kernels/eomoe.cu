@@ -2434,6 +2434,16 @@ extern "C" __global__ void __launch_bounds__(256) gemm8_q4_k_l1(const uint8_t* w
     gemm_store<GB_T, 2>(y, n_rows, n_rows, r0, t0, T, acc);
 }
 
+// gemm8_q4_k_l1 at 256 tokens per tile, block 512 (G8_SMEM_L1M(256, 2, 12), ~86 KB): the weights decode once per 256 tokens.
+extern "C" __global__ void __launch_bounds__(512) gemm8_q4_k_l1_t256(const uint8_t* w, unsigned long long row_bytes, int k,
+                                                                     const uint32_t* x8, float* y, int n_rows, int T) {
+    extern __shared__ __align__(16) uint8_t g8sm[];
+    const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * 256;
+    float acc[2][256 / 32][4] = {};
+    gemm_tile_i8<q8blk_q4_k, q8dec_q4_k, 256, 4, 2, true, true, 12, woff_q4_k>(w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, 0, min(256, T - t0), acc, g8sm);
+    gemm_store<256, 4>(y, n_rows, n_rows, r0, t0, T, acc);
+}
+
 // Under ~81 KB of shared memory per block (att_dec_smem(512); sm_75 has 64 KB): the dense
 // GEMMs past it (gemm8_q4_k, gemm8_q2_0) at GB_TI tokens per tile, the _ids layout (block
 // 128). Same per-output sums.

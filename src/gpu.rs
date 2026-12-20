@@ -57,6 +57,8 @@ const fn g8_smem_rw(nt: usize, kb: usize, rw: usize, s16: bool) -> usize {
 
 /// gemm8_q4_k_l1's and gemm8_q4_k's dynamic shared memory (eomoe.cu G8_SMEM_L1M / G8_SMEM_M (GB_T, 2, 12)).
 const G8_SMEM_Q4K_L1: usize = 8 * ((128 + GEMM_T) * 20 + 4 * GEMM_T + 12 * 128 + 4 * 128);
+/// gemm8_q4_k_l1_t256's: G8_SMEM_L1M(256, 2, 12), ~86 KB.
+const G8_SMEM_Q4K_L1_T256: usize = 8 * ((128 + 256) * 20 + 4 * 256 + 12 * 128 + 4 * 128);
 const G8_SMEM_Q4K: usize = 8 * ((128 + 2 * GEMM_T) * 20 + 2 * GEMM_T + 12 * 128 + 4 * 128 + GEMM_T);
 /// gemm8_q6_k's: 22 raw words per row and step, a scale per 16.
 const G8_SMEM_Q6K: usize = g8_smem_rw(GEMM_T, 1, 22, true);
@@ -97,7 +99,10 @@ const SPAN: usize = 8192;
 /// A dense FFN (one-expert MoE) streams only its non-resident layers per span, small next to a
 /// dense model's prefill time per span (Bonsai 27B: ~0.1 s vs ~5 s), so a short span frees VRAM
 /// for resident layers instead. Bonsai at 768 (vs 2048): 57 resident FFN layers instead of 56,
-/// bench decode 23.4 tok/s (with the dp4a matvec), prefill unchanged (676).
+/// bench decode 23.4 tok/s (with the dp4a matvec), prefill unchanged (676). The dense ubatch
+/// stays 256: at 768 Qwen3-14B prefills 7% faster (5.26 vs 5.65 s for 4.8K tokens) but its
+/// 192 MiB more scratch costs an FFN cache slot, decode 10.3 -> 9.7 tok/s.
+/// ponytail: fixed; a --ubatch flag if users want to trade decode for prefill.
 const SPAN_DENSE: usize = 768;
 /// Positions per split-K block of decode attention.
 const ATT_SPLIT: usize = 128;
@@ -284,6 +289,7 @@ struct Kernels {
     gemm8_q2_0: CudaFunction,
     gemm8_q2_0_l1: CudaFunction,
     gemm8_q4_k_l1: CudaFunction,
+    gemm8_q4_k_l1_t256: CudaFunction,
     gemm8_q4_k: CudaFunction,
     gemm8_q4_k_t64: CudaFunction,
     gemm8_q2_0_t64: CudaFunction,
@@ -781,6 +787,7 @@ impl GpuModel {
             gemm8_q2_0: f("gemm8_q2_0")?,
             gemm8_q2_0_l1: f("gemm8_q2_0_l1")?,
             gemm8_q4_k_l1: f("gemm8_q4_k_l1")?,
+            gemm8_q4_k_l1_t256: f("gemm8_q4_k_l1_t256")?,
             gemm8_q4_k: f("gemm8_q4_k")?,
             gemm8_q2_0_ids: f("gemm8_q2_0_ids")?,
             gemm8_iq2_xxs_ids: f("gemm8_iq2_xxs_ids")?,
@@ -848,7 +855,7 @@ impl GpuModel {
         }
         let mut sized = vec![(&k.gemm8_q4_k_l1, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_t64, G8_SMEM_Q4K_T64), (&k.gemm8_iq2_s, g8_smem_rw(GEMM_T, 1, 9, true)), (&k.gemm8_q6_k, G8_SMEM_Q6K)];
         if !small_smem {
-            sized.extend([(&k.gemm8_q2_0, g8_smem(GEMM_T, 2, false)), (&k.gemm8_q4_k, G8_SMEM_Q4K)]);
+            sized.extend([(&k.gemm8_q2_0, g8_smem(GEMM_T, 2, false)), (&k.gemm8_q4_k, G8_SMEM_Q4K), (&k.gemm8_q4_k_l1_t256, G8_SMEM_Q4K_L1_T256)]);
         }
         for (f, b) in sized {
             f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, b as i32).map_err(|e| format!("gemm8 shared memory: {e}"))?;
@@ -1460,6 +1467,10 @@ impl GpuModel {
             if !q4l1 && self.k.small_smem {
                 let x = self.quant_x8(x, m.k, ntok, 2);
                 return launch!(self, self.k.gemm8_q4_k_t64, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_TI) as u32, 1), 128, G8_SMEM_Q4K_T64, [p, rb, k, x, y, n, ti, n]);
+            }
+            if q4l1 && ntok > GEMM_T && !self.k.small_smem {  // weights decoded once per 256 tokens
+                let x = self.quant_x8(x, m.k, ntok, 1);
+                return launch!(self, self.k.gemm8_q4_k_l1_t256, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(256) as u32, 1), 512, G8_SMEM_Q4K_L1_T256, [p, rb, k, x, y, n, ti]);
             }
             let (f, qb, smem) = if q4l1 { (&self.k.gemm8_q4_k_l1, 1, G8_SMEM_Q4K_L1) } else { (&self.k.gemm8_q4_k, 2, G8_SMEM_Q4K) };
             let x = self.quant_x8(x, m.k, ntok, qb);
