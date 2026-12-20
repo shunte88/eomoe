@@ -40,7 +40,7 @@ Shape gates inside those archs:
 
 Tokenizer pre-types accepted: `qwen2`, `qwen35`, `qwen4`, `gpt-4o`, `glm4`, `tekken`/`pixtral`, `bailingmoe`/`bailingmoe2`, `flint`, and the `gemma4` model (`src/tokenizer.rs:90-100`). There is no `llama-bpe`, `gpt-2`, or SPM `llama` entry.
 
-**Plain dense archs (`llama`, `qwen2`, `qwen3`, `mistral`, `gemma3`, `phi3`) are refused.** None is in the list at `src/qwen3moe.rs:366`, and `main.rs:49` has no other branch, so loading one returns `unsupported architecture "<arch>"`. Mistral and Llama 3 would also fail at the tokenizer (`src/tokenizer.rs:100`). This is from reading the code; I did not run it (task rule: no runs).
+**Plain dense archs (`llama`, `qwen2`, `qwen3`, `mistral`, `gemma3`, `phi3`) are refused.** None is in the list at `src/qwen3moe.rs:366`, and `main.rs:49` has no other branch, so loading one returns `unsupported architecture "<arch>"`. Mistral and Llama 3 would also fail at the tokenizer (`src/tokenizer.rs:100`). This comes from reading the code, not from a test run.
 
 README table (`README.md:13-26`) matches: qwen4exp, bailingmoe3, Qwen4 (qwen4exp), Qwen3.6 (qwen35moe), Qwen3-Coder-30B (qwen3moe), gpt-oss, GLM-4.7-Flash (deepseek2), Qwen3-Coder-Next (qwen3next), Bolt (nemotron_h_moe), Flint (flint), Bonsai and Qwen3.8-27B (dense qwen35), gemma-4-26B-A4B (gemma4).
 
@@ -362,7 +362,7 @@ Oracle recipe: local tree, `-ot exps=CPU -ngl 99 -c 8192 -fa off`, file netproje
 | 2 (Phase 29) | Muse Glimmer 1.5 (and 1.0) | Small to medium | High | Reuses Phase 27's dense offload directly (SwiGLU, no new quant). Parts all exist (Flint NoPE pattern, gemma4 sandwich norms and softcap, NORM rope). Speed edge likely small (RAM-bound decode). |
 | 3 (later) | NemoChonk Nano (Mistral 5 Nano) | Large | High | Most popular new model and strongest, but five new parts, a Preview, and a needed llama.cpp oracle rebuild. Wait for the non-Preview release; Phase 28's quant wiring and Bolt's latent MoE are the base. |
 
-If the goal is user reach rather than the cheapest win, swap 1 and 2: Glimmer has far more downloads, and Phase 27's code is fresh. Both are my judgment, not measured.
+If the goal is user reach rather than the cheapest win, swap 1 and 2: Glimmer has far more downloads, and Phase 27's code is fresh. Both points are judgment calls, not measurements.
 
 ### Unverified items (this follow-up)
 

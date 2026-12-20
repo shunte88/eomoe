@@ -304,8 +304,10 @@ pub fn declared(tools: &serde_json::Value, name: &str) -> bool {
 pub fn parse_atem(s: &str, tools: &serde_json::Value) -> Vec<ToolCall> {
     let mut calls = vec![];
     for inv in s.split("<atem:invoke name=\"").skip(1) {
+        // Undeclared tools and invokes cut off by max_tokens are not calls.
         let Some((name, mut b)) = inv.split_once("\">") else { continue };
-        let schema = schema_props(tools, name);
+        let (Some(schema), true) = (schema_props(tools, name), b.contains("</atem:invoke>")) else { continue };
+        let schema = Some(schema);
         let mut args = vec![];
         while let Some((_, r)) = b.split_once("<atem:parameter name=\"") {
             let Some((key, r)) = r.split_once("\">") else { break };

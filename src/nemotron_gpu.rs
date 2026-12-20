@@ -323,7 +323,8 @@ impl GpuModel {
         };
         let mat = |alloc: &mut dyn FnMut(usize) -> Result<Ptr, String>, t: &TensorInfo| -> Result<Mat, String> {
             let n_rows = t.size / t.row_bytes();
-            // Q5_1 (Nano's shared expert up): no kernel, re-encoded as Q8_0.
+            // ponytail: Q5_1 (Nano's shared expert up) has no kernel, so it is re-encoded as Q8_0
+            // (more VRAM, tiny re-quant loss); add a Q5_1 kernel if a model leans on it.
             if t.ty == GgmlType::Q5_1 {
                 let q = crate::quant::to_q8_0(t.ty, g.data(t));
                 return Ok(Mat { p: up_bytes(alloc, &q)?, ty: GgmlType::Q8_0, row_bytes: q.len() / n_rows, k: t.dims[0] as usize, n_rows });

@@ -178,9 +178,14 @@ mod tests {
         let atem = |city: &str| format!("<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">{city}</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
         let out = format!(" to=self<|message|>Need the weather.<|eom|>{}<|eom|>{}", atem("Paris"), atem("New York"));
         let want = vec![call("{\"city\":\"Paris\",\"days\":3}"), call("{\"city\":\"New York\",\"days\":3}")];
-        assert_eq!(run(&out, true), ("Need the weather.".into(), String::new(), want));
+        assert_eq!(run(&out, true), ("Need the weather.".into(), String::new(), want.clone()));
         // An undeclared recipient is not a call.
         assert_eq!(run(&out, false), ("Need the weather.".into(), String::new(), vec![]));
+        // An undeclared invoke name, or an invoke cut off by max_tokens, is not a call.
+        let odd = out.replace("invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris", "invoke name=\"get_time\">\n<atem:parameter name=\"city\">Paris");
+        assert_eq!(run(&odd, true).2, want[1..]);
+        let cut = &out[..out.rfind("</atem:parameter>").unwrap()];
+        assert_eq!(run(cut, true).2, want[..1]);
     }
 
     #[test]
