@@ -2932,3 +2932,4 @@ Research: docs/research/hf-top-models.md (news-digest follow-up).
 - Weekly Soak CI (red in 8 s every Sunday): not the busy-GPU check. The self-hosted runner's environment set `CARGO_HOME` but not `RUSTUP_HOME`, so `cargo` found no toolchain. Added to the runner's own `.env` (machine config, not in the repo); takes effect when the runner service restarts.
 - Gates: gates95 hit CUDA out of memory from the Bolt suite on (a system Ollama service loaded a 27B model onto the GPU mid-run; nothing to do with this change); gates96, with the GPU free, green (58 ok). Lib tests 70/70; clippy clean.
 - Re-bench: not repeated. Since the 2026-12-20 re-bench only chat-output code, comments and docs changed; no kernel or engine code.
+- Released 2026-12-21: tag v0.9.3 at e1ed718, Release and CI workflows green, notes applied.
