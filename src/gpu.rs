@@ -533,7 +533,8 @@ pub struct GpuModel {
     /// The int8 GEMMs' quantized input (quant_x8), for x8_len input floats.
     x8: Ptr,
     x8_len: usize,
-    /// Plain-attention dense models (Qwen3, Glimmer) take q / k / v at one level too: Qwen3-14B
+    /// Plain-attention dense models (Qwen3, Glimmer) take every Q4_K projection with k = n_embd at one
+    /// level too (q, k, v, and the output where n_head * head_dim = n_embd, as on Qwen3-14B): Qwen3-14B
     /// prefill +7%, gates 0.1094 -> 0.1075, 0.0806 -> 0.0795. Not Gemma 4 31B (0.26 -> 0.34, over
     /// its floor) nor the DeltaNet hybrids (Qwen3.8 0.075 -> 0.087).
     qkv_l1: bool,
