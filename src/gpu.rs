@@ -1058,7 +1058,7 @@ impl GpuModel {
             });
             if let Some(m) = &l.moe {
                 for t in [&m.gate, &m.up, &m.down] {
-                    gemm8.set(gemm8.get() || matches!(t.ty, GgmlType::Q2_0 | GgmlType::MXFP4 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ3_S | GgmlType::IQ4_NL | GgmlType::Q5_0)); // Q4_K: gemm8_q4_k(_l1); IQ*, Q5_0: mm8_*_ids
+                    gemm8.set(gemm8.get() || matches!(t.ty, GgmlType::Q2_0 | GgmlType::MXFP4 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ3_S | GgmlType::IQ4_NL | GgmlType::Q5_0)); // Q4_K: gemm8_q4_k(_l1); Q6_K: gemm8_q6_k (dense ffn_down; Q6_K experts keep gemm_q6_k_ids); IQ*, Q5_0: mm8_*_ids
                     if !matches!(t.ty, GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4 | GgmlType::IQ2_XXS | GgmlType::IQ2_S | GgmlType::IQ3_S | GgmlType::IQ4_NL | GgmlType::Q5_0) {
                         return Err(format!("{}: {:?} experts have no CUDA kernel yet", t.name, t.ty));
                     }
@@ -1477,6 +1477,7 @@ impl GpuModel {
             return launch!(self, f, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_T) as u32, 1), 256, smem, [p, rb, k, x, y, n, ti]);
         }
         // Q6_K: int8 tensor cores, a scale per 16, x at two levels (~3x the f16 gemm_q6_k).
+        // ponytail: off on sm_75 though its ~61 KB fits there; untested on Turing, drop the guard once a run checks it.
         if m.ty == GgmlType::Q6_K && ntok >= GEMM_MIN && ntok * m.k <= self.x8_len && m.k.is_multiple_of(256) && !self.k.small_smem {
             let x = self.quant_x8(x, m.k, ntok, 1);
             return launch!(self, self.k.gemm8_q6_k, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_T) as u32, 1), 256, G8_SMEM_Q6K, [p, rb, k, x, y, n, ti, n]);

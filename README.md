@@ -28,7 +28,9 @@ Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones i
 | gemma-4-26B-A4B (Q4_0, dense MLP + 128 experts) | **1396 / 55.2** | 537 / 36.9 | not tested |
 | Gemma 4 31B (dense, Q4_K_M, `--parallel 1 --ctx-size 4096`) | **381** / 2.3 | 239 / 2.3 (tie) | not tested |
 | Muse Glimmer 1.5 (30B dense, official Q4_K, `--parallel 1`) | **449 / 11.4** | 318 / 3.3 | not tested |
-| Qwen3-14B (dense, official Q4_K_M, `--parallel 1`) | 858 / **10.3** | **1058** / 9.8 | out of VRAM |
+| Qwen3-14B (dense, official Q4_K_M, `--parallel 1`) | 858 / **10.3** | **1058** / 9.8 * | out of VRAM |
+
+\* Two llama.cpp settings: `-ngl 30 -ub 1024 -b 2048` gives the best prefill (1058, decode 9.7); `-ngl 30` gives the best decode (842 prefill, 9.8).
 
 Models without an MTP head draft from the conversation itself (prompt lookup, as llama.cpp's n-gram drafts): when the last eight tokens appeared earlier, the tokens after them are verified in one step (seven at first, fewer after a miss). Code rewrites decode 2x faster (Coder-30B 45 → 90 tok/s, 95% of drafts kept), with the same output as plain decoding up to batched-numerics near-ties (gated: top-5 logprobs within 0.01); prose rarely drafts, so it runs at plain speed. Drafting runs while one reply is being written; with several at once each decodes plainly.
 

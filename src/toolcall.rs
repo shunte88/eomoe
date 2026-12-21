@@ -110,8 +110,9 @@ impl Splitter {
 /// and `<tool_call>` blocks in GLM's tags or Qwen3-Coder's (llama.cpp's auto parser). gemma4: the
 /// model opens reasoning itself with `<|channel>thought`, closed by `<channel|>` or a tool call.
 pub struct ThinkSplit {
-    /// The output so far while it may still open reasoning itself (gemma4 `<|channel>thought`,
-    /// Qwen3 `<think>` when the prompt left it closed).
+    /// The output so far while it may still open reasoning itself (gemma4 `<|channel>thought`;
+    /// `<think>` for every other dialect when the prompt left it closed: Qwen3 opens it itself,
+    /// the rest only hold back leading text that could still become the tag).
     lead: Option<String>,
     /// Some: still in reasoning, holding a possible partial end tag.
     think: Option<String>,
@@ -130,9 +131,14 @@ impl ThinkSplit {
         Self { lead: (gemma || !thinking).then(String::new), think: thinking.then(String::new), calls: Splitter { dialect, ..Splitter::new(tools) } }
     }
 
+    /// The tag the model opens reasoning with itself.
+    fn opener(&self) -> &'static str {
+        if self.calls.dialect == Dialect::Gemma { GEMMA_THINK } else { "<think>" }
+    }
+
     /// Feed generated text; returns (reasoning, content) safe to stream now.
     pub fn push(&mut self, delta: &str) -> (String, String) {
-        let open = if self.calls.dialect == Dialect::Gemma { GEMMA_THINK } else { "<think>" };
+        let open = self.opener();
         if let Some(l) = &mut self.lead {
             l.push_str(delta);
             let t = l.trim_start();
@@ -171,12 +177,11 @@ impl ThinkSplit {
 
     /// End of generation: (reasoning, content) still held, and the tool calls.
     pub fn finish(self, tools: &serde_json::Value) -> (String, String, Vec<ToolCall>) {
+        let open = self.opener();
         if let Some(l) = self.lead {
-            // Ended undecided: an empty reasoning opener, or short content.
-            let t = l.trim_start();
-            let open = if self.calls.dialect == Dialect::Gemma { GEMMA_THINK } else { "<think>" };
-            let opener = open.starts_with(t) || t.starts_with(open);
-            return (String::new(), if opener { String::new() } else { l }, vec![]);
+            // Ended undecided: an empty reasoning opener, or short content (a part of the tag too).
+            let opened = l.trim_start().starts_with(open);
+            return (String::new(), if opened { String::new() } else { l }, vec![]);
         }
         match self.think {
             Some(h) => (h, String::new(), vec![]),
@@ -341,7 +346,7 @@ pub fn parse(s: &str, tools: &serde_json::Value) -> Vec<ToolCall> {
         let name = v["name"].as_str()?;
         schema_props(tools, name)?;
         let a = &v["arguments"];
-        Some(ToolCall { name: name.into(), arguments: a.as_str().map_or_else(|| a.to_string(), str::to_owned) })
+        Some(ToolCall { name: name.into(), arguments: if a.is_null() { "{}".into() } else { a.as_str().map_or_else(|| a.to_string(), str::to_owned) } })
     }).collect()
 }
 
@@ -570,5 +575,12 @@ mod tests {
         assert_eq!((r.trim(), c.trim(), rest.as_str(), calls.len()), ("Hm.", "Hi.", "", 1));
         let mut g = ThinkSplit::new(false, false, Dialect::Qwen);
         assert_eq!(g.push("<b>Paris"), (String::new(), "<b>Paris".into()));
+        // A reply that only starts like the opener is content, not dropped.
+        let mut g = ThinkSplit::new(false, false, Dialect::Qwen);
+        assert_eq!(g.push("<"), (String::new(), String::new()));
+        assert_eq!(g.finish(&tools()).1, "<");
+        // A call without arguments has empty ones.
+        let c = parse("<tool_call>{\"name\": \"shell\"}</tool_call>", &tools());
+        assert_eq!(c[0].arguments, "{}");
     }
 }
