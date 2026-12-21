@@ -24,11 +24,11 @@ Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones i
 | Nemotron 3 Nano (30B-A3B Mamba-2 hybrid, Q4_K_M, `--parallel 1`) | **817 / 34.8** | 265 / 28.5 | not tested |
 | Recursive Flint 1.1 (40B-A2.5B, sliding window + sinks) | **1411 / 51.2** | 293 / 44.2 | not tested |
 | Ternary-Bonsai-2.5-27B (dense, Q2_0) | 794 / **27.1** | 793 (tie) / 23.3 | not tested |
-| Qwen3.8-27B (dense, MTP drafts on both) | **433** / 7.2 | 306 / **7.3** | not tested |
+| Qwen3.8-27B (dense, MTP drafts on both) | **450** / 6.9 | 306 / **7.3** | not tested |
 | gemma-4-26B-A4B (Q4_0, dense MLP + 128 experts) | **1396 / 55.2** | 537 / 36.9 | not tested |
-| Gemma 4 31B (dense, Q4_K_M, `--parallel 1 --ctx-size 4096`) | **367** / 2.3 | 239 / 2.3 (tie) | not tested |
-| Muse Glimmer 1.5 (30B dense, official Q4_K, `--parallel 1`) | **416 / 11.5** | 318 / 3.3 | not tested |
-| Qwen3-14B (dense, official Q4_K_M, `--parallel 1`) | 814 / **10.3** | **1058** / 9.8 | out of VRAM |
+| Gemma 4 31B (dense, Q4_K_M, `--parallel 1 --ctx-size 4096`) | **381** / 2.3 | 239 / 2.3 (tie) | not tested |
+| Muse Glimmer 1.5 (30B dense, official Q4_K, `--parallel 1`) | **449 / 11.4** | 318 / 3.3 | not tested |
+| Qwen3-14B (dense, official Q4_K_M, `--parallel 1`) | 858 / **10.3** | **1058** / 9.8 | out of VRAM |
 
 Models without an MTP head draft from the conversation itself (prompt lookup, as llama.cpp's n-gram drafts): when the last eight tokens appeared earlier, the tokens after them are verified in one step (seven at first, fewer after a miss). Code rewrites decode 2x faster (Coder-30B 45 → 90 tok/s, 95% of drafts kept), with the same output as plain decoding up to batched-numerics near-ties (gated: top-5 logprobs within 0.01); prose rarely drafts, so it runs at plain speed. Drafting runs while one reply is being written; with several at once each decodes plainly.
 

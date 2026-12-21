@@ -2922,3 +2922,4 @@ Research: docs/research/hf-top-models.md (news-digest follow-up).
 - **Not kept:** dense ubatch 768 (= the dense span): Qwen3-14B 912 / 9.7. The 192 MiB more scratch costs an FFN cache slot ([13, 13] -> [12, 13]), so decode drops 6% and falls behind llama.cpp's 9.8 while prefill still trails its 1058. Noted at `SPAN_DENSE`.
 - **Gates:** gates94 green, 58 ok.
 - **Left:** llama.cpp's best prefill (1058) is still 23% ahead. Its MMQ does the same per-32 sums; the gap is the tile machinery (one block per SM, two-level x for the non-FFN Q4_K and Q6_K, weight decode on 128 of 512 threads).
+- **Re-bench** (dense Q4_K models): Glimmer 416 -> 449 / 11.4, Qwen3.8-27B 433 -> 450 / 6.9 (decode MTP run noise, 6.1 to 7.3), Gemma 4 31B 367 -> 381 / 2.3, Qwen3-14B 858 / 10.3. README updated.
