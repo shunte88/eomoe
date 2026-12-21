@@ -2230,7 +2230,9 @@ __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long lon
             if (WN == 1 && (tn + 8 * n + 8 <= ts || tn + 8 * n >= te)) continue;
             uint32_t bx[KB][4];
             const int t = c * NT + tn + 8 * n + lr;
-            if constexpr (L1) {
+            if constexpr (L1 && KB == 1) {
+                ldsm4(bx[0], &xq[t][l8 * 4]);  // qh only: matrices 2, 3 repeat 0, 1
+            } else if constexpr (L1) {
                 static_assert(KB == 2, "L1 loads both sub-blocks' qh in one ldmatrix");
                 uint32_t r[4];
                 ldsm4(r, &xq[t][8 * (lane >> 4) + l8 * 4]);
@@ -2259,7 +2261,24 @@ __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long lon
                 }
                 continue;
             }
-            if constexpr (L1) {
+            if constexpr (L1 && S16) {  // one level, a scale per 16: the k32 mma as its two k16 halves
+                static_assert(KB == 1 && !MIN, "L1 S16: one sub-block per step");
+                const float* xl = (const float*)xr + c * NT + tn + 8 * n + 2 * tq;
+                const float a0 = 254.0f * xl[0], a1 = 254.0f * xl[1];
+#pragma unroll
+                for (int m = 0; m < 2; m++) {
+                    const int r = c * GB_R + wr + 16 * m + g;
+                    int p[4] = {0, 0, 0, 0}, q[4] = {0, 0, 0, 0};
+                    mma16816s8(p, a[0][m][0], a[0][m][1], bx[0][0]);
+                    mma16816s8(q, a[0][m][2], a[0][m][3], bx[0][1]);
+                    const float h0 = wmn[r], h1 = wmn[r + 8];
+                    acc[m][n][0] += a0 * (sc[m][0] * (float)p[0] + h0 * (float)q[0]);
+                    acc[m][n][1] += a1 * (sc[m][0] * (float)p[1] + h0 * (float)q[1]);
+                    acc[m][n][2] += a0 * (sc[m][1] * (float)p[2] + h1 * (float)q[2]);
+                    acc[m][n][3] += a1 * (sc[m][1] * (float)p[3] + h1 * (float)q[3]);
+                }
+                continue;
+            } else if constexpr (L1) {
                 const float* xl = (const float*)xr + c * KB * NT + tn + 8 * n + 2 * tq;
                 const float a0 = 254.0f * xl[0], a1 = 254.0f * xl[1], b0 = 254.0f * xl[NT], b1 = 254.0f * xl[NT + 1];
 #pragma unroll
@@ -2298,7 +2317,7 @@ __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long lon
                 }
                 continue;
             }
-            if constexpr (S16) {  // a scale per 16: the k32 mma as its two k16 halves
+            if constexpr (S16 && !L1) {  // a scale per 16: the k32 mma as its two k16 halves
                 static_assert(KB == 1 && !L1 && !MIN, "S16: one sub-block per step, two levels");
 #pragma unroll
                 for (int m = 0; m < 2; m++) {
@@ -2434,6 +2453,15 @@ extern "C" __global__ void __launch_bounds__(256) gemm8_q4_k_l1(const uint8_t* w
     gemm_store<GB_T, 2>(y, n_rows, n_rows, r0, t0, T, acc);
 }
 
+// Q6_K at one level (the dense FFN), 256 tokens per tile, block 512 (~62 KB, gpu.rs G8_SMEM_Q6K_L1_T256): x from quant_x8 qb 1.
+extern "C" __global__ void __launch_bounds__(512) gemm8_q6_k_l1_t256(const uint8_t* w, unsigned long long row_bytes, int k,
+                                                                     const uint32_t* x8, float* y, int n_rows, int T) {
+    extern __shared__ __align__(16) uint8_t g8sm[];
+    const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * 256;
+    float acc[2][256 / 32][4] = {};
+    gemm_tile_i8<q8blk_q6_k, q8dec_q6_k, 256, 4, 1, true, false, 22, woff_q6_k, true>(w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, 0, min(256, T - t0), acc, g8sm);
+    gemm_store<256, 4>(y, n_rows, n_rows, r0, t0, T, acc);
+}
 // gemm8_q4_k_l1 at 256 tokens per tile, block 512 (G8_SMEM_L1M(256, 2, 12), ~86 KB): the weights decode once per 256 tokens.
 extern "C" __global__ void __launch_bounds__(512) gemm8_q4_k_l1_t256(const uint8_t* w, unsigned long long row_bytes, int k,
                                                                      const uint32_t* x8, float* y, int n_rows, int T) {

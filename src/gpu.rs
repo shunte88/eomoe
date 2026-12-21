@@ -62,6 +62,8 @@ const G8_SMEM_Q4K_L1_T256: usize = 8 * ((128 + 256) * 20 + 4 * 256 + 12 * 128 + 
 const G8_SMEM_Q4K: usize = 8 * ((128 + 2 * GEMM_T) * 20 + 2 * GEMM_T + 12 * 128 + 4 * 128 + GEMM_T);
 /// gemm8_q6_k's: 22 raw words per row and step, a scale per 16.
 const G8_SMEM_Q6K: usize = g8_smem_rw(GEMM_T, 1, 22, true);
+/// gemm8_q6_k_l1_t256's: wq + xq, the x scales per 32, raw words, two scales per row; ~62 KB.
+const G8_SMEM_Q6K_L1_T256: usize = 8 * ((128 + 256) * 12 + 256 + 22 * 128 + 2 * 128);
 /// gemm8_q4_k_t64's: G8_SMEM_M(GB_TI, 2, 12).
 const G8_SMEM_Q4K_T64: usize = 8 * ((128 + 2 * GEMM_TI) * 20 + 2 * GEMM_TI + 12 * 128 + 4 * 128 + GEMM_TI);
 
@@ -269,6 +271,7 @@ struct Kernels {
     mm8_iq2_s: CudaFunction,
     gemm8_iq2_s: CudaFunction,
     gemm8_q6_k: CudaFunction,
+    gemm8_q6_k_l1_t256: CudaFunction,
     mul_sigmoid_heads: CudaFunction,
     swiglu_clamp: CudaFunction,
     mm8_iq4_nl_ids: CudaFunction,
@@ -771,6 +774,7 @@ impl GpuModel {
             mm8_iq2_s: f("mm8_iq2_s")?,
             gemm8_iq2_s: f("gemm8_iq2_s")?,
             gemm8_q6_k: f("gemm8_q6_k")?,
+            gemm8_q6_k_l1_t256: f("gemm8_q6_k_l1_t256")?,
             mul_sigmoid_heads: f("mul_sigmoid_heads")?,
             swiglu_clamp: f("swiglu_clamp")?,
             mm8_iq4_nl_ids: f("mm8_iq4_nl_ids")?,
@@ -859,7 +863,7 @@ impl GpuModel {
         }
         let mut sized = vec![(&k.gemm8_q4_k_l1, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_t64, G8_SMEM_Q4K_T64), (&k.gemm8_iq2_s, g8_smem_rw(GEMM_T, 1, 9, true)), (&k.gemm8_q6_k, G8_SMEM_Q6K)];
         if !small_smem {
-            sized.extend([(&k.gemm8_q2_0, g8_smem(GEMM_T, 2, false)), (&k.gemm8_q4_k, G8_SMEM_Q4K), (&k.gemm8_q4_k_l1_t256, G8_SMEM_Q4K_L1_T256)]);
+            sized.extend([(&k.gemm8_q2_0, g8_smem(GEMM_T, 2, false)), (&k.gemm8_q4_k, G8_SMEM_Q4K), (&k.gemm8_q4_k_l1_t256, G8_SMEM_Q4K_L1_T256), (&k.gemm8_q6_k_l1_t256, G8_SMEM_Q6K_L1_T256)]);
         }
         for (f, b) in sized {
             f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, b as i32).map_err(|e| format!("gemm8 shared memory: {e}"))?;
@@ -1431,6 +1435,8 @@ impl GpuModel {
     fn mm_l1(&self, m: &Mat, x: Ptr, y: Ptr, ntok: usize, l1: bool, yst: usize) {
         debug_assert!(yst == m.n_rows || Self::mm_strided(m, ntok));
         let q4l1 = m.ty == GgmlType::Q4_K && (l1 || self.qkv_l1 && m.k == self.w.hp.n_embd);
+        // The dense FFN's Q6_K at one level too (Qwen3-14B gate 0.1075 -> 0.1121 of 0.1183); not Gemma 4 31B (0.26 -> 0.28, over its floor).
+        let q6l1 = l1 && m.ty == GgmlType::Q6_K && self.w.hp.gemma.is_none();
         // Q2_0 also takes one level for every projection of the normed residual (k = n_embd):
         // Bonsai prefill 676 -> 717 tok/s, gate mean 0.0178 -> 0.0170. Not for the output
         // projections (attention / DeltaNet out): one level everywhere missed the floor (0.0198).
@@ -1485,6 +1491,9 @@ impl GpuModel {
         // ponytail: off on sm_75 though its ~61 KB fits there; untested on Turing, drop the guard once a run checks it.
         if m.ty == GgmlType::Q6_K && ntok >= GEMM_MIN && ntok * m.k <= self.x8_len && m.k.is_multiple_of(256) && !self.k.small_smem {
             let x = self.quant_x8(x, m.k, ntok, 1);
+            if q6l1 && ntok > GEMM_T {  // the dense FFN: one level, as its Q4_K
+                return launch!(self, self.k.gemm8_q6_k_l1_t256, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(256) as u32, 1), 512, G8_SMEM_Q6K_L1_T256, [p, rb, k, x, y, n, ti]);
+            }
             return launch!(self, self.k.gemm8_q6_k, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_T) as u32, 1), 256, G8_SMEM_Q6K, [p, rb, k, x, y, n, ti, n]);
         }
         // IQ2_S (bailingmoe3's KDA gates): the experts' int8 kernels, x at one level.
