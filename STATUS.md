@@ -2923,3 +2923,4 @@ Research: docs/research/hf-top-models.md (news-digest follow-up).
 - **Gates:** gates94 green, 58 ok.
 - **Left:** llama.cpp's best prefill (1058) is still 23% ahead. Its MMQ does the same per-32 sums; the gap is the tile machinery (one block per SM, two-level x for the non-FFN Q4_K and Q6_K, weight decode on 128 of 512 threads).
 - **Re-bench** (dense Q4_K models): Glimmer 416 -> 449 / 11.4, Qwen3.8-27B 433 -> 450 / 6.9 (decode MTP run noise, 6.1 to 7.3), Gemma 4 31B 367 -> 381 / 2.3, Qwen3-14B 858 / 10.3. README updated.
+- **Tried after, no gain:** the 256-token tile's weight decode split over 256 threads (each decodes one of a row's two sub-blocks; needs a barrier before the first step): bit identical, 5.64 vs 5.65 s, reverted. Neither the decode, the scale loads, occupancy nor the mma count (one-level x, Phase 30) moves it; next candidates are fewer barriers per k (more sub-blocks per step) and llama.cpp MMQ's tile shapes.
