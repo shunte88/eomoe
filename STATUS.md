@@ -2933,3 +2933,11 @@ Research: docs/research/hf-top-models.md (news-digest follow-up).
 - Gates: gates95 hit CUDA out of memory from the Bolt suite on (a system Ollama service loaded a 27B model onto the GPU mid-run; nothing to do with this change); gates96, with the GPU free, green (58 ok). Lib tests 70/70; clippy clean.
 - Re-bench: not repeated. Since the 2026-12-20 re-bench only chat-output code, comments and docs changed; no kernel or engine code.
 - Released 2026-12-21: tag v0.9.3 at e1ed718, Release and CI workflows green, notes applied.
+
+## Dense prefill: q / k / v at one level (2026-12-21)
+
+- **Profile** (nsys, 4.8K-token Qwen3-14B prefill, per prefill): `gemm8_q4_k_l1_t256` 2.16 s, the two-level `gemm8_q4_k` (attention) 1.1 s, `gemm8_q6_k` 1.03 s, attention 0.85 s. The two-level GEMMs do twice the mmas; llama.cpp's MMQ takes x at one level everywhere.
+- **Tried, no gain:** `float2` loads of the x scales and sums in the one-level epilogue (bit identical, 5.64 vs 5.65 s): the compiler already pairs them.
+- **Kept:** on plain-attention dense models (Qwen3, Glimmer), the Q4_K projections of the normed residual (k = n_embd: q, k, v) take x at one level, as Bonsai's Q2_0 ones do. Warm prefill 5.65 -> 5.28 s. Gates: Qwen3-14B 0.1094 -> 0.1075 (floor 0.1183), Glimmer 0.0806 -> 0.0795 (floor 0.0861).
+- **Not for:** Gemma 4 31B (0.2596 -> 0.3422, over its 0.2651 floor) and the DeltaNet hybrids (Qwen3.8 0.0754 -> 0.0865 of 0.0927: too close). `qkv_l1` in gpu.rs.
+- **Gates:** gates97 green (58 ok). **Bench** (2 loads x 3 runs): Qwen3-14B 858 -> **894** (877-899) / 10.3, Glimmer 449 -> **456** / 11.4. README updated. Qwen3-14B prefill still trails llama.cpp's 1058 by 15%; next: one level for the dense Q6_K GEMM (1.03 s per prefill, two levels today).

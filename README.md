@@ -27,8 +27,8 @@ Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones i
 | Qwen3.8-27B (dense, MTP drafts on both) | **450** / 6.9 | 306 / **7.3** | not tested |
 | gemma-4-26B-A4B (Q4_0, dense MLP + 128 experts) | **1396 / 55.2** | 537 / 36.9 | not tested |
 | Gemma 4 31B (dense, Q4_K_M, `--parallel 1 --ctx-size 4096`) | **381** / 2.3 | 239 / 2.3 (tie) | not tested |
-| Muse Glimmer 1.5 (30B dense, official Q4_K, `--parallel 1`) | **449 / 11.4** | 318 / 3.3 | not tested |
-| Qwen3-14B (dense, official Q4_K_M, `--parallel 1`) | 858 / **10.3** | **1058** / 9.8 * | out of VRAM |
+| Muse Glimmer 1.5 (30B dense, official Q4_K, `--parallel 1`) | **456 / 11.4** | 318 / 3.3 | not tested |
+| Qwen3-14B (dense, official Q4_K_M, `--parallel 1`) | 894 / **10.3** | **1058** / 9.8 * | out of VRAM |
 
 \* Two llama.cpp settings: `-ngl 30 -ub 1024 -b 2048` gives the best prefill (1058, decode 9.7); `-ngl 30` gives the best decode (842 prefill, 9.8).
 

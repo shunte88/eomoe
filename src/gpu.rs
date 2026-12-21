@@ -530,6 +530,10 @@ pub struct GpuModel {
     /// The int8 GEMMs' quantized input (quant_x8), for x8_len input floats.
     x8: Ptr,
     x8_len: usize,
+    /// Plain-attention dense models (Qwen3, Glimmer) take q / k / v at one level too: Qwen3-14B
+    /// prefill +7%, gates 0.1094 -> 0.1075, 0.0806 -> 0.0795. Not Gemma 4 31B (0.26 -> 0.34, over
+    /// its floor) nor the DeltaNet hybrids (Qwen3.8 0.075 -> 0.087).
+    qkv_l1: bool,
     stream: Arc<CudaStream>,
     k: Kernels,
     /// The model's layers, then the MTP layer if any (run only by `mtp_forward`).
@@ -1348,6 +1352,7 @@ impl GpuModel {
             had_len,
             x8,
             x8_len,
+            qkv_l1: hp.n_expert == 1 && hp.gemma.is_none() && !is_delta.contains(&true),
             n_ctx,
             max_batch: b,
             span,
@@ -1425,7 +1430,7 @@ impl GpuModel {
     /// yst: y's row stride in floats, other than n_rows only where `mm_strided`.
     fn mm_l1(&self, m: &Mat, x: Ptr, y: Ptr, ntok: usize, l1: bool, yst: usize) {
         debug_assert!(yst == m.n_rows || Self::mm_strided(m, ntok));
-        let q4l1 = l1 && m.ty == GgmlType::Q4_K;
+        let q4l1 = m.ty == GgmlType::Q4_K && (l1 || self.qkv_l1 && m.k == self.w.hp.n_embd);
         // Q2_0 also takes one level for every projection of the normed residual (k = n_embd):
         // Bonsai prefill 676 -> 717 tok/s, gate mean 0.0178 -> 0.0170. Not for the output
         // projections (attention / DeltaNet out): one level everywhere missed the floor (0.0198).
