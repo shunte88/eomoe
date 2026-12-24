@@ -2944,3 +2944,14 @@ Research: docs/research/hf-top-models.md (news-digest follow-up).
 - **Q6_K at one level** (`gemm8_q6_k_l1_t256`: the dense FFN's Q6_K past 128 tokens, 256 tokens per tile, block 512, ~62 KB; the k32 mma as two k16 halves with a scale each, x's qh only). Warm prefill 5.28 -> 5.08 s. Gates: Qwen3-14B 0.1075 -> 0.1121 (floor 0.1183, the last precision step it has room for), Qwen3.8 0.0754 -> 0.0750; Glimmer has no Q6_K. Not Gemma 4 31B (0.2596 -> 0.2799, over 0.2651). Mutation (the two per-16 scales swapped): 7/111 flips, mean 2.45, red. gates98 green (58 ok).
 - **Bench:** Qwen3-14B 894 -> **930** (913-934) / 10.3; Qwen3.8-27B 450 -> **467** / 7.1 (decode in its 6.1-7.3 noise band). README updated. Qwen3-14B prefill now trails llama.cpp's 1058 by 12%. Left: the attention output projection (two levels, missed the floor on Bonsai), attention itself (0.85 s per prefill), and the tile machinery.
 - **Profile after** (nsys, per 4.8K-token prefill): `gemm8_q4_k_l1_t256` 2.85 s, attention 0.85 s, `gemm8_q6_k_l1_t256` 0.72 s; the GEMMs total ~3.7 s (5.5 s this morning). Attention (`attention_tc_q8`, ~11 TFLOP/s) is the next lever.
+
+## Prefill attention: loads in flight, mmas interleaved (2026-12-24)
+
+- **Profile** (ncu, `attention_tc_q8` on Qwen3-14B, 4.8K-token prefill): 2 blocks (8 warps) per SM, limited by both registers (243) and shared memory; issue slots 16% busy; top stalls the global loads (long scoreboard) and `wait`. Not the math: removing the hi + lo halves of P and Q (half the mmas) only took 0.847 -> 0.719 s per prefill. The K / V tile load did a page lookup and two dependent loads for each row, one row after another, then computed with nothing in flight.
+- **Kept** (all bit identical, the 4.8K-token logits checksum unchanged on Qwen3-14B, Qwen3.8-27B and Qwen4):
+  - One page lookup per tile (a tile never straddles a page) and an unrolled load loop: 0.847 -> 0.797 s.
+  - q8 / q4 KV: the next tile's packed bytes go into registers (`kv_fetch8`) while this tile computes, and unpack into shared memory at the next step (`kv_deq8`; `kv_load8` is the two together): -> 0.712 s.
+  - The Q K^T and P V mmas interleaved over independent accumulators (each output's own mma order unchanged): -> **0.659 s** (-22%).
+- HD 256 (`attention_tc256*`) spills more now (ptxas: 40 -> 520 bytes on `tc256_q8`) but is not slower: Qwen3.8-27B 0.392 -> 0.385 s per prefill, Qwen4 warm prefill 4.49 -> 4.41 s.
+- **Not kept:** P and Q as plain f16 (the measurement above): changes the sums and Qwen3-14B has no floor room left.
+- **Gates:** gates99 green (58 ok). **Bench** (2 loads x 3 runs): Qwen3-14B 930 -> **954** (936-959) / 10.2 (10.0-10.3). README updated. Prefill now trails llama.cpp's 1058 by 10%; the Q4_K GEMM (2.8 s of the ~4.7 s) is the lever left.

@@ -2584,27 +2584,35 @@ template <int KQ>
 __device__ __forceinline__ size_t kv_row_bytes(int kvd) {
     return KQ == 16 ? 2 * (size_t)kvd : KQ == 8 ? kvd + kvd / 16 : kvd / 2 + kvd / 16;
 }
-// Values e..e+7 (e % 8 == 0) of a row as 4 half2 (one uint4).
+// Values e..e+7 (e % 8 == 0) of a q8 / q4 row, still packed: kv_fetch8 loads, kv_deq8 unpacks
+// (split so attention_tc can have a tile's loads in flight while it computes the last one).
+struct kv_raw8 { uint2 v; __half s; };
+template <int KQ>
+__device__ __forceinline__ kv_raw8 kv_fetch8(const char* row, int kvd, int e) {
+    const __half s = *(const __half*)(row + (KQ == 8 ? kvd : kvd / 2) + e / 32 * 2);
+    if constexpr (KQ == 8) return {*(const uint2*)(row + e), s};
+    else return {make_uint2(*(const uint32_t*)(row + e / 2), 0), s};
+}
+// The 8 values as 4 half2 (one uint4).
+template <int KQ>
+__device__ __forceinline__ uint4 kv_deq8(kv_raw8 r8) {
+    const float sc = __half2float(r8.s);
+    float f[8];
+    if constexpr (KQ == 8) {
+        const int8_t* b = (const int8_t*)&r8.v;
+        for (int i = 0; i < 8; i++) f[i] = b[i] * sc;
+    } else {
+        for (int i = 0; i < 8; i++) f[i] = ((int)((r8.v.x >> (4 * i)) & 15) - 8) * sc;
+    }
+    uint4 r;
+    __half2* h = (__half2*)&r;
+    for (int i = 0; i < 4; i++) h[i] = __floats2half2_rn(f[2 * i], f[2 * i + 1]);
+    return r;
+}
 template <int KQ>
 __device__ __forceinline__ uint4 kv_load8(const char* row, int kvd, int e) {
-    if constexpr (KQ == 16) {
-        return *(const uint4*)(row + 2 * (size_t)e);
-    } else {
-        const float sc = __half2float(*(const __half*)(row + (KQ == 8 ? kvd : kvd / 2) + e / 32 * 2));
-        float f[8];
-        if constexpr (KQ == 8) {
-            const uint2 v = *(const uint2*)(row + e);
-            const int8_t* b = (const int8_t*)&v;
-            for (int i = 0; i < 8; i++) f[i] = b[i] * sc;
-        } else {
-            const uint32_t v = *(const uint32_t*)(row + e / 2);
-            for (int i = 0; i < 8; i++) f[i] = ((int)((v >> (4 * i)) & 15) - 8) * sc;
-        }
-        uint4 r;
-        __half2* h = (__half2*)&r;
-        for (int i = 0; i < 4; i++) h[i] = __floats2half2_rn(f[2 * i], f[2 * i + 1]);
-        return r;
-    }
+    if constexpr (KQ == 16) return *(const uint4*)(row + 2 * (size_t)e);
+    else return kv_deq8<KQ>(kv_fetch8<KQ>(row, kvd, e));
 }
 template <int KQ>
 __device__ __forceinline__ float kv_at(const char* row, int kvd, int e) {
@@ -2842,20 +2850,39 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc
     const int lo = window > 0 ? max(0, n_past + t0 + 1 - window) / KT * KT : 0;
     const int span = (n_pos - lo + KT * gridDim.z - 1) / (KT * gridDim.z) * KT;
     const int pb = lo + blockIdx.z * span, pe = min(n_pos, pb + span);
+    // q8 / q4: tile p0 + KT is fetched into registers (rk, rv) while tile p0 computes.
+    constexpr int NL = KT * (HD / 8) / 128;
+    static_assert(KT * (HD / 8) % 128 == 0 && KV_PAGE % KT == 0, "whole tile loads");
+    const size_t rbytes = kv_row_bytes<KQ>(nkv * HD);
+    kv_raw8 rk[KQ == 16 ? 1 : NL], rv[KQ == 16 ? 1 : NL];
+    // A tile never straddles a page (p0 % KT == 0, KT | KV_PAGE): one page lookup per tile.
+    auto fetch = [&](int p0) {
+        const size_t s0 = kv_slot(pt, p0);
+#pragma unroll
+        for (int k = 0; k < NL; k++) {
+            const int i = threadIdx.x + 128 * k, j = i / (HD / 8), c = i % (HD / 8);
+            const size_t rb = (s0 + min(j, pe - 1 - p0)) * rbytes;
+            rk[k] = kv_fetch8<KQ>(kc + rb, nkv * HD, hk * HD + 8 * c);
+            if (8 * c < HO) rv[k] = kv_fetch8<KQ>(vc + rb, nkv * HD, hk * HD + cb + 8 * c);
+        }
+    };
+    if constexpr (KQ != 16) if (pb < pe) fetch(pb);
     for (int p0 = pb; p0 < pe; p0 += KT) {
         __syncthreads();  // previous tile consumed
-        for (int i = threadIdx.x; i < KT * (HD / 8); i += 128) {
-            const int j = i / (HD / 8), c = i % (HD / 8), p = p0 + j;
-            const size_t rb = kv_slot(pt, min(p, pe - 1)) * kv_row_bytes<KQ>(nkv * HD);
+#pragma unroll
+        for (int k = 0; k < NL; k++) {
+            const int i = threadIdx.x + 128 * k, j = i / (HD / 8), c = i % (HD / 8), p = p0 + j;
             if constexpr (KQ == 16) {
+                const size_t rb = (kv_slot(pt, p0) + min(j, pe - 1 - p0)) * rbytes;
                 cp16(&sk[j][8 * c], kc + rb + 2 * (hk * HD + 8 * c), p < pe ? 16 : 0);
                 if (8 * c < HO) cp16(&sv[j][8 * c], vc + rb + 2 * (hk * HD + cb + 8 * c), p < pe ? 16 : 0);
-            } else {  // dequantized on the way in (zeros past pe, as cp16's zero fill)
+            } else {  // zeros past pe, as cp16's zero fill
                 const uint4 z = make_uint4(0, 0, 0, 0);
-                *(uint4*)&sk[j][8 * c] = p < pe ? kv_load8<KQ>(kc + rb, nkv * HD, hk * HD + 8 * c) : z;
-                if (8 * c < HO) *(uint4*)&sv[j][8 * c] = p < pe ? kv_load8<KQ>(vc + rb, nkv * HD, hk * HD + cb + 8 * c) : z;
+                *(uint4*)&sk[j][8 * c] = p < pe ? kv_deq8<KQ>(rk[k]) : z;
+                if (8 * c < HO) *(uint4*)&sv[j][8 * c] = p < pe ? kv_deq8<KQ>(rv[k]) : z;
             }
         }
+        if constexpr (KQ != 16) if (p0 + KT < pe) fetch(p0 + KT);
         cp_wait();
         __syncthreads();
         float sc[NS][4];
@@ -2880,17 +2907,22 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc
                     mma16816(sc[n], al, b0, b1);
                 }
             }
-        } else {
+        } else {  // kk outer: NS independent accumulators between dependent mmas
 #pragma unroll
-            for (int n = 0; n < NS; n++) {
-                sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+            for (int n = 0; n < NS; n++) sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
 #pragma unroll
-                for (int kk = 0; kk < NK; kk++) {
+            for (int kk = 0; kk < NK; kk++) {
+                uint32_t b[NS][2];
+#pragma unroll
+                for (int n = 0; n < NS; n++) {
                     const __half* kr = &sk[8 * n + g][16 * kk + 2 * tq];
-                    const uint32_t b0 = *(const uint32_t*)kr, b1 = *(const uint32_t*)(kr + 8);
-                    mma16816(sc[n], qh[kk], b0, b1);
-                    if constexpr (LO) mma16816(sc[n], ql[kk], b0, b1);
+                    b[n][0] = *(const uint32_t*)kr;
+                    b[n][1] = *(const uint32_t*)(kr + 8);
+                    mma16816(sc[n], qh[kk], b[n][0], b[n][1]);
                 }
+                if constexpr (LO)
+#pragma unroll
+                    for (int n = 0; n < NS; n++) mma16816(sc[n], ql[kk], b[n][0], b[n][1]);
             }
         }
         float mx[2] = {-INFINITY, -INFINITY};
@@ -2933,11 +2965,15 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc
             split_h2(sc[2 * kk + 1][0], sc[2 * kk + 1][1], ph[2], pl[2]);
             split_h2(sc[2 * kk + 1][2], sc[2 * kk + 1][3], ph[3], pl[3]);
 #pragma unroll
-            for (int n = 0; n < NO; n++) {
-                uint32_t b[2];  // V^T fragment of columns 8n..
-                ldsm2t(b, &sv[16 * kk + (lane & 15)][8 * n]);
-                mma16816(o[n], ph, b[0], b[1]);
-                mma16816(o[n], pl, b[0], b[1]);
+            for (int n0 = 0; n0 < NO; n0 += 4) {  // 4 accumulators between dependent mmas
+                uint32_t b[4][2];  // V^T fragments of columns 8n..
+#pragma unroll
+                for (int n = 0; n < 4; n++) {
+                    ldsm2t(b[n], &sv[16 * kk + (lane & 15)][8 * (n0 + n)]);
+                    mma16816(o[n0 + n], ph, b[n][0], b[n][1]);
+                }
+#pragma unroll
+                for (int n = 0; n < 4; n++) mma16816(o[n0 + n], pl, b[n][0], b[n][1]);
             }
         }
     }
