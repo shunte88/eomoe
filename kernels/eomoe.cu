@@ -2318,7 +2318,7 @@ __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long lon
                 continue;
             }
             if constexpr (S16 && !L1) {  // a scale per 16: the k32 mma as its two k16 halves
-                static_assert(KB == 1 && !L1 && !MIN, "S16: one sub-block per step, two levels");
+                static_assert(KB == 1 && !MIN, "S16: one sub-block per step");
 #pragma unroll
                 for (int m = 0; m < 2; m++) {
                     const int r = c * GB_R + wr + 16 * m + g;
@@ -2869,11 +2869,13 @@ __device__ __forceinline__ void attention_tc_impl(const float* q, const char* kc
     if constexpr (KQ != 16) if (pb < pe) fetch(pb);
     for (int p0 = pb; p0 < pe; p0 += KT) {
         __syncthreads();  // previous tile consumed
+        size_t s0 = 0;  // f16: this tile's page (q8 / q4: fetch looked it up)
+        if constexpr (KQ == 16) s0 = kv_slot(pt, p0);
 #pragma unroll
         for (int k = 0; k < NL; k++) {
             const int i = threadIdx.x + 128 * k, j = i / (HD / 8), c = i % (HD / 8), p = p0 + j;
             if constexpr (KQ == 16) {
-                const size_t rb = (kv_slot(pt, p0) + min(j, pe - 1 - p0)) * rbytes;
+                const size_t rb = (s0 + min(j, pe - 1 - p0)) * rbytes;
                 cp16(&sk[j][8 * c], kc + rb + 2 * (hk * HD + 8 * c), p < pe ? 16 : 0);
                 if (8 * c < HO) cp16(&sv[j][8 * c], vc + rb + 2 * (hk * HD + cb + 8 * c), p < pe ? 16 : 0);
             } else {  // zeros past pe, as cp16's zero fill

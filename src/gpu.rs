@@ -537,7 +537,7 @@ pub struct GpuModel {
     /// level too (q, k, v, and the output where n_head * head_dim = n_embd, as on Qwen3-14B): Qwen3-14B
     /// prefill +7%, gates 0.1094 -> 0.1075, 0.0806 -> 0.0795. Not Gemma 4 31B (0.26 -> 0.34, over
     /// its floor) nor the DeltaNet hybrids (Qwen3.8 0.075 -> 0.087).
-    qkv_l1: bool,
+    n_embd_l1: bool,
     stream: Arc<CudaStream>,
     k: Kernels,
     /// The model's layers, then the MTP layer if any (run only by `mtp_forward`).
@@ -1357,7 +1357,7 @@ impl GpuModel {
             had_len,
             x8,
             x8_len,
-            qkv_l1: hp.n_expert == 1 && hp.gemma.is_none() && !is_delta.contains(&true),
+            n_embd_l1: hp.n_expert == 1 && hp.gemma.is_none() && !is_delta.contains(&true),
             n_ctx,
             max_batch: b,
             span,
@@ -1435,7 +1435,8 @@ impl GpuModel {
     /// yst: y's row stride in floats, other than n_rows only where `mm_strided`.
     fn mm_l1(&self, m: &Mat, x: Ptr, y: Ptr, ntok: usize, l1: bool, yst: usize) {
         debug_assert!(yst == m.n_rows || Self::mm_strided(m, ntok));
-        let q4l1 = m.ty == GgmlType::Q4_K && (l1 || self.qkv_l1 && m.k == self.w.hp.n_embd);
+        // n_embd_l1: the projections of the normed residual, not the output head (also k = n_embd).
+        let q4l1 = m.ty == GgmlType::Q4_K && (l1 || self.n_embd_l1 && m.k == self.w.hp.n_embd && m.n_rows != self.w.hp.n_vocab);
         // The dense FFN's Q6_K at one level too (Qwen3-14B gate 0.1075 -> 0.1121 of 0.1183); not Gemma 4 31B (0.26 -> 0.28, over its floor).
         let q6l1 = l1 && m.ty == GgmlType::Q6_K && self.w.hp.gemma.is_none();
         // Q2_0 also takes one level for every projection of the normed residual (k = n_embd):
@@ -1472,9 +1473,10 @@ impl GpuModel {
             let bs = if m.n_rows * ntok <= 16 { 1024 } else { 256 };
             return launch!(self, self.k.mm_bf16, (m.n_rows as u32, ntok as u32, 1), bs, [p, rb, k, x, y, n]);
         }
-        // Q4_K: int8 tensor cores with per-32 x sums for the mins. The dense FFN takes x at one
-        // level (as llama.cpp's MMQ); elsewhere that is too coarse (GLM long prefill p50 0.008 ->
-        // 0.035), so x goes at two levels (qh + ql / 254).
+        // Q4_K: int8 tensor cores with per-32 x sums for the mins. The dense FFN (and on plain-
+        // attention dense models every k = n_embd projection, n_embd_l1) takes x at one level (as
+        // llama.cpp's MMQ); elsewhere that is too coarse (GLM long prefill p50 0.008 -> 0.035), so
+        // x goes at two levels (qh + ql / 254).
         if m.ty == GgmlType::Q4_K && ntok >= GEMM_MIN && ntok * m.k <= self.x8_len && m.k.is_multiple_of(256) {
             if !q4l1 && self.k.small_smem {
                 let x = self.quant_x8(x, m.k, ntok, 2);
@@ -1488,8 +1490,9 @@ impl GpuModel {
             let x = self.quant_x8(x, m.k, ntok, qb);
             return launch!(self, f, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_T) as u32, 1), 256, smem, [p, rb, k, x, y, n, ti]);
         }
-        // Q6_K: int8 tensor cores, a scale per 16, x at two levels (~3x the f16 gemm_q6_k).
-        // ponytail: off on sm_75 though its ~61 KB fits there; untested on Turing, drop the guard once a run checks it.
+        // Q6_K: int8 tensor cores, a scale per 16, x at two levels (~3x the f16 gemm_q6_k), or at one
+        // level past 128 tokens on the dense FFN (q6l1).
+        // ponytail: off on sm_75 though both kernels (~61 / ~62 KB) fit there; untested on Turing, drop the guard once a run checks it.
         if m.ty == GgmlType::Q6_K && ntok >= GEMM_MIN && ntok * m.k <= self.x8_len && m.k.is_multiple_of(256) && !self.k.small_smem {
             let x = self.quant_x8(x, m.k, ntok, 1);
             if q6l1 && ntok > GEMM_T {  // the dense FFN: one level, as its Q4_K
