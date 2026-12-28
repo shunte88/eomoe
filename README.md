@@ -12,23 +12,23 @@ Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones i
 
 | Model | eomoe | Best tuned llama.cpp | RustingStrata v1.4.2 |
 |---|---|---|---|
-| Qwen3.8-Flash-Next (125B-A6B qwen4exp, UD-IQ2_XS, 64 GB RAM, 7K-token prompt) | **598 / 23.1** | 363 / 21.2 | does not load (pre-tokenizer) |
-| Ling-3.0-flash (124B-A5.1B bailingmoe3, IQ2_M, 64 GB RAM) | **904 / 44.5** | 420 / 29.2 | does not load (pre-tokenizer) |
-| Qwen4-35B-A3B (hyper-connections, n-gram engram, QSA sparse attention) | **1078 / 52.8** | 317 / 33.4 | does not load (pre-tokenizer) |
-| Qwen3.6-35B-A3B | **1535 / 72.8** | 990 / 49.9 | 1308 / 62.7 |
-| Qwen3-Coder-30B-A3B | **1465 / 70.2** | 935 / 39.6 | loads, replies empty |
-| gpt-oss-20b | **2279 / 49.6** | 1804 / 44.7 | does not load |
-| GLM-4.7-Flash | **1103 / 35.5** | 863 / 29.2 | does not load |
-| Qwen3-Coder-Next (80B-A3B, 64 GB RAM) | **1045 / 45.8** | 389 / 26.1 | does not load |
-| Nemotron 3.5 Bolt (74B-A9B Mamba-2 hybrid, 24 GB GGUF) | **810 / 32.8** | 480 / 32.2 | not tested |
-| Nemotron 3 Nano (30B-A3B Mamba-2 hybrid, Q4_K_M, `--parallel 1`) | **817 / 34.8** | 265 / 28.5 | not tested |
-| Recursive Flint 1.1 (40B-A2.5B, sliding window + sinks) | **1411 / 51.2** | 293 / 44.2 | not tested |
-| Ternary-Bonsai-2.5-27B (dense, Q2_0) | 794 / **27.1** | 793 (tie) / 23.3 | not tested |
-| Qwen3.8-27B (dense, MTP drafts on both) | **467** / 7.1 | 306 / **7.3** | not tested |
-| gemma-4-26B-A4B (Q4_0, dense MLP + 128 experts) | **1396 / 55.2** | 537 / 36.9 | not tested |
-| Gemma 4 31B (dense, Q4_K_M, `--parallel 1 --ctx-size 4096`) | **381** / 2.3 | 239 / 2.3 (tie) | not tested |
-| Muse Glimmer 1.5 (30B dense, official Q4_K, `--parallel 1`) | **456 / 11.4** | 318 / 3.3 | not tested |
-| Qwen3-14B (dense, official Q4_K_M, `--parallel 1`) | 954 / **10.2** | **1058** / 9.8 * | out of VRAM |
+| Qwen3.8-Flash-Next (125B-A6B qwen4exp, UD-IQ2_XS, 64 GB RAM, 7K-token prompt) | **602 / 23.1** | 363 / 21.2 | does not load (pre-tokenizer) |
+| Ling-3.0-flash (124B-A5.1B bailingmoe3, IQ2_M, 64 GB RAM) | **899 / 43.2** | 420 / 29.2 | does not load (pre-tokenizer) |
+| Qwen4-35B-A3B (hyper-connections, n-gram engram, QSA sparse attention) | **1097 / 53.3** | 317 / 33.4 | does not load (pre-tokenizer) |
+| Qwen3.6-35B-A3B | **1546 / 73.7** | 990 / 49.9 | 1308 / 62.7 |
+| Qwen3-Coder-30B-A3B | **1544 / 71.0** | 935 / 39.6 | loads, replies empty |
+| gpt-oss-20b | **2280 / 49.0** | 1804 / 44.7 | does not load |
+| GLM-4.7-Flash | **1107 / 35.6** | 863 / 29.2 | does not load |
+| Qwen3-Coder-Next (80B-A3B, 64 GB RAM) | **1052 / 45.3** | 389 / 26.1 | does not load |
+| Nemotron 3.5 Bolt (74B-A9B Mamba-2 hybrid, 24 GB GGUF) | **814 / 32.9** | 480 / 32.2 | not tested |
+| Nemotron 3 Nano (30B-A3B Mamba-2 hybrid, Q4_K_M, `--parallel 1`) | **816 / 34.5** | 265 / 28.5 | not tested |
+| Recursive Flint 1.1 (40B-A2.5B, sliding window + sinks) | **1446 / 51.2** | 293 / 44.2 | not tested |
+| Ternary-Bonsai-2.5-27B (dense, Q2_0) | 794 / **27.2** | 793 (tie) / 23.3 | not tested |
+| Qwen3.8-27B (dense, MTP drafts on both) | **470** / 7.1 | 306 / **7.3** | not tested |
+| gemma-4-26B-A4B (Q4_0, dense MLP + 128 experts) | **1428 / 55.4** | 537 / 36.9 | not tested |
+| Gemma 4 31B (dense, Q4_K_M, `--parallel 1 --ctx-size 4096`) | **388** / 2.3 | 239 / 2.3 (tie) | not tested |
+| Muse Glimmer 1.5 (30B dense, official Q4_K, `--parallel 1`) | **460 / 11.9** | 318 / 3.3 | not tested |
+| Qwen3-14B (dense, official Q4_K_M, `--parallel 1`) | 959 / **10.3** | **1058** / 9.8 * | out of VRAM |
 
 \* Two llama.cpp settings: `-ngl 30 -ub 1024 -b 2048` gives the best prefill (1058, decode 9.7); `-ngl 30` gives the best decode (842 prefill, 9.8).
 
