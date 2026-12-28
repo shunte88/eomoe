@@ -58,7 +58,7 @@ fn dur(s: u64) -> String {
 /// A finished request's decode tok/s (None for a one-token reply).
 fn decode_rate(r: &Value) -> Option<f64> {
     let (n, ms) = (r["completion_tokens"].as_f64()?, r["decode_ms"].as_f64()?);
-    (n > 1.0 && ms > 0.0).then(|| (n - 1.0) * 1e3 / ms)
+    (n > 1.0 && ms > 0.0).then_some((n - 1.0) * 1e3 / ms)
 }
 
 /// The dashboard for one `/api/stats` reply; `rate` is live decode tok/s.
