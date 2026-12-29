@@ -2123,7 +2123,7 @@ extern "C" __global__ void __launch_bounds__(64) gemm_f32_s(const uint8_t* w, un
 // MIN (L1 only): a scale and a min per sub-block; the min term is - min * (x's sum per 32,
 // quant_x8's qb 1 sums). RW raw words per row and step, word i at WOFF(sub-block, i).
 template <const uint8_t* (*BLK)(const uint8_t*, int), void (*DEC)(const uint32_t*, int, uint32_t*, float*, float*), int NT, int WN, int KB, bool L1 = false,
-          bool MIN = false, int RW = 5, int (*WOFF)(int, int) = woff_lin, bool S16 = false>
+          bool MIN = false, int RW = 5, int (*WOFF)(int, int) = woff_lin, bool S16 = false, bool FC = true>
 __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long long row_bytes, int k, const uint32_t* xq8, const float* xd8,
                                              int n_rows, int T, int r0, int t0, int ts, int te, float (*acc)[(NT / 8 / WN)][4], uint8_t* sm) {
     constexpr int KS = G8_KSB(KB);
@@ -2255,8 +2255,16 @@ __device__ __forceinline__ void gemm_tile_i8(const uint8_t* w, unsigned long lon
 #pragma unroll
                     for (int h = 0; h < 2; h++) {  // rows g, g + 8
                         const float s0 = wsc[w0 + 8 * h], s1 = wsc[w1 + 8 * h], m0 = wmn[w0 + 8 * h], m1 = wmn[w1 + 8 * h];
-                        acc[m][n][2 * h] += s0 * a0 * (float)p[2 * h] + s1 * b0 * (float)q[2 * h] - m0 * xs[0] - m1 * xs[NT];
-                        acc[m][n][2 * h + 1] += s0 * a1 * (float)p[2 * h + 1] + s1 * b1 * (float)q[2 * h + 1] - m0 * xs[1] - m1 * xs[NT + 1];
+                        if constexpr (!FC) {  // Gemma 4 31B: the older rounding (the chain puts it over its floor)
+                            acc[m][n][2 * h] += s0 * a0 * (float)p[2 * h] + s1 * b0 * (float)q[2 * h] - m0 * xs[0] - m1 * xs[NT];
+                            acc[m][n][2 * h + 1] += s0 * a1 * (float)p[2 * h + 1] + s1 * b1 * (float)q[2 * h + 1] - m0 * xs[1] - m1 * xs[NT + 1];
+                            continue;
+                        }
+                        // One fma chain per output: ~8 fp ops, not ~9.5 (Qwen3-14B gemm 2.92 -> 2.62 s per 4.8K prefill).
+                        float& u = acc[m][n][2 * h];
+                        u = fmaf(-m1, xs[NT], fmaf(-m0, xs[0], fmaf(s1 * b0, (float)q[2 * h], fmaf(s0 * a0, (float)p[2 * h], u))));
+                        float& v = acc[m][n][2 * h + 1];
+                        v = fmaf(-m1, xs[NT + 1], fmaf(-m0, xs[1], fmaf(s1 * b1, (float)q[2 * h + 1], fmaf(s0 * a1, (float)p[2 * h + 1], v))));
                     }
                 }
                 continue;
@@ -2443,15 +2451,19 @@ extern "C" __global__ void __launch_bounds__(256) gemm8_q4_k(const uint8_t* w, u
     gemm_tile_i8<q8blk_q4_k, q8dec_q4_k, GB_T, 2, 2, false, true, 12, woff_q4_k>(w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, 0, min(GB_T, T - t0), acc, g8sm);
     gemm_store<GB_T, 2>(y, n_rows, n_rows, r0, t0, T, acc);
 }
-// Q4_K at one level with mins (G8_SMEM_L1M(GB_T, 2, 12) bytes of dynamic shared memory).
-extern "C" __global__ void __launch_bounds__(256) gemm8_q4_k_l1(const uint8_t* w, unsigned long long row_bytes, int k,
-                                                              const uint32_t* x8, float* y, int n_rows, int T) {
-    extern __shared__ __align__(16) uint8_t g8sm[];
-    const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_T;
-    float acc[2][GB_T / 16][4] = {};
-    gemm_tile_i8<q8blk_q4_k, q8dec_q4_k, GB_T, 2, 2, true, true, 12, woff_q4_k>(w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, 0, min(GB_T, T - t0), acc, g8sm);
-    gemm_store<GB_T, 2>(y, n_rows, n_rows, r0, t0, T, acc);
-}
+// Q4_K at one level with mins (G8_SMEM_L1M(GB_T, 2, 12) bytes of dynamic shared memory); _g: FC off (Gemma).
+#define GEMM8_Q4K_L1(name, FC)                                                                                              \
+    extern "C" __global__ void __launch_bounds__(256) name(const uint8_t* w, unsigned long long row_bytes, int k,          \
+                                                          const uint32_t* x8, float* y, int n_rows, int T) {               \
+        extern __shared__ __align__(16) uint8_t g8sm[];                                                                   \
+        const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_T;                                                         \
+        float acc[2][GB_T / 16][4] = {};                                                                                  \
+        gemm_tile_i8<q8blk_q4_k, q8dec_q4_k, GB_T, 2, 2, true, true, 12, woff_q4_k, false, FC>(                            \
+            w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, 0, min(GB_T, T - t0), acc, g8sm); \
+        gemm_store<GB_T, 2>(y, n_rows, n_rows, r0, t0, T, acc);                                                           \
+    }
+GEMM8_Q4K_L1(gemm8_q4_k_l1, true)
+GEMM8_Q4K_L1(gemm8_q4_k_l1_g, false)
 
 // Q6_K at one level (the dense FFN), 256 tokens per tile, block 512 (~62 KB, gpu.rs G8_SMEM_Q6K_L1_T256): x from quant_x8 qb 1.
 extern "C" __global__ void __launch_bounds__(512) gemm8_q6_k_l1_t256(const uint8_t* w, unsigned long long row_bytes, int k,
@@ -2463,14 +2475,18 @@ extern "C" __global__ void __launch_bounds__(512) gemm8_q6_k_l1_t256(const uint8
     gemm_store<256, 4>(y, n_rows, n_rows, r0, t0, T, acc);
 }
 // gemm8_q4_k_l1 at 256 tokens per tile, block 512 (G8_SMEM_L1M(256, 2, 12), ~86 KB): the weights decode once per 256 tokens.
-extern "C" __global__ void __launch_bounds__(512) gemm8_q4_k_l1_t256(const uint8_t* w, unsigned long long row_bytes, int k,
-                                                                     const uint32_t* x8, float* y, int n_rows, int T) {
-    extern __shared__ __align__(16) uint8_t g8sm[];
-    const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * 256;
-    float acc[2][256 / 32][4] = {};
-    gemm_tile_i8<q8blk_q4_k, q8dec_q4_k, 256, 4, 2, true, true, 12, woff_q4_k>(w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, 0, min(256, T - t0), acc, g8sm);
-    gemm_store<256, 4>(y, n_rows, n_rows, r0, t0, T, acc);
-}
+#define GEMM8_Q4K_L1_T256(name, FC)                                                                                        \
+    extern "C" __global__ void __launch_bounds__(512) name(const uint8_t* w, unsigned long long row_bytes, int k,          \
+                                                          const uint32_t* x8, float* y, int n_rows, int T) {               \
+        extern __shared__ __align__(16) uint8_t g8sm[];                                                                   \
+        const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * 256;                                                          \
+        float acc[2][256 / 32][4] = {};                                                                                   \
+        gemm_tile_i8<q8blk_q4_k, q8dec_q4_k, 256, 4, 2, true, true, 12, woff_q4_k, false, FC>(                             \
+            w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, 0, min(256, T - t0), acc, g8sm); \
+        gemm_store<256, 4>(y, n_rows, n_rows, r0, t0, T, acc);                                                            \
+    }
+GEMM8_Q4K_L1_T256(gemm8_q4_k_l1_t256, true)
+GEMM8_Q4K_L1_T256(gemm8_q4_k_l1_t256_g, false)
 
 // Under ~81 KB of shared memory per block (att_dec_smem(512); sm_75 has 64 KB): the dense
 // GEMMs past it (gemm8_q4_k, gemm8_q2_0) at GB_TI tokens per tile, the _ids layout (block
