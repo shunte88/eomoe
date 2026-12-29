@@ -98,14 +98,14 @@ fn g8_kb(ty: GgmlType) -> usize {
 /// Tokens per layer-major prefill pass: the experts move once per SPAN tokens. Costs
 /// 2 x SPAN x n_embd x 4 bytes of VRAM (128 MiB at n_embd 2048) for the hidden states.
 const SPAN: usize = 8192;
-/// A dense FFN (one-expert MoE) streams only its non-resident layers per span, small next to a
-/// dense model's prefill time per span (Bonsai 27B: ~0.1 s vs ~5 s), so a short span frees VRAM
-/// for resident layers instead. Bonsai at 768 (vs 2048): 57 resident FFN layers instead of 56,
-/// bench decode 23.4 tok/s (with the dp4a matvec), prefill unchanged (676). The dense ubatch
-/// stays 256: at 768 Qwen3-14B prefills 7% faster (5.26 vs 5.65 s for 4.8K tokens) but its
-/// 192 MiB more scratch costs an FFN cache slot, decode 10.3 -> 9.7 tok/s.
-/// ponytail: fixed; a --ubatch flag if users want to trade decode for prefill.
-const SPAN_DENSE: usize = 768;
+/// A dense FFN (one-expert MoE) streams its non-resident layers once per span. Bonsai's are small
+/// (~0.1 s per span), but Qwen3-14B moves ~7 GB per span: at 768 a 4.8K-token prefill copied 46 GB
+/// and the GPU sat idle ~1.9 s of 6 s. 1024: 988 -> 1067 tok/s, bit identical; 1280 and 2048
+/// (1092, 1098) cost an FFN cache slot ([13, 13] -> [13, 12], decode 10.3 -> 9.8). Each span token
+/// costs ~60 KB of scratch (x, h, routing meta). The dense ubatch stays 256: at 768 its 192 MiB more
+/// scratch costs a slot too.
+/// ponytail: fixed; pick the largest span that keeps the slot count if other dense models want more.
+const SPAN_DENSE: usize = 1024;
 /// Positions per split-K block of decode attention.
 const ATT_SPLIT: usize = 128;
 /// Flint's expert down input reaches ~1.5e5 late in the stack, past f16 (the f16-x GEMMs, per
@@ -1435,12 +1435,45 @@ impl GpuModel {
         self.mm_l1(m, x, y, ntok, false, m.n_rows)
     }
 
+    /// Q4_K at one level (mm_l1's q4l1). n_embd_l1: the projections of the normed residual, not the output head (also k = n_embd).
+    fn q4l1(&self, m: &Mat, l1: bool) -> bool {
+        m.ty == GgmlType::Q4_K && (l1 || self.n_embd_l1 && m.k == self.w.hp.n_embd && m.n_rows != self.w.hp.n_vocab)
+    }
+
+    /// `mm` would launch gemm8_q4_k_l1_t256 (no Hadamard, l1 off).
+    fn t256_q4(&self, m: &Mat, ntok: usize) -> bool {
+        self.q4l1(m, false) && m.had.is_none() && ntok > GEMM_T && ntok * m.k <= self.x8_len && m.k.is_multiple_of(256) && !self.k.small_smem
+    }
+
+    /// `mm` of up to 3 matrices on one x; the gemm8_q4_k_l1_t256 ones of one k share a quant_x8 and a launch
+    /// (Qwen3-14B q / k / v: 40 + 8 + 8 blocks fill 2 waves on 30 SMs, not 4). Bit identical.
+    fn mm_many(&self, ms: &[(&Mat, Ptr)], x: Ptr, ntok: usize) {
+        let mut fuse: Vec<usize> = (0..ms.len()).filter(|&i| self.t256_q4(ms[i].0, ntok) && ms[i].0.k == ms[0].0.k).collect();
+        assert!(fuse.len() <= 3, "gemm8_q4_k_l1_t256 takes 3 matrices");
+        if fuse.len() < 2 {
+            fuse.clear();
+        }
+        for (i, &(m, y)) in ms.iter().enumerate() {
+            if !fuse.contains(&i) {
+                self.mm(m, x, y, ntok);
+            }
+        }
+        let Some(&i0) = fuse.first() else { return };
+        let m = ms[i0].0;
+        let x = self.quant_x8(x, m.k, ntok, 1);
+        let g = |j: usize| fuse.get(j).map_or((0, 0, 0, 0), |&i| (ms[i].0.p, ms[i].0.row_bytes as u64, ms[i].1, ms[i].0.n_rows as i32));
+        let ((p, rb, y, n), (w2, rb2, y2, n2), (w3, rb3, y3, n3)) = (g(0), g(1), g(2));
+        let nb = fuse.iter().map(|&i| ms[i].0.n_rows.div_ceil(128)).sum::<usize>() as u32;
+        let (k, ti) = (m.k as i32, ntok as i32);
+        let f = if self.w.hp.gemma.is_some() { &self.k.gemm8_q4_k_l1_t256_g } else { &self.k.gemm8_q4_k_l1_t256 };
+        launch!(self, f, (nb, ntok.div_ceil(256) as u32, 1), 512, G8_SMEM_Q4K_L1_T256, [p, rb, k, x, y, n, ti, w2, rb2, y2, n2, w3, rb3, y3, n3]);
+    }
+
     /// `mm`; l1 (dense FFN): Q2_0 and Q4_K GEMMs take x at one level (gemm8_*_l1), faster and coarser.
     /// yst: y's row stride in floats, other than n_rows only where `mm_strided`.
     fn mm_l1(&self, m: &Mat, x: Ptr, y: Ptr, ntok: usize, l1: bool, yst: usize) {
         debug_assert!(yst == m.n_rows || Self::mm_strided(m, ntok));
-        // n_embd_l1: the projections of the normed residual, not the output head (also k = n_embd).
-        let q4l1 = m.ty == GgmlType::Q4_K && (l1 || self.n_embd_l1 && m.k == self.w.hp.n_embd && m.n_rows != self.w.hp.n_vocab);
+        let q4l1 = self.q4l1(m, l1);
         // The dense FFN's Q6_K at one level too (Qwen3-14B gate 0.1075 -> 0.1121 of 0.1183); not Gemma 4 31B (0.26 -> 0.28, over its floor).
         let q6l1 = l1 && m.ty == GgmlType::Q6_K && self.w.hp.gemma.is_none();
         // Q2_0 also takes one level for every projection of the normed residual (k = n_embd):
@@ -1490,7 +1523,8 @@ impl GpuModel {
                 let x = self.quant_x8(x, m.k, ntok, 1);
                 // _g: Gemma 4 31B keeps the older epilogue rounding (the fma chain: 0.2596 -> 0.2685, over its 0.2651 floor).
                 let f = if self.w.hp.gemma.is_some() { &self.k.gemm8_q4_k_l1_t256_g } else { &self.k.gemm8_q4_k_l1_t256 };
-                return launch!(self, f, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(256) as u32, 1), 512, G8_SMEM_Q4K_L1_T256, [p, rb, k, x, y, n, ti]);
+                let (z, zi) = (0u64, 0i32);
+                return launch!(self, f, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(256) as u32, 1), 512, G8_SMEM_Q4K_L1_T256, [p, rb, k, x, y, n, ti, z, z, z, zi, z, z, z, zi]);
             }
             let (f, qb, smem) = if q4l1 { (if self.w.hp.gemma.is_some() { &self.k.gemm8_q4_k_l1_g } else { &self.k.gemm8_q4_k_l1 }, 1, G8_SMEM_Q4K_L1) } else { (&self.k.gemm8_q4_k, 2, G8_SMEM_Q4K) };
             let x = self.quant_x8(x, m.k, ntok, qb);
@@ -2120,19 +2154,15 @@ impl GpuModel {
                     self.delta_net(&l.attn, self.slot[li], h, tc, ps)
                 } else if let DAttn::Gqa { wq, wk, wv } = &l.attn {
                 let gate = s.dn + (tc * 2 * nh * hd * F) as u64;
+                // attn_q rows are per head [q | gate] when gated: split, gate the output after attention.
+                self.mm_many(&[(wq, if gated { s.dn } else { s.q }), (wk, ks), (wv, vs)], h, tc);
                 if gated {
-                    // attn_q rows are per head [q | gate]; split, gate the output after attention.
-                    self.mm(wq, h, s.dn, tc);
                     let (q, dn, hdi) = (s.q, s.dn, hd as i32);
                     launch!(self, self.k.split_qgate, ((tc * nh) as u32, 1, 1), hd as u32, [q, gate, dn, hdi]);
-                } else {
-                    self.mm(wq, h, s.q, tc);
                 }
                 if let Some(wg) = &l.attn_gate {
                     self.mm(wg, h, s.dn, tc);
                 }
-                self.mm(wk, h, ks, tc);
-                self.mm(wv, h, vs, tc);
                 self.bias(l.bias[0], s.q, nh * hd, tc);
                 self.bias(l.bias[1], ks, kvd, tc);
                 self.bias(l.bias[2], vs, kvd, tc);

@@ -2475,11 +2475,21 @@ extern "C" __global__ void __launch_bounds__(512) gemm8_q6_k_l1_t256(const uint8
     gemm_store<256, 4>(y, n_rows, n_rows, r0, t0, T, acc);
 }
 // gemm8_q4_k_l1 at 256 tokens per tile, block 512 (G8_SMEM_L1M(256, 2, 12), ~86 KB): the weights decode once per 256 tokens.
+// Up to two more matrices of the same k and x (n2 / n3 rows, 0 = none) in the same grid: blocks past the first
+// matrix's rows take the next one (q / k / v: k's 8 blocks fill q's last wave). Each output's sums are unchanged.
 #define GEMM8_Q4K_L1_T256(name, FC)                                                                                        \
     extern "C" __global__ void __launch_bounds__(512) name(const uint8_t* w, unsigned long long row_bytes, int k,          \
-                                                          const uint32_t* x8, float* y, int n_rows, int T) {               \
+                                                          const uint32_t* x8, float* y, int n_rows, int T,                 \
+                                                          const uint8_t* w2, unsigned long long rb2, float* y2, int n2,    \
+                                                          const uint8_t* w3, unsigned long long rb3, float* y3, int n3) {  \
         extern __shared__ __align__(16) uint8_t g8sm[];                                                                   \
-        const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * 256;                                                          \
+        int bx = blockIdx.x;                                                                                              \
+        if (bx >= (n_rows + GB_R - 1) / GB_R) {                                                                           \
+            bx -= (n_rows + GB_R - 1) / GB_R;                                                                             \
+            if (bx < (n2 + GB_R - 1) / GB_R) { w = w2; row_bytes = rb2; y = y2; n_rows = n2; }                            \
+            else { bx -= (n2 + GB_R - 1) / GB_R; w = w3; row_bytes = rb3; y = y3; n_rows = n3; }                          \
+        }                                                                                                                 \
+        const int r0 = bx * GB_R, t0 = blockIdx.y * 256;                                                                  \
         float acc[2][256 / 32][4] = {};                                                                                   \
         gemm_tile_i8<q8blk_q4_k, q8dec_q4_k, 256, 4, 2, true, true, 12, woff_q4_k, false, FC>(                             \
             w, row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, 0, min(256, T - t0), acc, g8sm); \
