@@ -8,27 +8,27 @@ A single-binary Rust server that runs mixture-of-experts and hybrid models (Q4_K
 
 NVIDIA GPUs only (CUDA, sm_80 and newer; sm_75 / RTX 20xx is experimental, slower, and not yet tested on a real card); there is no AMD, Vulkan or ROCm backend. Hardware, coding ability and long-session questions: [docs/faq.md](docs/faq.md).
 
-Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 30 of the 34 numbers, ties two and trails on two (decode on dense Qwen3.8, prefill on dense Qwen3-14B, which almost fits in VRAM):
+Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones in use are cached in VRAM, and misses are streamed over PCIe while compute runs. Prefill / decode tok/s on an RTX 5060 8 GB, measured with `tools/bench.py` (~5K-token prompt, 128 tokens out; details in [STATUS.md](STATUS.md)). eomoe leads on 31 of the 34 numbers, ties one and trails on two (decode on dense Qwen3.8, prefill on dense Bonsai by 1%):
 
 | Model | eomoe | Best tuned llama.cpp | RustingStrata v1.4.2 |
 |---|---|---|---|
-| Qwen3.8-Flash-Next (125B-A6B qwen4exp, UD-IQ2_XS, 64 GB RAM, 7K-token prompt) | **602 / 23.1** | 363 / 21.2 | does not load (pre-tokenizer) |
-| Ling-3.0-flash (124B-A5.1B bailingmoe3, IQ2_M, 64 GB RAM) | **899 / 43.2** | 420 / 29.2 | does not load (pre-tokenizer) |
-| Qwen4-35B-A3B (hyper-connections, n-gram engram, QSA sparse attention) | **1097 / 53.3** | 317 / 33.4 | does not load (pre-tokenizer) |
-| Qwen3.6-35B-A3B | **1546 / 73.7** | 990 / 49.9 | 1308 / 62.7 |
-| Qwen3-Coder-30B-A3B | **1544 / 71.0** | 935 / 39.6 | loads, replies empty |
-| gpt-oss-20b | **2280 / 49.0** | 1804 / 44.7 | does not load |
-| GLM-4.7-Flash | **1107 / 35.6** | 863 / 29.2 | does not load |
-| Qwen3-Coder-Next (80B-A3B, 64 GB RAM) | **1052 / 45.3** | 389 / 26.1 | does not load |
-| Nemotron 3.5 Bolt (74B-A9B Mamba-2 hybrid, 24 GB GGUF) | **814 / 32.9** | 480 / 32.2 | not tested |
-| Nemotron 3 Nano (30B-A3B Mamba-2 hybrid, Q4_K_M, `--parallel 1`) | **816 / 34.5** | 265 / 28.5 | not tested |
-| Recursive Flint 1.1 (40B-A2.5B, sliding window + sinks) | **1446 / 51.2** | 293 / 44.2 | not tested |
-| Ternary-Bonsai-2.5-27B (dense, Q2_0) | 794 / **27.2** | 793 (tie) / 23.3 | not tested |
-| Qwen3.8-27B (dense, MTP drafts on both) | **470** / 7.1 | 306 / **7.3** | not tested |
-| gemma-4-26B-A4B (Q4_0, dense MLP + 128 experts) | **1428 / 55.4** | 537 / 36.9 | not tested |
-| Gemma 4 31B (dense, Q4_K_M, `--parallel 1 --ctx-size 4096`) | **388** / 2.3 | 239 / 2.3 (tie) | not tested |
-| Muse Glimmer 1.5 (30B dense, official Q4_K, `--parallel 1`) | **460 / 11.9** | 318 / 3.3 | not tested |
-| Qwen3-14B (dense, official Q4_K_M, `--parallel 1`) | **1067 / 10.3** | 1058 / 9.8 * | out of VRAM |
+| Qwen3.8-Flash-Next (125B-A6B qwen4exp, UD-IQ2_XS, 64 GB RAM, 7K-token prompt) | **604 / 23.7** | 363 / 21.2 | does not load (pre-tokenizer) |
+| Ling-3.0-flash (124B-A5.1B bailingmoe3, IQ2_M, 64 GB RAM) | **905 / 44.7** | 420 / 29.2 | does not load (pre-tokenizer) |
+| Qwen4-35B-A3B (hyper-connections, n-gram engram, QSA sparse attention) | **1094 / 53.3** | 317 / 33.4 | does not load (pre-tokenizer) |
+| Qwen3.6-35B-A3B | **1542 / 72.6** | 990 / 49.9 | 1308 / 62.7 |
+| Qwen3-Coder-30B-A3B | **1533 / 70.2** | 935 / 39.6 | loads, replies empty |
+| gpt-oss-20b | **2272 / 50.0** | 1804 / 44.7 | does not load |
+| GLM-4.7-Flash | **1105 / 35.5** | 863 / 29.2 | does not load |
+| Qwen3-Coder-Next (80B-A3B, 64 GB RAM) | **1048 / 45.0** | 389 / 26.1 | does not load |
+| Nemotron 3.5 Bolt (74B-A9B Mamba-2 hybrid, 24 GB GGUF) | **806 / 34.2** | 480 / 32.2 | not tested |
+| Nemotron 3 Nano (30B-A3B Mamba-2 hybrid, Q4_K_M, `--parallel 1`) | **818 / 34.6** | 265 / 28.5 | not tested |
+| Recursive Flint 1.1 (40B-A2.5B, sliding window + sinks) | **1441 / 51.4** | 293 / 44.2 | not tested |
+| Ternary-Bonsai-2.5-27B (dense, Q2_0) | 783 / **26.6** | **793** / 23.3 | not tested |
+| Qwen3.8-27B (dense, MTP drafts on both) | **470** / 7.0 | 306 / **7.3** | not tested |
+| gemma-4-26B-A4B (Q4_0, dense MLP + 128 experts) | **1424 / 55.7** | 537 / 36.9 | not tested |
+| Gemma 4 31B (dense, Q4_K_M, `--parallel 1 --ctx-size 4096`) | **397** / 2.3 | 239 / 2.3 (tie) | not tested |
+| Muse Glimmer 1.5 (30B dense, official Q4_K, `--parallel 1`) | **529 / 11.7** | 318 / 3.3 | not tested |
+| Qwen3-14B (dense, official Q4_K_M, `--parallel 1`) | **1060 / 10.3** | 1058 / 9.8 * | out of VRAM |
 
 \* Two llama.cpp settings: `-ngl 30 -ub 1024 -b 2048` gives the best prefill (1058, decode 9.7); `-ngl 30` gives the best decode (842 prefill, 9.8).
 

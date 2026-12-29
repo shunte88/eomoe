@@ -2984,3 +2984,10 @@ Research: docs/research/hf-top-models.md (news-digest follow-up).
 - **Bench** (2 loads x 3 runs): Qwen3-14B 988 -> **1067** (1063-1069) / **10.3**. llama.cpp is 1058 / 9.8, so eomoe now leads both numbers.
 - **Gates:** gates104 green (58 ok); clippy clean.
 - **Review** (Standards and Spec, since v0.9.4): no bugs. Left as is: `t256_q4` repeats the t256 guard of `mm_l1` (it adds no Hadamard, which `mm_many` cannot do), and the gemma `_g` kernel choice is written at three call sites. Bonsai's resident layer count is checked in the full re-bench (span 768 was picked for it).
+
+## v0.9.5: faster dense prefill, part two (2026-12-29)
+
+- Contents since v0.9.4: the one-level Q4_K epilogue as one fma chain (d8aecc1, Gemma keeps the older rounding), q / k / v in one 256-token Q4_K launch and `SPAN_DENSE` 768 -> 1024 (61190e8). Patch bump: no new model, no new flag.
+- Review (standards + spec, since v0.9.4): no bugs; see the entry above for what was left as is.
+- Gates: gates104 green (58 ok); clippy clean.
+- Re-bench (all 17 README models, 2 loads x 3 runs): Glimmer 460 -> **529** (the span: fewer weight streams per prefill), Qwen3-14B 959 -> **1060** / 10.3 (now ahead of llama.cpp's 1058 / 9.8 on both), Gemma 4 31B 388 -> 397, Bolt decode 32.9 -> 34.2, Ling 899 / 43.2 -> 905 / 44.7. Bonsai 794 / 27.2 -> 783 / 26.6: it keeps its 59 cache slots, and span 768 gives the same 785, so not this change; prefill now trails llama.cpp's 793 by 1%. The rest within noise. eomoe leads tuned llama.cpp on 31 of 34 numbers, ties 1 (Gemma 4 31B decode), trails 2 (Bonsai prefill by 1%, Qwen3.8-27B decode 7.0 vs 7.3). README updated.
