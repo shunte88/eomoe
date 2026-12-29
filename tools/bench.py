@@ -33,6 +33,12 @@ ap.add_argument("--eomoe", default=str(ROOT / "target/release/eomoe"))
 ap.add_argument("--eomoe-flags", default="", help="extra eomoe serve args, e.g. '--parallel 1' to match llama-server -np 1")
 ap.add_argument("--llama", default=str(HOME / ".local/share/local-code-llm/build/bin/llama-server"))
 ap.add_argument("--strata", default=str(HOME / ".local/share/eomoe/bench/rustingstrata/rustingstrata"))
+ap.add_argument("--strata-cpp", default=str(HOME / ".local/share/eomoe/bench/strata-cpp"),
+                help="plain Strata (Niko1221/Strata): engine/, src/ (the repo), venv/, packs/<--strata-pack>/tokenizer")
+ap.add_argument("--strata-pack", default="", help="tokenizer pack name under strata-cpp/packs (terminal/tools/strata_tokenizer.py)")
+ap.add_argument("--strata-mtp", default="0", help="plain Strata --mtp values, one config each, e.g. 0,2")
+ap.add_argument("--strata-flags", action="append", help="one plain Strata config per flag set (x each --strata-mtp), e.g. '--kv int8 --expert-vram 1.5'")
+ap.add_argument("--strata-exe", default="engine/strata", help="under --strata-cpp: engine/strata or glimmer/strata-glimmer")
 ap.add_argument("--port", type=int, default=8197)
 ap.add_argument("--out", default="bench.json")
 ap.add_argument("--mem", help="MemoryMax for every engine instead of 18G/26G (64GB-class models: 50G, user OK 2026-11-29)")
@@ -56,6 +62,19 @@ def configs():
         elif e == "strata":
             out.append(("rustingstrata", "rustingstrata", a.mem or "26G", [a.strata, "serve", "--model", M, "--gpu", "--ctx", str(a.ctx),
                         "--mtp", "0", "--addr", f"127.0.0.1:{PORT}"]))
+        elif e == "strata-cpp":
+            S = Path(a.strata_cpp)
+            for i, (mtp, f) in enumerate((m, f) for m in a.strata_mtp.split(",") for f in a.strata_flags or [""]):
+                cfg = Path(a.out).resolve().parent / f"strata-cpp-{i}.json"
+                cfg.write_text(json.dumps({"exe": str(S / a.strata_exe), "cwd": str(S / "src/terminal"), "model_name": "local-code",
+                    "log": str(cfg.with_suffix(".log")),
+                    "tokenizer": str(S / "packs" / a.strata_pack / "tokenizer"),
+                    "args": ([] if "--native" in f.split()  # a full arg list (Qwen4: from strata_control.qwen4_family.gguf_engine_args)
+                             else ["--model", M, "--ctx", str(a.ctx), "--parallel", "1", "--kv", "auto"] if "glimmer" in a.strata_exe  # its own planner's args
+                             else ["--native", M, "--max-context", str(a.ctx), "--prefill", "auto", "--mtp", mtp]) + f.split()}))
+                # the engine process is what holds the GPU: wait on its name, the server stops it on SIGTERM
+                out.append((f"strata mtp {mtp} {f}".strip(), Path(a.strata_exe).name, a.mem or "26G", [str(S / "venv/bin/python"), str(S / "src/terminal/serve/server.py"),
+                            "--engine", "strata", "--config", str(cfg), "--port", str(PORT), "--parallel", "1", "--offline"]))
         else:
             sys.exit(f"unknown engine {e}")
     return out
@@ -63,6 +82,14 @@ def configs():
 
 def gone(name):
     return subprocess.run(["pgrep", "-x", name], capture_output=True).returncode != 0
+
+
+def strata_loading():
+    """Plain Strata answers /v1/models while its engine still loads; its /health says "loaded"."""
+    try:
+        return json.loads(urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2).read()).get("loaded") is False
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def start(name, mem, argv, log):
@@ -76,9 +103,13 @@ def start(name, mem, argv, log):
             return None
         try:
             urlopen(f"http://127.0.0.1:{PORT}/v1/models", timeout=2).read()
-            return p
         except OSError:
             time.sleep(1)
+            continue
+        if strata_loading():
+            time.sleep(1)
+            continue
+        return p
     stop(p, name)
     sys.exit(f"{name} not ready after 10 min")
 

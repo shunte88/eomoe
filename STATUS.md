@@ -2991,3 +2991,14 @@ Research: docs/research/hf-top-models.md (news-digest follow-up).
 - Review (standards + spec, since v0.9.4): no bugs; see the entry above for what was left as is.
 - Gates: gates104 green (58 ok); clippy clean.
 - Re-bench (all 17 README models, 2 loads x 3 runs): Glimmer 460 -> **529** (the span: fewer weight streams per prefill), Qwen3-14B 959 -> **1060** / 10.3 (now ahead of llama.cpp's 1058 / 9.8 on both), Gemma 4 31B 388 -> 397, Bolt decode 32.9 -> 34.2, Ling 899 / 43.2 -> 905 / 44.7. Bonsai 794 / 27.2 -> 783 / 26.6: it keeps its 59 cache slots, and span 768 gives the same 785, so not this change; prefill now trails llama.cpp's 793 by 1%. The rest within noise. eomoe leads tuned llama.cpp on 31 of 34 numbers, ties 1 (Gemma 4 31B decode), trails 2 (Bonsai prefill by 1%, Qwen3.8-27B decode 7.0 vs 7.3). README updated.
+
+## Plain Strata in the bench (2026-12-29)
+
+`tools/bench.py --engines strata-cpp` runs plain Strata (Niko1221/Strata v0.2.45, MIT, engine 0.1.97 release tarballs, checked against its SHA256SUMS) through its own `serve/server.py --offline`. A `--strata-flags` set that holds `--native` is used as the whole engine command line, so the args can come from Strata's own planners. Same prompt and counting as the other engines (2 loads x 3 runs, ctx 8192, 5214-token prompt).
+
+- Qwen4-35B-A3B Q4_K_M: Strata **2410 / 80.0** (int8 KV; q4_0 KV 2326 / 80.3) vs eomoe 1094 / 53.3. Setup as its installer does it: shards joined with llama-gguf-split, `qwen4_split_gguf.py` trunk view, `iq_pack.py --compat-bf16` pack, the uniform 40x256 expert profile, engine `strata-q4-lite` (the general engine reads the expert shape wrong and stops), args from `qwen4_family.gguf_engine_args` plus `--expert-profile`. Without the profile the serve verify step stops at start. Its answer to a sanity prompt was correct, clean text. Its log shows 28 sm_120 speed switches on by default, a W8A8 prefill GEMM, NVFP4 prefill, the CPU taking part of the experts during prefill, and prompt-lookup drafts (`--spec 2`).
+- Qwen3.6-35B-A3B: Strata 387 / 36.1 (`--kv int8 --expert-vram 1.5`) or 374 / 37.7 (`--expert-vram 1.0 --chunk 2048`) vs eomoe 1542 / 72.6. Its dense part takes 4.1 GB, so almost no experts fit in VRAM.
+- Muse Glimmer 1.5: Strata 735 / 3.3 (`--prefill-chunk 1024`; its default 128 gives about 150; 1536 and up run out of VRAM) vs eomoe 529 / 11.7.
+- Qwen3.8-Flash-Next: Strata wants its own GSQ-RCO IQ2_XS build plus pack and profile; not run.
+
+Next targets: Qwen4 prefill and decode (Strata's code is MIT, so its kernels can be studied and borrowed with credit), then Glimmer prefill.

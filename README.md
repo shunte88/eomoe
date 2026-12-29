@@ -32,6 +32,16 @@ Experts live in RAM (models bigger than RAM read the rest from NVMe). The ones i
 
 \* Two llama.cpp settings: `-ngl 30 -ub 1024 -b 2048` gives the best prefill (1058, decode 9.7); `-ngl 30` gives the best decode (842 prefill, 9.8).
 
+Plain Strata (v0.2.45, engine 0.1.97, set up the way its own installer does, best of the settings tried) on the same box and prompt. It runs 3 of these models from our GGUF files:
+
+| Model | eomoe | Strata |
+|---|---|---|
+| Qwen4-35B-A3B (Strata's strata-q4-lite engine, its trunk view and pack of our GGUF) | 1094 / 53.3 | **2410 / 80.0** |
+| Qwen3.6-35B-A3B (`--kv int8`; 8 GB leaves Strata almost no VRAM for experts) | **1542 / 72.6** | 387 / 37.7 |
+| Muse Glimmer 1.5 (`--prefill-chunk 1024`, larger chunks run out of VRAM) | 529 / **11.7** | **735** / 3.3 |
+
+Strata leads clearly on Qwen4 and on Glimmer prefill. Those are the next targets. Qwen3.8-Flash-Next needs Strata's own GSQ-RCO build rather than the Unsloth file used here, so it is not compared yet.
+
 Models without an MTP head draft from the conversation itself (prompt lookup, as llama.cpp's n-gram drafts): when the last eight tokens appeared earlier, the tokens after them are verified in one step (seven at first, fewer after a miss). Code rewrites decode 2x faster (Coder-30B 45 → 90 tok/s, 95% of drafts kept), with the same output as plain decoding up to batched-numerics near-ties (gated: top-5 logprobs within 0.01); prose rarely drafts, so it runs at plain speed. Drafting runs while one reply is being written; with several at once each decodes plainly.
 
 The KV cache is q8_0 by default (`--kv-type`): half the VRAM of f16, within 1.2x of the f16 oracle floor on every gated model, and the freed VRAM goes to the expert cache (Coder-30B at 32K: 54 → 65 tok/s decode, same output). It also makes 64K context fit on Coder-30B, where f16 runs out of VRAM. `q4_0` is lossier and opt-in.
