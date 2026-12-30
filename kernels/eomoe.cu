@@ -140,6 +140,26 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+// mm_bf16 with one warp per row, 8 rows per block: for short rows (qwen4exp's hc ups, 8192 x
+// low), where a block per row leaves most threads idle. Needs 16-byte rows and k % 8 == 0.
+extern "C" __global__ void __launch_bounds__(256) mm_bf16_w(const uint8_t* w, unsigned long long row_bytes, int k,
+                                                            const float* x, float* y, int n_rows) {
+    const int r = blockIdx.x * 8 + threadIdx.x / 32, t = blockIdx.y, lane = threadIdx.x & 31;
+    if (r >= n_rows) return;
+    const uint4* row = (const uint4*)(w + (size_t)r * row_bytes);
+    const float4* xt = (const float4*)(x + (size_t)t * k);
+    float acc = 0.0f;
+    for (int i = lane; i < k / 8; i += 32) {
+        const uint4 q = row[i];
+        const float4 a = xt[2 * i], c = xt[2 * i + 1];
+        acc += __uint_as_float(q.x << 16) * a.x + __uint_as_float(q.x & 0xffff0000u) * a.y + __uint_as_float(q.y << 16) * a.z +
+               __uint_as_float(q.y & 0xffff0000u) * a.w + __uint_as_float(q.z << 16) * c.x + __uint_as_float(q.z & 0xffff0000u) * c.y +
+               __uint_as_float(q.w << 16) * c.z + __uint_as_float(q.w & 0xffff0000u) * c.w;
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[(size_t)t * n_rows + r] = acc;
+}
+
 // Quantized matvec: one warp per row, MM_ROWS rows per block; grid (ceil(n_rows/MM_ROWS), T),
 // block 32 * MM_ROWS. Each lane decodes 8 elements of every 256-element super-block.
 #define MM_ROWS 4

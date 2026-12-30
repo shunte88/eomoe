@@ -349,6 +349,7 @@ struct Kernels {
     mul_sigmoid: CudaFunction,
     sigmoid_dot_scale: CudaFunction,
     mm_bf16: CudaFunction,
+    mm_bf16_w: CudaFunction,
     gemm_bf16: CudaFunction,
     rmsnorm_hc: CudaFunction,
     hc_lo: CudaFunction,
@@ -855,6 +856,7 @@ impl GpuModel {
             mul_sigmoid: f("mul_sigmoid")?,
             sigmoid_dot_scale: f("sigmoid_dot_scale")?,
             mm_bf16: f("mm_bf16")?,
+            mm_bf16_w: f("mm_bf16_w")?,
             gemm_bf16: f("gemm_bf16")?,
             rmsnorm_hc: f("rmsnorm_hc")?,
             hc_lo: f("hc_lo")?,
@@ -1508,6 +1510,9 @@ impl GpuModel {
         }
         if m.ty == GgmlType::BF16 && ntok >= GEMM_MIN && m.k.is_multiple_of(16) {
             return launch!(self, self.k.gemm_bf16, (m.n_rows.div_ceil(64) as u32, ntok.div_ceil(64) as u32, 1), 256, [p, rb, k, x, y, n, ti]);
+        }
+        if m.ty == GgmlType::BF16 && m.k <= 1024 && m.k.is_multiple_of(8) && m.row_bytes.is_multiple_of(16) && m.p.is_multiple_of(16) {
+            return launch!(self, self.k.mm_bf16_w, (m.n_rows.div_ceil(8) as u32, ntok as u32, 1), 256, [p, rb, k, x, y, n]);
         }
         if m.ty == GgmlType::BF16 {
             // Few rows (the hc injects: 4 x 10240): wide blocks, so a row is one or two loads per thread.
