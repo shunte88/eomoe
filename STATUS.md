@@ -3015,4 +3015,6 @@ Next targets: Qwen4 prefill and decode (Strata's code is MIT, so its kernels can
 - Decode profile (200 tokens after a 200-token prompt): 17 ms a token, 12 ms of it in kernels. The bf16 hc up matrices (8192 rows, short k) took 41 us each, 1.7 ms a token: `mm_bf16` gave each row a 256-thread block, and most threads had nothing to load.
 - New `mm_bf16_w`: one warp per row, 8 rows a block, for bf16 rows of k 1024 or less. 41 -> 10.7 us a call. Qwen4 decode in the profile harness: about 60 -> 65 tok/s.
 - Tried and dropped: a hybrid admit share of 1/10 (or 1/2) instead of 1/5 for the expert misses. Within noise (60 vs 54 to 62).
-- Gates: gates107 58 of 58.
+- Hybrid decode now reads h back with the router logits (async, pinned) instead of after the host has routed, and a shared expert on a router fed by h runs after that readback, so the GPU works while the host routes (same sums). The routing gaps drop by about 1.3 ms a token; decode 59 -> 61 tok/s (400 tokens, two A/B pairs, every pair up 2 to 2.5).
+- What is left of the idle time is mostly misses: 91% of expert reads hit the cache (2043 slots), the ~29 misses a token are split between PCIe uploads (126 us each, on the compute stream) and the CPU (about 27 GB/s at best, 85 to 100 us for a lone expert). Moving every miss to the CPU with the uploads behind it on the copy stream made the CPU the wait (no gain); smaller rayon tasks helped only the one-expert case (102 -> 86 us).
+- Gates: gates107 58 of 58 (bf16 kernel), gates108 58 of 58 (readback order). Clippy clean.

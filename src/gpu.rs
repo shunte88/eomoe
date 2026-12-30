@@ -618,6 +618,8 @@ pub struct GpuModel {
     /// Page-locked router logits, two ubatch halves: one is routed on the CPU while the GPU
     /// runs the next ubatch and copies its logits into the other (`rl_ready`).
     rl_host: std::cell::RefCell<PinnedHostSlice<f32>>,
+    /// Hybrid decode's h, read back with the router logits.
+    h_host: std::cell::RefCell<PinnedHostSlice<f32>>,
     rl_ready: [CudaEvent; 2],
     /// The last `meta_host` upload is done: the host may rewrite it (dense FFNs have no router
     /// readback to order the next layer's write after it).
@@ -1260,6 +1262,7 @@ impl GpuModel {
         let x8_len = if gemm8.get() || had_len > 0 { b * (kk * e).max(ff_tok).max(had_k.get()) } else { 0 };
         let x8 = if x8_len > 0 { alloc(x8_len * 18 / 8)? } else { 0 };
         let rl_host = unsafe { ctx.alloc_pinned_with_flags::<f32>(2 * (b + 1) * hp.n_expert, 0) }.map_err(err)?;
+        let h_host = unsafe { ctx.alloc_pinned_with_flags::<f32>(CACHE_MAX_BATCH * e, 0) }.map_err(err)?;
         let cpu_out = unsafe { ctx.alloc_pinned_with_flags::<f32>(CPU_PREFILL_MAX * e, 0) }.map_err(err)?;
         let meta_host = unsafe { ctx.alloc_pinned_with_flags::<u8>(meta_bytes(span, b, kk, hp.n_expert, half), 0) }.map_err(err)?;
         // The expert banks get what is left: the requested MiB, capped by free VRAM.
@@ -1321,6 +1324,7 @@ impl GpuModel {
             rl_ready: [ev()?, ev()?],
             meta_ready: ev()?,
             rl_host: rl_host.into(),
+            h_host: h_host.into(),
             stream,
             k,
             layers,
@@ -2153,6 +2157,8 @@ impl GpuModel {
                 sels.push(r);
             };
             let mut pending = None;
+            // Hybrid decode reads h back with the logits; ehad transforms h after routing.
+            let early_h = l.router.is_some() && n_expert > 1 && self.hybrid && t <= self.cache_max && l.ehad.is_none();
             for (ui, (&(c0, tc), ps)) in chunks.iter().zip(&pieces).enumerate() {
                 let (x, h, o) = (at(s.x, c0, xw), at(s.h, c0, e), s.o);
                 let tn = tc as u32;
@@ -2341,8 +2347,9 @@ impl GpuModel {
                     self.mm(down, act, ml, tc);
                     let wn = g.post_mlp;
                     launch!(self, self.k.rmsnorm, (tn, 1, 1), 256, [ml, ml, wn, ei, eps]);
-                } else if let Some((gu, down)) = &l.ffn {
-                    // Dense FFN or shared expert, straight into the residual.
+                }
+                // Dense FFN or shared expert, straight into the residual.
+                let shared = |gu: &Mat, down: &Mat| {
                     let (sgu, act, ffi, ti) = (s.gu, s.act, (gu.n_rows / 2) as i32, tc as i32);
                     self.mm(gu, h, sgu, tc);
                     if let crate::qwen3moe::Glu::Clamp(lim) = self.w.glu(li, true) {
@@ -2357,6 +2364,19 @@ impl GpuModel {
                     }
                     let dst = if l.hc.is_some() { at(s.mo, c0, e) } else { x };
                     launch!(self, self.k.add_inplace, ((tc * e).div_ceil(256) as u32, 1, 1), 256, [dst, o, n]);
+                };
+                // Decode: also predict layer li+1's experts, its router on this post-attention x
+                // (top-8 recall ~84%). Read back with the router logits; prefetched below.
+                let next = self.layers.get(li + 1).and_then(|n| n.router.as_ref().map(|r| (n, r)));
+                // ponytail: not for hyper-connections (the next mix, not one norm, makes its input).
+                // Nor as NVMe readahead of an unpinned next layer (MADV_WILLNEED): bimodal at a 20G
+                // fence (+12% / -14%), mispredicted reads evict useful page cache.
+                let predict = t == 1 && next.is_some() && l.hc.is_none();
+                // A router on h (not x) does not wait for the shared expert: it runs after the
+                // logits' readback, while the host routes (same sums).
+                let late = l.router.is_some() && n_expert > 1 && l.router_norm == 0 && !predict;
+                if let (None, Some((gu, down)), false) = (&l.gemma, &l.ffn, late) {
+                    shared(gu, down);
                 }
                 let Some(router) = &l.router else { continue };
                 if n_expert == 1 {
@@ -2370,13 +2390,6 @@ impl GpuModel {
                     self.mm(router, h, s.rl, tc);
                 }
                 self.bias(l.bias[4], s.rl, n_expert, tc);
-                // Decode: also predict layer li+1's experts, its router on this post-attention x
-                // (top-8 recall ~84%). Read back with the router logits; prefetched below.
-                let next = self.layers.get(li + 1).and_then(|n| n.router.as_ref().map(|r| (n, r)));
-                // ponytail: not for hyper-connections (the next mix, not one norm, makes its input).
-                // Nor as NVMe readahead of an unpinned next layer (MADV_WILLNEED): bimodal at a 20G
-                // fence (+12% / -14%), mispredicted reads evict useful page cache.
-                let predict = t == 1 && next.is_some() && l.hc.is_none();
                 if let (true, Some((nl, nr))) = (predict, next) {
                     let wn = if nl.router_norm != 0 { nl.router_norm } else { nl.ffn_norm };
                     let (o, rl2) = (s.o, s.rl + (n_expert * F) as u64);
@@ -2388,7 +2401,14 @@ impl GpuModel {
                 let hb = ui % 2;
                 let nr = (tc + predict as usize) * n_expert;
                 unsafe { result::memcpy_dtoh_async(&mut self.rl_host.borrow_mut().as_mut_slice().expect("pinned")[hb * hn..][..nr], s.rl, self.stream.cu_stream()) }.expect("dtoh async");
+                if early_h {
+                    // The CPU experts' input, with the logits (not after routing).
+                    unsafe { result::memcpy_dtoh_async(&mut self.h_host.borrow_mut().as_mut_slice().expect("pinned")[c0 * e..][..tc * e], h, self.stream.cu_stream()) }.expect("dtoh async");
+                }
                 self.rl_ready[hb].record(&self.stream).expect("record");
+                if let (None, Some((gu, down)), true) = (&l.gemma, &l.ffn, late) {
+                    shared(gu, down);
+                }
                 if let Some(p) = pending.replace((hb, tc, predict)) {
                     route(p);
                 }
@@ -2407,7 +2427,7 @@ impl GpuModel {
             let cache_max = if n_expert == 1 { DENSE_CACHE_MAX_BATCH } else { self.cache_max };
             let cpu_prefill = n_expert > 1 && self.hybrid && t > cache_max && t <= CPU_PREFILL_MAX;
             if l.router.is_some() && self.hybrid && (t <= cache_max || cpu_prefill) {
-                hrows = self.dtoh(s.h, t * e); // the CPU experts' input
+                hrows = if early_h { self.h_host.borrow().as_slice().expect("pinned")[..t * e].to_vec() } else { self.dtoh(s.h, t * e) }; // the CPU experts' input
             }
 
             if l.router.is_none() {
