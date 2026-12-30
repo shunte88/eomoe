@@ -2068,12 +2068,12 @@ impl GpuModel {
         let at = |p: Ptr, c0: usize, width: usize| p + (c0 * width * F) as u64;
 
         let mut xe = vec![0f32; t * e];
-        for (row, &tok) in xe.chunks_exact_mut(e).zip(&tokens) {
+        xe.par_chunks_exact_mut(e).zip(&tokens[..]).for_each(|(row, &tok)| {
             dequant_row(self.w.tok_embd.ty, self.w.g.row(&self.w.tok_embd, tok as usize), row);
             if let Some(h) = self.w.had.as_ref().and_then(|h| h.inv_embd.as_ref()) {
                 h.inv(row);
             }
-        }
+        });
         if hp.gemma.is_some() {
             let sc = (e as f32).sqrt();
             xe.iter_mut().for_each(|v| *v *= sc);
@@ -2096,9 +2096,13 @@ impl GpuModel {
             launch!(self, self.k.rmsnorm_strided, (t as u32, 1, 1), 256, [gh, gh, hn, ei, e2, eps]);
             self.mm(&m.eh, s.gu, s.x, t);
         } else if self.out_hc.is_some() {
-            // qwen4exp: HC streams per token, each starting as the embedding.
-            let xs: Vec<f32> = xe.chunks_exact(e).flat_map(|r| r.repeat(HC)).collect();
-            self.htod(s.x, &xs);
+            // qwen4exp: HC streams per token, each starting as the embedding (copied on the GPU
+            // from s.h, free until the first mix).
+            self.htod(s.h, &xe);
+            for j in 0..HC {
+                let (d, dw, src) = (s.x + (j * e * F) as u64, (HC * e) as i32, s.h);
+                launch!(self, self.k.copy_cols, (t as u32, 1, 1), 256, [d, dw, src, ei]);
+            }
         } else {
             self.htod(s.x, &xe);
         }
