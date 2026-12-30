@@ -551,6 +551,8 @@ pub struct GpuModel {
     /// first position, every row's normed h.
     verifying: bool,
     stash: Ptr,
+    /// The engram's normed rows under verify, for `accept` to roll its conv history forward.
+    ple_stash: Ptr,
     spec_p: usize,
     spec_h: Vec<f32>,
     out_norm: Ptr,
@@ -1163,6 +1165,7 @@ impl GpuModel {
             Some(q) if n_delta > 0 => alloc(n_delta * SPEC_ROWS * dn_width(q) * F)?,
             _ => 0,
         };
+        let ple_stash = if ple.is_some() { alloc(SPEC_ROWS * HC * e * F)? } else { 0 };
         let n_pool = (0..is_delta.len()).filter(|&i| kind(i) == (false, false)).count();
         let kv = alloc(n_pool * kv_arrays(hp) * n_ctx * kvt.row_bytes(kv_row))?;
         let pt = alloc(MAX_SEQ * (n_ctx / KV_PAGE) * 4)?;
@@ -1323,6 +1326,7 @@ impl GpuModel {
             h_rows: vec![],
             verifying: false,
             stash,
+            ple_stash,
             spec_p: 0,
             spec_h: vec![],
             out_norm,
@@ -1951,7 +1955,13 @@ impl GpuModel {
             let st = self.rs[sq] + (self.rs_bytes() - self.rs_ple) as u64;
             let (xr, gr, nr, ni) = (x + (r0 * ch * F) as u64, gt + (r0 * ch * F) as u64, nrm + (r0 * ch * F) as u64, n as i32);
             launch!(self, self.k.ple_conv, (ch.div_ceil(256) as u32, n as u32, 1), 256, [xr, gr, nr, st, conv, chi, kern, dil]);
-            launch!(self, self.k.ple_conv_state, (ch.div_ceil(256) as u32, 1, 1), 256, [st, nr, chi, ni, hist]);
+            if self.verifying {
+                // Verify: history unchanged; `accept` rolls it over the accepted rows.
+                assert!(n <= SPEC_ROWS, "verify: at most {SPEC_ROWS} rows");
+                unsafe { result::memcpy_dtod_async(self.ple_stash, nr, n * ch * F, self.stream.cu_stream()) }.expect("dtod");
+            } else {
+                launch!(self, self.k.ple_conv_state, (ch.div_ceil(256) as u32, 1, 1), 256, [st, nr, chi, ni, hist]);
+            }
         }
     }
 
@@ -3051,8 +3061,7 @@ impl Engine for GpuModel {
     }
 
     fn verifies(&self) -> bool {
-        // ponytail: the engram's conv history isn't stashed and replayed by `accept`.
-        self.ple.is_none()
+        true
     }
 
     fn verify(&mut self, toks: &[u32]) -> Vec<f32> {
@@ -3075,8 +3084,14 @@ impl Engine for GpuModel {
                 self.delta_scan(&l.attn, di, sq, self.stash + (di * SPEC_ROWS * wd * F) as u64, 0, n, self.s.attn, true);
             }
         }
+        if let Some(pl) = &self.ple {
+            let st = self.rs[sq] + (self.rs_bytes() - self.rs_ple) as u64;
+            let (ps, chi, ni, hist) = (self.ple_stash, (HC * e) as i32, n as i32, ((pl.kern - 1) * pl.dil) as i32);
+            launch!(self, self.k.ple_conv_state, ((HC * e).div_ceil(256) as u32, 1, 1), 256, [st, ps, chi, ni, hist]);
+        }
         let q = &mut self.seqs[sq];
         q.n_past = p + n;
+        q.toks.truncate(p + n);
         q.mtp_past = q.mtp_past.min(p + n - 1);
         if self.mtp.is_some() {
             q.pend_h = Some(self.spec_h[(n - 1) * e..n * e].to_vec());

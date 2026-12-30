@@ -103,6 +103,16 @@ fn gpu_long_decode_matches_oracle() {
     common::greedy_floor_gate(&mut common::Decode(m), "greedy_qwen4_long.json", common::QWEN4_LONG_TIE, common::QWEN4_LONG_FLOOR_MEAN);
 }
 
+/// Lookup speculation: verify [a, b, wrong...] then accept 2 must match plain decode, the engram's
+/// conv history included (stashed by verify, replayed by accept).
+#[test]
+#[ignore = "needs the Qwen4-35B-A3B model files and a GPU"]
+fn gpu_accept_matches_plain_decode() {
+    // No expert slots: every run takes the same CPU expert path.
+    let mut m = GpuModel::with_cache(Gguf::open(path()).unwrap(), 4096, 0).unwrap();
+    common::accept_matches_plain(&mut m, "greedy_qwen4.json", 6, 0.01);
+}
+
 /// (e) GPU vs the f32 CPU reference, prefill and decode, top-20 |dlogprob| per position. Tighter
 /// than (d): plain-f16 Q in the prefill attention cost 0.12 here (1e-4 fixed) but moved (d)'s mean
 /// only 0.50 -> 0.54. Short cases only: past ~100 tokens a near-tied expert route flips with

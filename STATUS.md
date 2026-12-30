@@ -3002,3 +3002,10 @@ Research: docs/research/hf-top-models.md (news-digest follow-up).
 - Qwen3.8-Flash-Next: Strata wants its own GSQ-RCO IQ2_XS build plus pack and profile; not run.
 
 Next targets: Qwen4 prefill and decode (Strata's code is MIT, so its kernels can be studied and borrowed with credit), then Glimmer prefill.
+
+## Qwen4 vs Strata: lookup speculation and the int8 Q8_0 trial (2026-12-30)
+
+- Strata's Qwen4 decode lead is raw speed, not drafts: with `--suffix-draft 0` its log reads "drafts accepted 0 of 0" and it still runs 2395 / 79.8. (`--spec` must be 2 or more on a native pack, so it cannot go to 0.)
+- Prompt-lookup speculation now runs on Qwen4. Before, `verifies()` was off for it because the engram's conv history moved forward on every verified row. Now verify copies the engram's normed rows to `ple_stash` and leaves the history alone; `accept` rolls the history over the accepted rows only and trims the token list the engram reads. New gate `gpu_accept_matches_plain_decode` (phase22): red before the change (3.94), 0.0006 after. Its cases at 251 and 312 tokens are skipped by the helper, and they should be: a plain 2-token batch already differs from one-at-a-time decode by 0.3 to 0.9 there (near-tied routes), with no verify involved. Bench prompt decode 53 -> about 55 (prose rarely drafts).
+- Tried and not committed: the dense Q8_0 GEMMs on int8 tensor cores with x at two levels (`gemm8_q8_0`). Qwen4 prefill 1094 -> 1350, and Qwen4's oracle gates passed (long 0.2530, was 0.2564). But Flint long (0.1549 vs floor 0.1477) and Qwen3.6 rewind (0.0024 vs 0.002) failed on other models, so it was limited to Qwen4. There the LoRA differential failed: residual 0.108 vs the 0.0944 bound (0.65x the shift; 0.087 without int8). It moved between 0.098 and 0.122 under every int8 variant, including leaving the attention projections on f16. A one-level version (x rounded like llama.cpp's q8_1) was worse on every gate (Qwen4 long 0.297). Waiting on whether the LoRA bound may move.
+- Gates: gates106 57 of 58 with the int8 trial in (only the LoRA differential failed); after taking it out, phase22 10/10 and phase25 2/2 (residual 0.0870). Clippy clean.
