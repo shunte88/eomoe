@@ -2525,6 +2525,23 @@ extern "C" __global__ void __launch_bounds__(256) gemm8_q4_k(const uint8_t* w, u
     }
 GEMM8_Q4K_L1(gemm8_q4_k_l1, true)
 GEMM8_Q4K_L1(gemm8_q4_k_l1_g, false)
+// Opt-in (gpu.rs int8_experts): the Q4_K experts on int8 tensor cores with x at one level, as
+// llama.cpp's MMQ and Strata's fused prompt kernels take it. G8_SMEM_L1M(GB_TI, 2, 12) bytes; x from quant_x8 qb 1.
+extern "C" __global__ void __launch_bounds__(128) gemm8_q4_k_l1_ids(const unsigned long long* wp, unsigned long long off,
+                                                                   unsigned long long row_bytes, int k, const uint32_t* x8,
+                                                                   float* y, int n_rows, int T) {
+    extern __shared__ __align__(16) uint8_t g8sm[];
+    const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_TI, n = min(GB_TI, T - t0);
+    float acc[2][GB_TI / 8][4] = {};
+    for (int s = 0; s < n;) {
+        int e = s + 1;
+        while (e < n && wp[t0 + e] == wp[t0 + s]) e++;
+        gemm_tile_i8<q8blk_q4_k, q8dec_q4_k, GB_TI, 1, 2, true, true, 12, woff_q4_k, false, true>(
+            (const uint8_t*)(wp[t0 + s] + off), row_bytes, k, x8, (const float*)(x8 + (size_t)T * k / 2), n_rows, T, r0, t0, s, e, acc, g8sm);
+        s = e;
+    }
+    gemm_store<GB_TI, 1>(y, n_rows, n_rows, r0, t0, T, acc);
+}
 
 // Q6_K at one level (the dense FFN), 256 tokens per tile, block 512 (~62 KB, gpu.rs G8_SMEM_Q6K_L1_T256): x from quant_x8 qb 1.
 extern "C" __global__ void __launch_bounds__(512) gemm8_q6_k_l1_t256(const uint8_t* w, unsigned long long row_bytes, int k,

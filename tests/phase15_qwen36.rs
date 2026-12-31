@@ -103,6 +103,16 @@ fn gpu_matches_oracle() {
     common::greedy_floor_gate(&mut m, "greedy_qwen36.json", common::QWEN36_TIE, common::QWEN36_FLOOR_MEAN);
 }
 
+/// Opt-in EOMOE_INT8_EXPERTS (Q4_K experts on int8 tensor cores): 0/109 flips, mean 0.1534,
+/// 6% over the exact floor, so its own 1.1x floor.
+#[test]
+#[ignore = "needs the Qwen3.6-35B-A3B model file and a CUDA GPU"]
+fn gpu_int8_experts_match_oracle() {
+    let mut m = GpuModel::new(Gguf::open(qwen36_path()).unwrap(), 4096).unwrap();
+    m.set_int8_experts(true);
+    common::greedy_floor_gate(&mut m, "greedy_qwen36.json", common::QWEN36_TIE, common::QWEN36_FLOOR_MEAN * 1.1);
+}
+
 /// (d) CUDA engine token by token through a small expert cache (recurrent state carried per token).
 #[test]
 #[ignore = "needs the Qwen3.6-35B-A3B model file and a CUDA GPU"]

@@ -66,6 +66,8 @@ const G8_SMEM_Q6K: usize = g8_smem_rw(GEMM_T, 1, 22, true);
 const G8_SMEM_Q6K_L1_T256: usize = 8 * ((128 + 256) * 12 + 256 + 22 * 128 + 2 * 128);
 /// gemm8_q4_k_t64's: G8_SMEM_M(GB_TI, 2, 12).
 const G8_SMEM_Q4K_T64: usize = 8 * ((128 + 2 * GEMM_TI) * 20 + 2 * GEMM_TI + 12 * 128 + 4 * 128 + GEMM_TI);
+/// gemm8_q4_k_l1_ids's: G8_SMEM_L1M(GB_TI, 2, 12).
+const G8_SMEM_Q4K_L1_IDS: usize = 8 * ((128 + GEMM_TI) * 20 + 4 * GEMM_TI + 12 * 128 + 4 * 128);
 
 /// Whether the device's opt-in shared memory per block is under the biggest kernels'
 /// (attention_dec512, gemm8_q4_k, gemm8_q2_0): sm_75 has 64 KB, sm_80+ 99 KB or more.
@@ -299,6 +301,7 @@ struct Kernels {
     gemm8_q4_k_l1_t256_g: CudaFunction,
     gemm8_q4_k: CudaFunction,
     gemm8_q4_k_t64: CudaFunction,
+    gemm8_q4_k_l1_ids: CudaFunction,
     gemm8_q2_0_t64: CudaFunction,
     /// The device's per-block shared memory is under the biggest kernels' (sm_75: 64 KB, `small_smem`).
     small_smem: bool,
@@ -614,6 +617,9 @@ pub struct GpuModel {
     /// resident. Off: misses are uploaded and run on the GPU, batch-invariant. Default: on when
     /// the CPU has AVX2 + FMA (`cpu_moe::has_simd`).
     hybrid: bool,
+    /// Opt-in (EOMOE_INT8_EXPERTS=1): Q4_K expert GEMMs take x as int8 at one level. Faster
+    /// prefill, not the same sums; its own gate floors.
+    int8_experts: bool,
     /// Largest MoE ubatch that goes through the expert cache (CACHE_MAX_BATCH, fewer when a
     /// group's slots can't hold that many tokens' experts); larger ones stream.
     cache_max: usize,
@@ -825,6 +831,7 @@ impl GpuModel {
             qsa_select: f("qsa_select")?,
             att: [AttK::load(&f, "", small_smem)?, AttK::load(&f, "_q8", small_smem)?, AttK::load(&f, "_q4", small_smem)?],
             gemm8_q4_k_t64: f("gemm8_q4_k_t64")?,
+            gemm8_q4_k_l1_ids: f("gemm8_q4_k_l1_ids")?,
             gemm8_q2_0_t64: f("gemm8_q2_0_t64")?,
             small_smem,
             attn_merge: f("attn_merge")?,
@@ -875,7 +882,7 @@ impl GpuModel {
         for (f, nt, ty, l1) in [(&k.gemm8_q2_0_t64, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_q2_0_l1, GEMM_T, GgmlType::Q2_0, true), (&k.gemm8_q2_0_ids, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_mxfp4, GEMM_T, GgmlType::MXFP4, false), (&k.gemm8_mxfp4_ids, GEMM_TI, GgmlType::MXFP4, false)] {
             f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, g8_smem(nt, g8_kb(ty), l1) as i32).map_err(|e| format!("gemm8 shared memory: {e}"))?;
         }
-        let mut sized = vec![(&k.gemm8_q4_k_l1, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_l1_g, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_t64, G8_SMEM_Q4K_T64), (&k.gemm8_iq2_s, g8_smem_rw(GEMM_T, 1, 9, true)), (&k.gemm8_q8_0, g8_smem_rw(GEMM_T, 1, 9, false)), (&k.gemm8_q6_k, G8_SMEM_Q6K)];
+        let mut sized = vec![(&k.gemm8_q4_k_l1, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_l1_g, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_t64, G8_SMEM_Q4K_T64), (&k.gemm8_q4_k_l1_ids, G8_SMEM_Q4K_L1_IDS), (&k.gemm8_iq2_s, g8_smem_rw(GEMM_T, 1, 9, true)), (&k.gemm8_q8_0, g8_smem_rw(GEMM_T, 1, 9, false)), (&k.gemm8_q6_k, G8_SMEM_Q6K)];
         if !small_smem {
             sized.extend([(&k.gemm8_q2_0, g8_smem(GEMM_T, 2, false)), (&k.gemm8_q4_k, G8_SMEM_Q4K), (&k.gemm8_q4_k_l1_t256, G8_SMEM_Q4K_L1_T256), (&k.gemm8_q4_k_l1_t256_g, G8_SMEM_Q4K_L1_T256), (&k.gemm8_q6_k_l1_t256, G8_SMEM_Q6K_L1_T256)]);
         }
@@ -1367,6 +1374,7 @@ impl GpuModel {
             host,
             meta_host,
             hybrid: crate::cpu_moe::has_simd(),
+            int8_experts: std::env::var("EOMOE_INT8_EXPERTS").is_ok_and(|v| v == "1"),
             cache_max,
             cpu_out: cpu_out.into(),
             s,
@@ -1646,6 +1654,11 @@ impl GpuModel {
         if let Some(p) = one.filter(|_| !no_dense_kernel && (per_expert >= GEMM_MIN || (2..=4).contains(&per_expert) && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K))) {
             return self.mm_l1(&Mat { p: p + off, ty, row_bytes, k, n_rows, had: None }, x, y, ntok, true, n_rows);
         }
+        if self.int8_experts && ty == GgmlType::Q4_K && per_expert >= GEMM_MIN && ntok * k <= self.x8_len {
+            let x = self.quant_x8(x, k, ntok, 1);
+            let (rb, k, n, ti) = (row_bytes as u64, k as i32, n_rows as i32, ntok as i32);
+            return launch!(self, self.k.gemm8_q4_k_l1_ids, (n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_TI) as u32, 1), 128, G8_SMEM_Q4K_L1_IDS, [wp, off, rb, k, x, y, n, ti]);
+        }
         let (f, gx, gy) = match (ty, per_expert) {
             (GgmlType::Q4_K, ..4) => (&self.k.mm_q4_k_ids, n_rows.div_ceil(4), ntok),
             (GgmlType::Q6_K, ..4) => (&self.k.mm_q6_k_ids, n_rows.div_ceil(4), ntok),
@@ -1805,6 +1818,11 @@ impl GpuModel {
     /// tokens do not depend on what else is batched with it.
     pub fn set_hybrid(&mut self, on: bool) {
         self.hybrid = on;
+    }
+
+    /// See `int8_experts`.
+    pub fn set_int8_experts(&mut self, on: bool) {
+        self.int8_experts = on;
     }
 
     /// Run `experts` of layer `li` on the CPU for their rows of `h` (the span's FFN input, read

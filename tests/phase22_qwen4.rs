@@ -96,6 +96,19 @@ fn gpu_long_matches_oracle() {
     common::greedy_floor_gate(&mut m, "greedy_qwen4_long.json", common::QWEN4_LONG_TIE, common::QWEN4_LONG_FLOOR_MEAN);
 }
 
+/// Opt-in EOMOE_INT8_EXPERTS: Q4_K experts on int8 tensor cores (activations rounded to Q8_1,
+/// the llama.cpp mmq rounding). Its own floors: 0/109 and 0/32 flips, mean 0.5176 (short, under
+/// the exact path's 0.5682) and 0.2645 (long, 1% over the exact floor), so the long gate gets
+/// 1.05x; the dense attention mutation (0.2921) still fails it.
+#[test]
+#[ignore = "needs the Qwen4-35B-A3B model files and a GPU"]
+fn gpu_int8_experts_match_oracle() {
+    let mut m = GpuModel::new(Gguf::open(path()).unwrap(), 4096).unwrap();
+    m.set_int8_experts(true);
+    common::greedy_floor_gate(&mut m, "greedy_qwen4.json", common::QWEN4_TIE, common::QWEN4_FLOOR_MEAN * 1.3);
+    common::greedy_floor_gate(&mut m, "greedy_qwen4_long.json", common::QWEN4_LONG_TIE, common::QWEN4_LONG_FLOOR_MEAN * 1.05);
+}
+
 #[test]
 #[ignore = "needs the Qwen4-35B-A3B model files and a GPU"]
 fn gpu_long_decode_matches_oracle() {
