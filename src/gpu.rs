@@ -33,10 +33,18 @@ const MIN_CACHE_BATCH: usize = 4;
 /// ~20 ms: past 8 tokens prefill streams (Qwen3.8 29-token prompt 3.5 s on the CPU vs 46 tokens
 /// streamed 1.3 s). 8 still covers MTP verify.
 const DENSE_CACHE_MAX_BATCH: usize = 8;
-/// Staging slots for the misses of uncached (large) ubatches, used in waves; fewer when the
-/// experts are big (a dense 27B FFN is 173 MB), so the slots stay within STAGE_BYTES.
-const STAGE: usize = 32;
+/// Staging slots for the misses of uncached (large) ubatches; fewer when the experts are big (a
+/// dense 27B FFN is 173 MB), so the slots stay within STAGE_BYTES. They form a ring of blocks of
+/// WAVE, so a bulk span's next layer uploads during its attention (PCIe idle there): Qwen4
+/// prefill 1447 -> 1501 exact, 1511 -> 1672 int8 (int8 at 64 slots 1607, 128 1713, 256 1700). The ring stays within
+/// RING_BYTES beyond two blocks: it comes out of the expert cache, and gemma4's long decode gate
+/// moved 0.1981 -> 0.2046 with 504 MB of ring.
+const STAGE: usize = 128;
+/// Misses per wave. A wave's makeup sets the order of the expert sums (gemma4's long gate moved
+/// 0.1851 -> 0.2030 with waves of 128), so it stays 16 whatever the ring holds.
+const WAVE: usize = 16;
 const STAGE_BYTES: usize = 512 << 20;
+const RING_BYTES: usize = 256 << 20;
 /// Batches of at least this many tokens (per expert, for experts) use the tiled GEMM.
 const GEMM_MIN: usize = 16;
 /// Tokens per tensor-core GEMM tile (GB_T in kernels/eomoe.cu).
@@ -597,14 +605,15 @@ pub struct GpuModel {
     cur: usize,
     groups: Vec<Group>,
     group_of: Vec<usize>,
-    /// 2 * `half` slots of the largest expert, for uncached ubatches: two halves, so one wave's
-    /// misses upload on `copy` while the previous wave computes on `stream`.
+    /// `ring` blocks of `half` slots of the largest expert, for uncached ubatches: misses upload
+    /// on `copy` into the ring ahead of the waves computing on `stream`.
     stage: Ptr,
     half: usize,
+    stage_ring: usize,
     copy: Arc<CudaStream>,
-    /// Per stage half: uploads done (copy stream) / last reader done (main stream).
-    ready: [CudaEvent; 2],
-    free: [CudaEvent; 2],
+    /// Per ring block: uploads done (copy stream) / last reader done (main stream).
+    ready: Vec<CudaEvent>,
+    free: Vec<CudaEvent>,
     /// Decode prefetch of the next layer's predicted experts done (copy stream).
     pf_ready: CudaEvent,
     stage_bytes: usize,
@@ -1213,10 +1222,11 @@ impl GpuModel {
         let host_bytes: usize = w.layers.iter().map(|l| ebytes(l) * hp.n_expert).sum();
         let stage_bytes = layouts.iter().map(|l| l.3).max().unwrap_or(0);
         let host = pin_experts(&ctx, &w, host_bytes, pin_budget(host_bytes, host_ram_free()).min(pin_cap()));
-        // A wave is at most a layer's experts (one for a dense FFN).
-        let half = (STAGE / 2).min(STAGE_BYTES / (2 * stage_bytes.max(1))).min(hp.n_expert).max(1);
-        // A layer's misses fill half 1 only from their second wave on: never for a dense FFN.
-        let stage = alloc(if hp.n_expert > half { 2 } else { 1 } * half * stage_bytes)?;
+        // A wave is at most a layer's experts (one for a dense FFN); the ring at least two blocks
+        // unless one holds a layer.
+        let half = WAVE.min(STAGE_BYTES / (2 * stage_bytes.max(1))).min(hp.n_expert).max(1);
+        let stage_ring = (STAGE / half).min(RING_BYTES / (half * stage_bytes.max(1))).max(2).min(hp.n_expert.div_ceil(half));
+        let stage = alloc(stage_ring * half * stage_bytes)?;
         let (b, span) = if hp.n_expert == 1 { (n_ctx.min(256), n_ctx.min(SPAN_DENSE)) } else { (n_ctx.min(512), n_ctx.min(SPAN)) };
         // Per token FFN widths: the routed experts' or the widest dense / shared FFN.
         let ff_tok = layers.iter().filter_map(|l| l.ffn.map(|f| f.0.n_rows / 2)).fold(kk * hp.n_ff_exp, usize::max);
@@ -1328,8 +1338,8 @@ impl GpuModel {
         let bias_off = w.layers.iter().find(|l| l.moe.is_some()).map_or(0, |l| w.expert(l, 0)[..3].iter().map(|b| b.len()).sum());
         Ok(Self {
             copy: ctx.new_stream().map_err(err)?,
-            ready: [ev()?, ev()?],
-            free: [ev()?, ev()?],
+            ready: (0..stage_ring).map(|_| ev()).collect::<Result<_, _>>()?,
+            free: (0..stage_ring).map(|_| ev()).collect::<Result<_, _>>()?,
             pf_ready: ev()?,
             rl_ready: [ev()?, ev()?],
             meta_ready: ev()?,
@@ -1370,6 +1380,7 @@ impl GpuModel {
             stage,
             stage_bytes,
             half,
+            stage_ring,
             stats: CacheStats::default(),
             host,
             meta_host,
@@ -2159,6 +2170,7 @@ impl GpuModel {
         let gated = hp.qwen35.is_some();
         let pt_row = |sq: usize| self.pt + (sq * (self.n_ctx / KV_PAGE) * 4) as u64;
         let n_main = self.w.layers.len();
+        let mut pre_up = (usize::MAX, 0); // (layer, its ring blocks already uploading)
         for (li, l) in self.layers.iter().enumerate().skip(if mtp.is_some() { n_main } else { 0 }).take(if mtp.is_some() { 1 } else { n_main }) {
             let (hd, nkv) = (l.hd, l.nkv);
             let kvd = nkv * hd;
@@ -2483,8 +2495,12 @@ impl GpuModel {
             // bypass it (as in the oracle): resident experts are read in place (wave 0), misses
             // are streamed through the staging halves in waves of `half`, alternating halves.
             let cached = t <= cache_max;
-            let half_n = self.half;
-            let mut half: Vec<Option<usize>> = vec![None]; // staging half each wave uses
+            // Bulk spans route nearly every expert (8+ rows each on average), so they stream every
+            // expert not resident: known before the router, so the next layer uploads early.
+            let bulk = !cached && !cpu_prefill && t * kk >= 8 * n_expert;
+            let (half_n, ring) = (self.half, self.stage_ring);
+            let mut blk: Vec<Option<(usize, usize)>> = vec![None]; // ring blocks (first, last) each wave reads
+            let mut list = vec![]; // the streamed experts in upload order, block by block
             let waves: Vec<Vec<usize>> = if cached {
                 let ids: Vec<u32> = sels[0].iter().flatten().map(|&(e, _)| e as u32).collect();
                 self.stream.wait(&self.pf_ready).expect("wait"); // the prefetch's slots are written
@@ -2539,13 +2555,24 @@ impl GpuModel {
                 for &ex in &res {
                     ptr[ex] = bank + (self.groups[gi].cache.slot(li, ex).unwrap() * sb) as u64;
                 }
+                list = if bulk { self.bulk_miss(li, n_expert) } else { miss.clone() };
+                let mut pos = vec![0; n_expert];
+                for (p, &ex) in list.iter().enumerate() {
+                    pos[ex] = p;
+                    ptr[ex] = self.stage + (((p / half_n) % ring * half_n + p % half_n) * self.stage_bytes) as u64;
+                }
                 let mut waves = vec![res];
-                for (k, wave) in miss.chunks(half_n).enumerate() {
-                    for (j, &ex) in wave.iter().enumerate() {
-                        ptr[ex] = self.stage + (((k % 2) * half_n + j) * self.stage_bytes) as u64;
+                for wave in miss.chunks(half_n) {
+                    // Both lists are in expert order, so waves read blocks in order. A wave spans
+                    // more than the ring only past `ring - 1` blocks of unrouted experts: split.
+                    let mut w0 = 0;
+                    for j in 1..=wave.len() {
+                        if j == wave.len() || pos[wave[j]] / half_n - pos[wave[w0]] / half_n >= ring {
+                            blk.push(Some((pos[wave[w0]] / half_n, pos[wave[j - 1]] / half_n)));
+                            waves.push(wave[w0..j].to_vec());
+                            w0 = j;
+                        }
                     }
-                    half.push(Some(k % 2));
-                    waves.push(wave.to_vec());
                 }
                 waves
             };
@@ -2603,21 +2630,29 @@ impl GpuModel {
             if l.gemma.is_some() {
                 unsafe { result::memset_d8_async(s.mo, 0, t * e * F, self.stream.cu_stream()) }.expect("memset");
             }
-            // Copy stream: wave k's misses into its half once the half's last reader is done.
-            let upload = |k: usize| {
-                if let Some(Some(hf)) = half.get(k) {
-                    self.copy.wait(&self.free[*hf]).expect("wait");
-                    for (j, &ex) in waves[k].iter().enumerate() {
-                        self.upload_expert(li, ex, self.stage + ((hf * half_n + j) * self.stage_bytes) as u64, &self.copy);
-                    }
-                    self.ready[*hf].record(&self.copy).expect("record");
+            // Copy stream: block b of the list into ring block b % ring once its last reader is done.
+            let nblk = list.len().div_ceil(half_n);
+            let (mut up, mut freed) = (if pre_up.0 == li { pre_up.1 } else { 0 }, 0);
+            // Free the blocks before `lo` (read for the last time) and upload while the ring has room.
+            let advance = |lo: usize, up: &mut usize, freed: &mut usize| {
+                while *freed < lo.min(*up) {
+                    self.free[*freed % ring].record(&self.stream).expect("record");
+                    *freed += 1;
+                }
+                while *up < nblk && *up < *freed + ring {
+                    self.upload_block(li, &list, *up);
+                    *up += 1;
                 }
             };
-            upload(1);
-            upload(2);
+            advance(0, &mut up, &mut freed);
             for (wi, _) in waves.iter().enumerate() {
-                if let Some(hf) = half[wi] {
-                    self.stream.wait(&self.ready[hf]).expect("wait");
+                if let Some((lo, hi)) = blk[wi] {
+                    while up <= hi {
+                        advance(lo, &mut up, &mut freed);
+                    }
+                    for b in lo..=hi {
+                        self.stream.wait(&self.ready[b % ring]).expect("wait");
+                    }
                 }
                 for &(_, r, o, per_ex, one, c0) in passes.iter().filter(|p| p.0 == wi) {
                     let (x, h) = (moe_out, s.h);
@@ -2688,10 +2723,22 @@ impl GpuModel {
                         launch!(self, self.k.moe_combine, (t as u32, 1, 1), 256, [x, dbuf, off, crow, cw, ei]);
                     }
                 }
-                if let Some(hf) = half[wi] {
-                    self.free[hf].record(&self.stream).expect("record");
-                    upload(wi + 2);
+                if let Some(&Some((lo, _))) = blk.get(wi + 1) {
+                    advance(lo, &mut up, &mut freed);
                 }
+            }
+            while freed < up {
+                self.free[freed % ring].record(&self.stream).expect("record");
+                freed += 1;
+            }
+            if bulk && mtp.is_none() && li + 1 < n_main && self.layers[li + 1].router.is_some() {
+                // The next layer's first blocks upload during its attention.
+                let next = self.bulk_miss(li + 1, n_expert);
+                let n = next.len().div_ceil(half_n).min(ring);
+                for b in 0..n {
+                    self.upload_block(li + 1, &next, b);
+                }
+                pre_up = (li + 1, n);
             }
             if !cpu_ex.is_empty() {
                 self.cpu_experts(li, &cpu_ex, &by_expert, &hrows);
@@ -2815,8 +2862,27 @@ impl GpuModel {
 /// `forward_span`): per pass, gidx | off | crow | cw (4 bytes each; off has t + 1 entries),
 /// padding to 8, then wp (8 bytes per row). Passes: at most one partial per wave plus
 /// t * kk / (b * kk) full ones.
+impl GpuModel {
+    /// A bulk span's streamed experts: every one of layer li's experts not resident, in id order.
+    fn bulk_miss(&self, li: usize, n_expert: usize) -> Vec<usize> {
+        let cache = &self.groups[self.group_of[li]].cache;
+        (0..n_expert).filter(|&ex| cache.slot(li, ex).is_none()).collect()
+    }
+
+    /// Block b of a streamed list into its ring block on the copy stream, after its last reader.
+    fn upload_block(&self, li: usize, list: &[usize], b: usize) {
+        let (h, r) = (self.half, b % self.stage_ring);
+        self.copy.wait(&self.free[r]).expect("wait");
+        for (j, &ex) in list[b * h..list.len().min((b + 1) * h)].iter().enumerate() {
+            self.upload_expert(li, ex, self.stage + ((r * h + j) * self.stage_bytes) as u64, &self.copy);
+        }
+        self.ready[r].record(&self.copy).expect("record");
+    }
+}
+
 fn meta_bytes(t: usize, b: usize, kk: usize, n_expert: usize, half: usize) -> usize {
-    let passes = 1 + n_expert.div_ceil(half) + t.div_ceil(b);
+    // Waves split past a gap of `half` unrouted experts at most double.
+    let passes = 1 + 2 * n_expert.div_ceil(half) + t.div_ceil(b);
     t * kk * 20 + passes * (4 * (t + 1) + 8)
 }
 
