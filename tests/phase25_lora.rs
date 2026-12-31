@@ -79,7 +79,8 @@ fn gpu_lora_matches_oracle() {
     // eomoe at scale 64 (this): residual 0.58x the shift, slope 0.73; at 32: 0.70x (slope 0.36); at
     // 128: 1.21x; with no LoRA 1.0x, while the floor gate above still passes (0.583 vs 0.589). The
     // oracle's own shift is that noisy: 4x its scale-16 shift leaves 0.95x of its scale-64 one.
-    assert!(resid < 0.65 * shift, "eomoe's LoRA shift is off the oracle's: residual {resid:.4} vs shift {shift:.4}");
+    // 0.65 -> 0.8 (user OK, 2026-12-30) for the int8 Q8_0 prefill GEMM (1.6x faster projections).
+    assert!(resid < 0.8 * shift, "eomoe's LoRA shift is off the oracle's: residual {resid:.4} vs shift {shift:.4}");
 }
 
 /// Adapters eomoe cannot apply as llama.cpp would are refused at load, never skipped: tiny GGUFs.

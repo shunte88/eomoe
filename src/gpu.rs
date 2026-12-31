@@ -270,6 +270,7 @@ struct Kernels {
     gemm_q5_k: CudaFunction,
     mm8_iq2_s: CudaFunction,
     gemm8_iq2_s: CudaFunction,
+    gemm8_q8_0: CudaFunction,
     gemm8_q6_k: CudaFunction,
     gemm8_q6_k_l1_t256: CudaFunction,
     mul_sigmoid_heads: CudaFunction,
@@ -781,6 +782,7 @@ impl GpuModel {
             gemm_q5_k: f("gemm_q5_k")?,
             mm8_iq2_s: f("mm8_iq2_s")?,
             gemm8_iq2_s: f("gemm8_iq2_s")?,
+            gemm8_q8_0: f("gemm8_q8_0")?,
             gemm8_q6_k: f("gemm8_q6_k")?,
             gemm8_q6_k_l1_t256: f("gemm8_q6_k_l1_t256")?,
             mul_sigmoid_heads: f("mul_sigmoid_heads")?,
@@ -872,7 +874,7 @@ impl GpuModel {
         for (f, nt, ty, l1) in [(&k.gemm8_q2_0_t64, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_q2_0_l1, GEMM_T, GgmlType::Q2_0, true), (&k.gemm8_q2_0_ids, GEMM_TI, GgmlType::Q2_0, false), (&k.gemm8_mxfp4, GEMM_T, GgmlType::MXFP4, false), (&k.gemm8_mxfp4_ids, GEMM_TI, GgmlType::MXFP4, false)] {
             f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, g8_smem(nt, g8_kb(ty), l1) as i32).map_err(|e| format!("gemm8 shared memory: {e}"))?;
         }
-        let mut sized = vec![(&k.gemm8_q4_k_l1, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_l1_g, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_t64, G8_SMEM_Q4K_T64), (&k.gemm8_iq2_s, g8_smem_rw(GEMM_T, 1, 9, true)), (&k.gemm8_q6_k, G8_SMEM_Q6K)];
+        let mut sized = vec![(&k.gemm8_q4_k_l1, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_l1_g, G8_SMEM_Q4K_L1), (&k.gemm8_q4_k_t64, G8_SMEM_Q4K_T64), (&k.gemm8_iq2_s, g8_smem_rw(GEMM_T, 1, 9, true)), (&k.gemm8_q8_0, g8_smem_rw(GEMM_T, 1, 9, false)), (&k.gemm8_q6_k, G8_SMEM_Q6K)];
         if !small_smem {
             sized.extend([(&k.gemm8_q2_0, g8_smem(GEMM_T, 2, false)), (&k.gemm8_q4_k, G8_SMEM_Q4K), (&k.gemm8_q4_k_l1_t256, G8_SMEM_Q4K_L1_T256), (&k.gemm8_q4_k_l1_t256_g, G8_SMEM_Q4K_L1_T256), (&k.gemm8_q6_k_l1_t256, G8_SMEM_Q6K_L1_T256)]);
         }
@@ -1561,6 +1563,14 @@ impl GpuModel {
                 return launch!(self, self.k.gemm8_iq2_s, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_T) as u32, 1), 256, g8_smem_rw(GEMM_T, 1, 9, true), [p, rb, k, x, y, n, ti, ys]);
             }
             return launch!(self, self.k.mm8_iq2_s, (m.n_rows.div_ceil(16) as u32, ntok as u32, 1), 128, 0, [p, rb, k, x, y, n, ti]);
+        }
+        // Q8_0 dense projections: int8 tensor cores, x at two levels (Qwen4 prefill: gemm_q8_0's f16 hi + lo
+        // took 1.8 of 4.7 s). ponytail: only Qwen4 (hyper-connections), where the gates hold;
+        // elsewhere outliers lose the small values at a scale per 32 (Flint long 0.1353 -> 0.1549, floor
+        // 0.1477; Qwen3.6 rewind drifts too).
+        if m.ty == GgmlType::Q8_0 && self.out_hc.is_some() && ntok >= GEMM_MIN && ntok * m.k <= self.x8_len {
+            let x = self.quant_x8(x, m.k, ntok, 1);
+            return launch!(self, self.k.gemm8_q8_0, (m.n_rows.div_ceil(128) as u32, ntok.div_ceil(GEMM_T) as u32, 1), 256, g8_smem_rw(GEMM_T, 1, 9, false), [p, rb, k, x, y, n, ti, n]);
         }
         // Q8_0 decode under one wave of warps (hc_down: 320 rows): a block per row.
         if m.ty == GgmlType::Q8_0 && ntok == 1 && m.n_rows < 1024 {

@@ -1965,6 +1965,14 @@ __device__ __forceinline__ void q8dec_q5_0(const uint32_t* w, int, uint32_t* q, 
         q[c + 4] = __vsub4(((v >> 4) & 0x0F0F0F0Fu) | b1, 0x10101010u);
     }
 }
+// Q8_0 (34-byte blocks of 32, 2-byte aligned rows): f16 d, then byte b = element b. Raw words
+// 0-8 (woff_lin) span the block.
+__device__ __forceinline__ const uint8_t* q8blk_q8_0(const uint8_t* row, int j) { return row + j * 34; }
+__device__ __forceinline__ void q8dec_q8_0(const uint32_t* w, int, uint32_t* q, float* sc, float*) {
+    *sc = __half2float(__ushort_as_half((unsigned short)(w[0] & 0xFFFF)));
+#pragma unroll
+    for (int c = 0; c < 8; c++) q[c] = __funnelshift_r(w[c], w[c + 1], 16);
+}
 // IQ2_S (82-byte blocks of 256, 2-byte aligned rows; S16: a scale per 16, the second in *mn):
 // sub-block s = j & 7 needs d (byte 0), qs 2+4s..5+4s, signs 34+4s..37+4s, qh 66+s, scales 74+s.
 // Raw words (pairs so the funnel shift has the next word): 0 | s, s+1 | 8+s, 9+s | qh word, +1 |
@@ -2458,6 +2466,8 @@ GEMM_I8W(iq2_xxs, 1, false, , 4, woff_iq2_xxs)  // Bolt (nemotron_gpu.rs): route
 // Flash-Next experts (gpu.rs mm_ids at GEMM_MIN+ tokens per expert); smem gpu.rs g8_smem_rw.
 GEMM_I8W(iq4_nl, 1, false, , 5, woff_lin)
 GEMM_I8W(q5_0, 1, false, , 6, woff_lin)
+// The dense Q8_0 projections (Qwen4 attention / DeltaNet / shared expert), replacing the f16 hi + lo gemm_q8_0.
+GEMM_I8W(q8_0, 1, false, , 9, woff_lin)
 GEMM_I8X(iq2_s, 1, false, , 9, woff_iq2_s, true)
 GEMM_I8X(iq3_s, 1, false, , 10, woff_iq3_s, false)
 // Q6_K (the dense FFN's ffn_down in Q4_K_M files, attn_v): x at two levels.
