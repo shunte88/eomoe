@@ -124,10 +124,11 @@ fn logit_rows(hp: &Hparams) -> usize {
 const KV_PAGE: usize = 256;
 /// Most rows one MTP `verify` takes (the token and its drafts).
 const SPEC_ROWS: usize = 8;
-/// Hybrid: the fraction of a layer's cache misses uploaded and run on the GPU; the rest run on
-/// the CPU meanwhile. ~0.2 ms to upload an expert vs ~0.15 ms on the CPU (4 decode rows).
+/// Hybrid: the fraction of a layer's cache misses uploaded and run on the GPU (rounded down, so
+/// a layer's lone miss stays on the CPU); the rest run on the CPU meanwhile. Qwen4 decode, 1.5
+/// misses a layer: ceil(1/5) 58.7 tok/s, floor(1/5) 62.7, floor(1/3) 66.
 const ADMIT_NUM: usize = 1;
-const ADMIT_DEN: usize = 5;
+const ADMIT_DEN: usize = 3;
 /// Sequences the page tables are sized for (`set_n_seq`).
 pub const MAX_SEQ: usize = 16;
 /// `serve`'s default --parallel: per-sequence state (rings, recurrent) is allocated for this many
@@ -2473,7 +2474,7 @@ impl GpuModel {
                 let admit = if self.hybrid {
                     let mut seen = vec![false; n_expert];
                     let miss = ids.iter().filter(|&&ex| !std::mem::replace(&mut seen[ex as usize], true) && self.groups[gi].cache.slot(li, ex as usize).is_none()).count();
-                    (miss * ADMIT_NUM).div_ceil(ADMIT_DEN)
+                    miss * ADMIT_NUM / ADMIT_DEN
                 } else {
                     usize::MAX
                 };

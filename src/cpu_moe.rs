@@ -6,7 +6,9 @@
 
 use crate::gguf::GgmlType;
 use crate::quant::dequant_row;
-use rayon::prelude::*;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::atomic::{AtomicPtr, AtomicUsize};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 /// One expert's weights (gate, up, down rows; types) and the rows routed to it.
 pub struct ExpertJob<'a> {
@@ -20,15 +22,92 @@ pub struct ExpertJob<'a> {
     pub down_had: Option<&'a crate::hadamard::Had>,
 }
 
-/// Rows of matvec work per rayon task.
+/// Most rows of matvec work per task.
 const ROWS_PER_TASK: usize = 64;
 
-/// out[r] += sum over jobs routed to row r of weight * down(glu(gate h[r], up h[r])), biases
-/// added after each matvec when the job has them (`qwen3moe::glu` as `act`).
-/// `h` and `out` are rows of `e`; experts have hidden size `ff`. Contributions are summed in
-/// job order, so the result does not depend on threading.
-pub fn moe(jobs: &[ExpertJob], h: &[f32], e: usize, ff: usize, act: crate::qwen3moe::Glu, out: &mut [f32]) {
-    pool().install(|| moe_in_pool(jobs, h, e, ff, act, out))
+/// Workers that spin between calls for `SPIN`, then sleep. Decode calls `moe` once a layer,
+/// ~0.2 ms apart, and waking parked rayon threads cost ~37 us a call (bench_moe_vs_bandwidth).
+/// ponytail: spinning burns the cores while decoding (as Strata's pool does); no core pinning.
+struct Spin {
+    gen: AtomicUsize,
+    left: AtomicUsize,
+    job: AtomicPtr<()>,
+    sleepers: AtomicUsize,
+    /// One caller at a time (tests, several engines).
+    call: Mutex<()>,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+const SPIN: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// The caller plus the spinning workers: one per physical core.
+fn spin() -> &'static (Spin, usize) {
+    static S: OnceLock<(Spin, usize)> = OnceLock::new();
+    S.get_or_init(|| {
+        let n = pool().current_num_threads();
+        let sp = Spin { gen: AtomicUsize::new(0), left: AtomicUsize::new(0), job: AtomicPtr::new(std::ptr::null_mut()), sleepers: AtomicUsize::new(0), call: Mutex::new(()), lock: Mutex::new(()), cv: Condvar::new() };
+        for w in 1..n {
+            std::thread::Builder::new().name(format!("eomoe-moe{w}")).spawn(move || spin_worker(w)).expect("moe worker");
+        }
+        (sp, n)
+    })
+}
+
+fn spin_worker(w: usize) {
+    let sp = &spin().0;
+    let mut seen = 0;
+    loop {
+        let t0 = std::time::Instant::now();
+        let mut k = 0u32;
+        while sp.gen.load(SeqCst) == seen {
+            k = k.wrapping_add(1);
+            if !k.is_multiple_of(1024) || t0.elapsed() < SPIN {
+                std::hint::spin_loop();
+                continue;
+            }
+            let g = sp.lock.lock().unwrap();
+            sp.sleepers.fetch_add(1, SeqCst);
+            drop(sp.cv.wait_while(g, |_| sp.gen.load(SeqCst) == seen).unwrap());
+            sp.sleepers.fetch_sub(1, SeqCst);
+        }
+        seen = sp.gen.load(SeqCst);
+        // SAFETY: `par_for` keeps the closure alive until `left` reaches 0.
+        let f = unsafe { &*(sp.job.load(SeqCst) as *const &(dyn Fn(usize) + Sync)) };
+        abort_on_panic(|| f(w));
+        sp.left.fetch_sub(1, SeqCst);
+    }
+}
+
+/// A panic mid-call would leave the other workers on a dead closure (or the caller waiting).
+fn abort_on_panic(f: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+        std::process::abort();
+    }
+}
+
+/// `body` over every task on the spinning workers (tasks claimed in order, as rayon would).
+fn par_for<T: Send>(tasks: Vec<T>, body: impl Fn(T) + Sync) {
+    let (sp, n) = spin();
+    let cells: Vec<Mutex<Option<T>>> = tasks.into_iter().map(|t| Mutex::new(Some(t))).collect();
+    let next = AtomicUsize::new(0);
+    let run = |_w: usize| {
+        while let Some(c) = cells.get(next.fetch_add(1, Relaxed)) {
+            body(c.lock().unwrap().take().unwrap());
+        }
+    };
+    let f: &(dyn Fn(usize) + Sync) = &run;
+    let _call = sp.call.lock().unwrap_or_else(|e| e.into_inner());
+    sp.left.store(n - 1, SeqCst);
+    sp.job.store(&f as *const _ as *mut (), SeqCst);
+    sp.gen.fetch_add(1, SeqCst);
+    if sp.sleepers.load(SeqCst) > 0 {
+        let _g = sp.lock.lock().unwrap();
+        sp.cv.notify_all();
+    }
+    abort_on_panic(|| run(0));
+    while sp.left.load(SeqCst) != 0 {
+        std::hint::spin_loop();
+    }
 }
 
 /// f32 `i` of raw little-endian bias bytes, 0 without a bias.
@@ -39,7 +118,7 @@ fn bias(b: Option<&[u8]>, i: usize) -> f32 {
 /// Physical cores only: the work streams weights from RAM, and SMT siblings just contend
 /// (bench_moe_vs_bandwidth: 16 threads 27 GB/s, 32 threads 24 GB/s).
 pub(crate) fn pool() -> &'static rayon::ThreadPool {
-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         // ponytail: assumes 2-way SMT; read the topology if a non-SMT host shows up.
         let n = std::thread::available_parallelism().map_or(1, |n| n.get()).div_ceil(2);
@@ -47,18 +126,26 @@ pub(crate) fn pool() -> &'static rayon::ThreadPool {
     })
 }
 
-fn moe_in_pool(jobs: &[ExpertJob], h: &[f32], e: usize, ff: usize, act: crate::qwen3moe::Glu, out: &mut [f32]) {
+/// out[r] += sum over jobs routed to row r of weight * down(glu(gate h[r], up h[r])), biases
+/// added after each matvec when the job has them (`qwen3moe::glu` as `act`).
+/// `h` and `out` are rows of `e`; experts have hidden size `ff`. Contributions are summed in
+/// job order, so the result does not depend on threading.
+pub fn moe(jobs: &[ExpertJob], h: &[f32], e: usize, ff: usize, act: crate::qwen3moe::Glu, out: &mut [f32]) {
     // gate | up | SwiGLU fused per (job, block of ROWS_PER_TASK hidden units): act^T [unit][token].
+    let threads = spin().1;
+    // Enough row blocks for every worker (a lone Qwen4 expert has only 512 rows).
+    let rpt = |rows: usize| (rows * jobs.len()).div_ceil(2 * threads).clamp(32, ROWS_PER_TASK);
+    let (rg, rd) = (rpt(ff), rpt(e));
     let mut act_t: Vec<Vec<f32>> = jobs.iter().map(|j| vec![0f32; j.rows.len() * ff]).collect();
     let tasks: Vec<(usize, usize, &mut [f32])> = act_t
         .iter_mut()
         .enumerate()
         .flat_map(|(ji, a)| {
             let n = jobs[ji].rows.len();
-            a.chunks_mut(ROWS_PER_TASK * n).enumerate().map(move |(b, c)| (ji, b * ROWS_PER_TASK, c))
+            a.chunks_mut(rg * n).enumerate().map(move |(b, c)| (ji, b * rg, c))
         })
         .collect();
-    tasks.into_par_iter().for_each(|(ji, i0, o)| {
+    par_for(tasks, |(ji, i0, o)| {
         let j = &jobs[ji];
         let n = j.rows.len();
         let (rg, ru) = (j.w[0].len() / ff, j.w[1].len() / ff);
@@ -99,10 +186,10 @@ fn moe_in_pool(jobs: &[ExpertJob], h: &[f32], e: usize, ff: usize, act: crate::q
         .enumerate()
         .flat_map(|(ji, d)| {
             let n = jobs[ji].rows.len();
-            d.chunks_mut(ROWS_PER_TASK * n).enumerate().map(move |(b, c)| (ji, b * ROWS_PER_TASK, c))
+            d.chunks_mut(rd * n).enumerate().map(move |(b, c)| (ji, b * rd, c))
         })
         .collect();
-    tasks.into_par_iter().for_each(|(ji, r0, o)| {
+    par_for(tasks, |(ji, r0, o)| {
         let j = &jobs[ji];
         let n = j.rows.len();
         let rb = j.w[2].len() / e;
@@ -569,6 +656,7 @@ mod avx2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rayon::prelude::*;
 
     /// Deterministic pseudo-random bytes with every f16 scale field set to a sane value.
     fn blocks(ty: GgmlType, n_blocks: usize, seed: u64) -> Vec<u8> {
@@ -821,6 +909,24 @@ mod tests {
             let us = t0.elapsed().as_micros() as f64 / iters as f64;
             let bytes: usize = ws[0].iter().map(|b| b.len()).sum::<usize>() * per;
             println!("moe {per} experts x {rows} rows: {us:.0} us/call, {:.1} GB/s", bytes as f64 / us / 1e3);
+        }
+        // Qwen4 decode: ff 512, all Q4_K, a few misses a layer.
+        let q4: Vec<[Vec<u8>; 3]> = (0..n_ex as u64).map(|k| [0, 1, 2].map(|m| blocks(GgmlType::Q4_K, 512 * e / 256, 3 * k + m))).collect();
+        for per in [1usize, 2, 3] {
+            let iters = 600;
+            let t0 = std::time::Instant::now();
+            for it in 0..iters {
+                let jobs: Vec<ExpertJob> = (0..per)
+                    .map(|j| {
+                        let w = &q4[(it * per + j) % n_ex];
+                        ExpertJob { w: [&w[0], &w[1], &w[2]], ty: [GgmlType::Q4_K; 3], bias: None, rows: vec![(0, 0.1)], down_had: None }
+                    })
+                    .collect();
+                moe(&jobs, &h, e, 512, crate::qwen3moe::Glu::Silu, &mut out);
+            }
+            let us = t0.elapsed().as_micros() as f64 / iters as f64;
+            let bytes: usize = q4[0].iter().map(|b| b.len()).sum::<usize>() * per;
+            println!("qwen4 {per} experts: {:.0} us/expert, {:.1} GB/s", us / per as f64, bytes as f64 / us / 1e3);
         }
         let t0 = std::time::Instant::now();
         let mut tot = 0u64;
