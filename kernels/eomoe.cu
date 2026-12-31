@@ -1396,13 +1396,26 @@ __device__ __forceinline__ uint32_t h2u(float a, float b) {
     const __half2 h = __floats2half2_rn(a, b);
     return *(const uint32_t*)&h;
 }
+template <bool Q5>
+__device__ __forceinline__ void qk_dec(uint4 hd, uint4 u0, uint4 u1, uint4 h0, uint4 h1, int is, uint32_t* q, float* sc, float* mn);
+__device__ __forceinline__ void cp16(void* s, const void* g, int n);
+__device__ __forceinline__ void cp_commit();
+__device__ __forceinline__ void cp_wait();
 // Q5_K: Q4_K's header and nibbles (at 48, after qh[32]); qh byte l bit j: +16 on element l.
 template <bool Q5>
 __device__ __forceinline__ void qdeq32_qk(const uint8_t* row, int j, uint32_t* q, float* sc, float* mn) {
     const uint8_t* b = row + (j >> 3) * (Q5 ? 176 : 144);
     const int is = j & 7;
-    // The 16-byte header (d, dmin, scales[12]) in one load; byte i of scales is sb(i).
-    const uint4 hd = *(const uint4*)b;
+    // 16-byte loads: Q4_K / Q5_K blocks are 144 / 176 bytes, so qs is 16-aligned (rows are block multiples).
+    const uint8_t* qs = b + (Q5 ? 48 : 16) + 32 * (is >> 1);
+    uint4 h0 = {}, h1 = {};
+    if (Q5) h0 = *(const uint4*)(b + 16), h1 = *(const uint4*)(b + 32);
+    qk_dec<Q5>(*(const uint4*)b, *(const uint4*)qs, *(const uint4*)(qs + 16), h0, h1, is, q, sc, mn);
+}
+// Sub-block is of a Q4_K / Q5_K block from its 16-byte header (d, dmin, scales[12]; byte i of
+// scales is sb(i)), its 32 nibble bytes u0 | u1 and (Q5) qh h0 | h1.
+template <bool Q5>
+__device__ __forceinline__ void qk_dec(uint4 hd, uint4 u0, uint4 u1, uint4 h0, uint4 h1, int is, uint32_t* q, float* sc, float* mn) {
     const auto sb = [&](int i) { return (int)(((i < 4 ? hd.y : i < 8 ? hd.z : hd.w) >> 8 * (i & 3)) & 0xFF); };
     int sv, mv;
     if (is < 4) { sv = sb(is) & 63; mv = sb(is + 4) & 63; }
@@ -1410,13 +1423,8 @@ __device__ __forceinline__ void qdeq32_qk(const uint8_t* row, int j, uint32_t* q
     const __half2 dm = *(const __half2*)&hd.x;
     sc[0] = sc[1] = __low2float(dm) * sv;
     mn[0] = mn[1] = __high2float(dm) * mv;
-    const uint8_t* qs = b + (Q5 ? 48 : 16) + 32 * (is >> 1);
     const int sh = (is & 1) * 4;
-    // 16-byte loads: Q4_K / Q5_K blocks are 144 / 176 bytes, so qs is 16-aligned (rows are block multiples).
-    const uint4 u0 = *(const uint4*)qs, u1 = *(const uint4*)(qs + 16);
     const unsigned w[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
-    uint4 h0 = {}, h1 = {};
-    if (Q5) h0 = *(const uint4*)(b + 16), h1 = *(const uint4*)(b + 32);
     const unsigned hw[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
 #pragma unroll
     for (int i = 0; i < 8; i++) {
@@ -1520,24 +1528,40 @@ __device__ __forceinline__ void qdeq32_q6_k(const uint8_t* row, int j, uint32_t*
 }
 
 #define GB_KS 40
-// LO false: x in f16 alone (gemm_nvfp4).
+// LO false: x in f16 alone (gemm_nvfp4). wraw (Q4_K, WN 1): [GB_R][3] smem, where each thread's
+// row's raw words for step j + 1 land by cp.async during step j (it alone reads them: no barrier).
 template <void (*DEQ)(const uint8_t*, int, uint32_t*, float*, float*), bool PER32, int NT, int WN, bool LO = true>
 __device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long row_bytes, int k, const float* x, int xst,
                                           int n_rows, int r0, int t0, int ts, int te, float (*acc)[(NT / 8 / WN)][4],
                                           __half (*wq)[GB_KS], float (*wsc)[2], float (*wmn)[2],
-                                          __half (*xh)[GB_KS], __half (*xl)[GB_KS], float (*xs)[2]) {
+                                          __half (*xh)[GB_KS], __half (*xl)[GB_KS], float (*xs)[2], uint4 (*wraw)[3] = nullptr) {
     // Accumulates tokens [t0+ts, t0+te) of the tile (others get +0) using weights w; token t's x
     // row starts at x + t * xst. 128 * WN
     // threads: warp w owns rows 32(w%4).. and tokens NT/WN * (w/4)... WN 2: threads 0..127 decode
     // one weight row each while 128..255 stage x; WN 1: every thread does both.
     const int tid = threadIdx.x, lane = tid & 31, wr = ((tid >> 5) & 3) * 32, tn = (tid >> 7) * (NT / WN);
     const int g = lane >> 2, tq = lane & 3;
+    const uint8_t* wrow = w + (size_t)(r0 + tid) * row_bytes;
+    const int live = r0 + tid < n_rows ? 16 : 0;
+    const auto fetch = [&](int j, uint4* d) {  // step j's header and nibbles (Q4_K)
+        const uint8_t* b = wrow + (j >> 3) * 144;
+        cp16(d, live ? b : w, live);
+        cp16(d + 1, live ? b + 16 + 32 * ((j & 7) >> 1) : w, live);
+        cp16(d + 2, live ? b + 32 + 32 * ((j & 7) >> 1) : w, live);
+        cp_commit();
+    };
+    if (wraw) fetch(0, wraw[tid]);
     for (int j = 0; j < k / 32; j++) {
         __syncthreads();
         if (WN == 1 || tid < GB_R) {
             uint32_t q[16] = {};
             float sc2[2] = {0.0f, 0.0f}, mn2[2] = {0.0f, 0.0f};
-            if (r0 + tid < n_rows) DEQ(w + (size_t)(r0 + tid) * row_bytes, j, q, sc2, mn2);
+            if (wraw) {
+                cp_wait();
+                const uint4 d0 = wraw[tid][0], d1 = wraw[tid][1], d2 = wraw[tid][2];
+                if (j + 1 < k / 32) fetch(j + 1, wraw[tid]);
+                if (live) qk_dec<false>(d0, d1, d2, {}, {}, j & 7, q, sc2, mn2);
+            } else if (r0 + tid < n_rows) DEQ(wrow, j, q, sc2, mn2);
 #pragma unroll
             for (int l = 0; l < 16; l += 4) *(uint4*)&wq[tid][2 * l] = make_uint4(q[l], q[l + 1], q[l + 2], q[l + 3]);
             wsc[tid][0] = sc2[0]; wsc[tid][1] = sc2[1];
@@ -1564,7 +1588,7 @@ __device__ __forceinline__ void gemm_tile(const uint8_t* w, unsigned long long r
         __syncthreads();
         // Prefetch step j+1 into L1 so its loads overlap this step's mmas.
         if (j + 1 < k / 32) {
-            if ((WN == 1 || tid < GB_R) && r0 + (tid & 127) < n_rows)
+            if (!wraw && (WN == 1 || tid < GB_R) && r0 + (tid & 127) < n_rows)
                 asm volatile("prefetch.global.L1 [%0];" ::"l"(w + (size_t)(r0 + (tid & 127)) * row_bytes + (size_t)(j + 1) * row_bytes / (k / 32)));
             if ((WN == 1 || tid >= GB_R) && (tid & 127) >= ts && (tid & 127) < te && (tid & 127) < NT)
                 asm volatile("prefetch.global.L1 [%0];" ::"l"(x + (size_t)(t0 + (tid & 127)) * xst + 32 * (j + 1)));
@@ -1660,6 +1684,12 @@ __device__ __forceinline__ void qdeq32_nvfp4(const uint8_t* row, int j, uint32_t
         }
     }
 }
+// PIPE_x: the _ids kernel streams the weights by cp.async (gemm_tile's wraw).
+#define PIPE_q4_k 1
+#define PIPE_q6_k 0
+#define PIPE_q5_k 0
+#define PIPE_q8_0 0
+#define PIPE_q4_0 0
 #define GEMM_QUANT(name, per32)                                                                          \
     extern "C" __global__ void __launch_bounds__(256) gemm_##name(const uint8_t* w, unsigned long long row_bytes, int k,  \
                                            const float* x, float* y, int n_rows, int T) {          \
@@ -1687,12 +1717,13 @@ __device__ __forceinline__ void qdeq32_nvfp4(const uint8_t* row, int j, uint32_t
                                                  float* y, int n_rows, int T) {                    \
         __shared__ __align__(16) __half wq[GB_R][GB_KS], xh[GB_TI][GB_KS], xl[GB_TI][GB_KS];                   \
         __shared__ float wsc[GB_R][2], wmn[GB_R][2], xs[GB_TI][2];                                  \
+        __shared__ uint4 wraw[PIPE_##name ? GB_R : 1][3];                                          \
         const int r0 = blockIdx.x * GB_R, t0 = blockIdx.y * GB_TI, n = min(GB_TI, T - t0);           \
         float acc[2][GB_TI / 8][4] = {};                                                                 \
         for (int s = 0; s < n;) {                                                                  \
             int e = s + 1;                                                                         \
             while (e < n && wp[t0 + e] == wp[t0 + s]) e++;                                         \
-            gemm_tile<qdeq32_##name, per32, GB_TI, 1>((const uint8_t*)(wp[t0 + s] + off), row_bytes, k, x, k, n_rows, r0, t0, s, e, acc, wq, wsc, wmn, xh, xl, xs); \
+            gemm_tile<qdeq32_##name, per32, GB_TI, 1>((const uint8_t*)(wp[t0 + s] + off), row_bytes, k, x, k, n_rows, r0, t0, s, e, acc, wq, wsc, wmn, xh, xl, xs, PIPE_##name ? wraw : nullptr); \
             s = e;                                                                                 \
         }                                                                                          \
         gemm_store<GB_TI, 1>(y, n_rows, n_rows, r0, t0, T, acc);                                                     \
