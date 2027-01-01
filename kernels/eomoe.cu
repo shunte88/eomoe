@@ -3537,6 +3537,7 @@ extern "C" __global__ void bias_ids(float* y, const unsigned long long* wp, unsi
 extern "C" __global__ void moe_combine(float* x, const float* d, const int* off, const int* rows,
                                        const float* w, int n) {
     const int t = blockIdx.x, j0 = off[t], j1 = off[t + 1];
+    if (j0 == j1) return; // no rows in this pass: x += 0 would read and write the row for nothing
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         float acc = 0.0f;
         for (int j = j0; j < j1; j++) acc += w[j] * d[(size_t)rows[j] * n + i];
