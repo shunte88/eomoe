@@ -2499,7 +2499,7 @@ impl GpuModel {
             // expert not resident: known before the router, so the next layer uploads early.
             let bulk = !cached && !cpu_prefill && t * kk >= 8 * n_expert;
             let (half_n, ring) = (self.half, self.stage_ring);
-            let mut blk: Vec<Option<(usize, usize)>> = vec![None]; // ring blocks (first, last) each wave reads
+            let mut blk: Vec<Option<(usize, usize)>> = vec![]; // ring blocks (first, last) each wave reads
             let mut list = vec![]; // the streamed experts in upload order, block by block
             let waves: Vec<Vec<usize>> = if cached {
                 let ids: Vec<u32> = sels[0].iter().flatten().map(|&(e, _)| e as u32).collect();
@@ -2538,6 +2538,7 @@ impl GpuModel {
                 for &ex in &gpu {
                     ptr[ex] = bank + (self.groups[gi].cache.slot(li, ex).expect("planned expert resident") * sb) as u64;
                 }
+                blk.push(None);
                 vec![gpu]
             } else {
                 let (res, mut miss): (Vec<usize>, Vec<usize>) = used.iter().partition(|&&ex| self.groups[gi].cache.slot(li, ex).is_some());
@@ -2561,16 +2562,29 @@ impl GpuModel {
                     pos[ex] = p;
                     ptr[ex] = self.stage + (((p / half_n) % ring * half_n + p % half_n) * self.stage_bytes) as u64;
                 }
-                let mut waves = vec![res];
-                for wave in miss.chunks(half_n) {
-                    // Both lists are in expert order, so waves read blocks in order. A wave spans
-                    // more than the ring only past `ring - 1` blocks of unrouted experts: split.
-                    let mut w0 = 0;
-                    for j in 1..=wave.len() {
-                        if j == wave.len() || pos[wave[j]] / half_n - pos[wave[w0]] / half_n >= ring {
-                            blk.push(Some((pos[wave[w0]] / half_n, pos[wave[j - 1]] / half_n)));
+                // Bulk: waves of `half_n` routed experts in id order, resident or streamed, so a
+                // token's experts sum in the same groups and order whatever the cache holds (resident
+                // first made long prefills follow the slot count). Else the resident wave, then the
+                // misses. Both lists are in expert order, so waves read blocks in order; a wave whose
+                // streamed experts span more than the ring (past `ring - 1` unrouted blocks) splits.
+                // ponytail: short spans keep resident first; Qwen3.6's accept gate judges one more
+                // case (spec vs plain 0.068) once their plain decode reproduces (STATUS 2026-12-31).
+                let streamed = |ex: usize| !res.contains(&ex);
+                let (mut waves, gpu) = if bulk { (vec![], used.clone()) } else { (vec![res.clone()], miss.clone()) };
+                if !bulk {
+                    blk.push(None);
+                }
+                for wave in gpu.chunks(half_n) {
+                    let (mut w0, mut span): (usize, Option<(usize, usize)>) = (0, None);
+                    for j in 0..=wave.len() {
+                        let b = (j < wave.len() && streamed(wave[j])).then(|| pos[wave[j]] / half_n);
+                        if j == wave.len() || matches!((span, b), (Some((lo, _)), Some(b)) if b - lo >= ring) {
+                            blk.push(span);
                             waves.push(wave[w0..j].to_vec());
-                            w0 = j;
+                            (w0, span) = (j, None);
+                        }
+                        if let Some(b) = b {
+                            span = Some((span.map_or(b, |s| s.0), b));
                         }
                     }
                 }
@@ -2723,8 +2737,8 @@ impl GpuModel {
                         launch!(self, self.k.moe_combine, (t as u32, 1, 1), 256, [x, dbuf, off, crow, cw, ei]);
                     }
                 }
-                if let Some(&Some((lo, _))) = blk.get(wi + 1) {
-                    advance(lo, &mut up, &mut freed);
+                if let Some((lo, _)) = blk[wi + 1..].iter().flatten().next() {
+                    advance(*lo, &mut up, &mut freed);
                 }
             }
             while freed < up {
