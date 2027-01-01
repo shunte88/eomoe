@@ -105,6 +105,13 @@ fn small_smem(ctx: &CudaContext) -> Result<bool, String> {
 fn g8_kb(ty: GgmlType) -> usize {
     if ty == GgmlType::Q2_0 { 2 } else { 1 }
 }
+/// Tokens per MoE prefill ubatch (attention and the dense GEMMs): 1024 fills the GPU with the small
+/// dense matrices (Qwen4 4 -> 8 token tiles per launch). Gemma 4 keeps 512: the ubatch moves its
+/// attention's position splits, and its long gate has no headroom.
+const UBATCH: usize = 1024;
+/// Tokens' worth of rows per MoE pass (and its gather / down buffers): 512 whatever the ubatch, so the
+/// expert kernels see the same rows per pass.
+const MOE_ROWS: usize = 512;
 /// Tokens per layer-major prefill pass: the experts move once per SPAN tokens. Costs
 /// 2 x SPAN x n_embd x 4 bytes of VRAM (128 MiB at n_embd 2048) for the hidden states.
 const SPAN: usize = 8192;
@@ -1154,10 +1161,12 @@ impl GpuModel {
         } else {
             kvt
         };
+        let (b, span) = if hp.n_expert == 1 { (n_ctx.min(256), n_ctx.min(SPAN_DENSE)) } else { (n_ctx.min(if hp.gemma.is_some() { 512 } else { UBATCH }), n_ctx.min(SPAN)) };
+        let mb = b.min(MOE_ROWS);
         let ring = if ring_l.contains(&true) {
             let n_ring = ring_l.iter().filter(|&&r| r).count();
             let window = (0..is_delta.len()).map(|i| hp.window(i)).max().unwrap_or(0);
-            let pages = (window + n_ctx.min(512)).div_ceil(KV_PAGE) + 1;
+            let pages = (window + n_ctx.min(b.max(512))).div_ceil(KV_PAGE) + 1; // a ubatch past the window
             let row: Vec<i32> = (0..n_ctx / KV_PAGE).map(|j| (j % pages) as i32).collect();
             let pt = alloc(row.len() * 4)?;
             unsafe { result::memcpy_htod_sync(pt, &row) }.map_err(err)?;
@@ -1227,7 +1236,6 @@ impl GpuModel {
         let half = WAVE.min(STAGE_BYTES / (2 * stage_bytes.max(1))).min(hp.n_expert).max(1);
         let stage_ring = (STAGE / half).min(RING_BYTES / (half * stage_bytes.max(1))).max(2).min(hp.n_expert.div_ceil(half));
         let stage = alloc(stage_ring * half * stage_bytes)?;
-        let (b, span) = if hp.n_expert == 1 { (n_ctx.min(256), n_ctx.min(SPAN_DENSE)) } else { (n_ctx.min(512), n_ctx.min(SPAN)) };
         // Per token FFN widths: the routed experts' or the widest dense / shared FFN.
         let ff_tok = layers.iter().filter_map(|l| l.ffn.map(|f| f.0.n_rows / 2)).fold(kk * hp.n_ff_exp, usize::max);
         let gu_len = b * 2 * ff_tok;
@@ -1243,12 +1251,12 @@ impl GpuModel {
             kvs: alloc(2 * b * kvd * F)?,
             o: alloc(b * e * F)?,
             rl: alloc(b * hp.n_expert * F)?,
-            xg: alloc(b * kk * e * F)?,
+            xg: alloc(mb * kk * e * F)?,
             gu: alloc(gu_len * F)?,
             act: alloc(b * ff_tok * F)?,
-            db: alloc(b * kk * e * F)?,
+            db: alloc(mb * kk * e * F)?,
             logits: alloc(logit_rows(hp).min(b) * hp.n_vocab * F)?,
-            meta: alloc(meta_bytes(span, b, kk, hp.n_expert, half))?,
+            meta: alloc(meta_bytes(span, mb, kk, hp.n_expert, half))?,
             mo: if hp.gemma.is_some() || hp.glimmer.is_some() || hc { alloc(span * e * F)? } else { 0 },
             hc_xn: hcb(b * HC * e)?,
             hc_li: hcb(b * hc_rows)?,
@@ -1284,7 +1292,7 @@ impl GpuModel {
         let rl_host = unsafe { ctx.alloc_pinned_with_flags::<f32>(2 * (b + 1) * hp.n_expert, 0) }.map_err(err)?;
         let h_host = unsafe { ctx.alloc_pinned_with_flags::<f32>(CACHE_MAX_BATCH * e, 0) }.map_err(err)?;
         let cpu_out = unsafe { ctx.alloc_pinned_with_flags::<f32>(CPU_PREFILL_MAX * e, 0) }.map_err(err)?;
-        let meta_host = unsafe { ctx.alloc_pinned_with_flags::<u8>(meta_bytes(span, b, kk, hp.n_expert, half), 0) }.map_err(err)?;
+        let meta_host = unsafe { ctx.alloc_pinned_with_flags::<u8>(meta_bytes(span, mb, kk, hp.n_expert, half), 0) }.map_err(err)?;
         // The expert banks get what is left: the requested MiB, capped by free VRAM.
         let (free, _) = result::mem_get_info().map_err(err)?;
         // An explicit --cache-mib may dip into the reserve (as a hand-tuned llama.cpp -ngl), down to VRAM_FLOOR.
@@ -2590,7 +2598,7 @@ impl GpuModel {
                 }
                 waves
             };
-            // Routing for every pass, one async copy per layer: a pass is up to `b * kk` gathered
+            // Routing for every pass, one async copy per layer: a pass is up to `MOE_ROWS * kk` gathered
             // rows of one wave, from the whole span (so each expert sees all its span tokens).
             // The pinned buffer is reused once the previous layer's copy is done (`meta_ready`).
             let mut passes = vec![]; // (wave, rows, offset of this pass's routing, rows per expert, the one expert's weights, first row's token)
@@ -2601,7 +2609,7 @@ impl GpuModel {
                     .iter()
                     .flat_map(|&ex| by_expert[ex].iter().map(move |r| (r.0, ex, r.1)))
                     .collect();
-                for rows in rows.chunks(b * kk) {
+                for rows in rows.chunks(b.min(MOE_ROWS) * kk) {
                     let mut off = vec![0i32; t + 1];
                     for r in rows {
                         off[r.0 + 1] += 1;
@@ -2872,7 +2880,7 @@ impl GpuModel {
     }
 }
 
-/// Bytes of one layer's routing for a span of `t` tokens in ubatches of `b` (see
+/// Bytes of one layer's routing for a span of `t` tokens in MoE passes of `b` tokens' rows (`MOE_ROWS` at most) (see
 /// `forward_span`): per pass, gidx | off | crow | cw (4 bytes each; off has t + 1 entries),
 /// padding to 8, then wp (8 bytes per row). Passes: at most one partial per wave plus
 /// t * kk / (b * kk) full ones.
