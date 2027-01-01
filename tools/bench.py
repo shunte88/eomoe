@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Same-machine engine shoot-out: eomoe vs llama.cpp (tuned) vs RustingStrata, each serving the
+"""Same-machine engine shoot-out: eomoe vs llama.cpp (tuned) vs plain Strata, each serving the
 same GGUF, the same prompt and the same client requests (OpenAI chat, streamed, greedy).
 
-    python3 -I tools/bench.py --model M.gguf [--engines eomoe,llama,strata] [--loads 2] [--runs 5]
+    python3 -I tools/bench.py --model M.gguf [--engines eomoe,llama,strata-cpp] [--loads 2] [--runs 5]
         [--llama-flags "-ncmoe 30" --llama-flags "--cpu-moe --moe-cache-mib 4000"] [--out bench.json]
 
-Method (after RustingStrata's docs/BENCHMARKS.md rules):
+Method:
 - One engine at a time, fenced: systemd-run --scope MemoryMax (llama-server 18G, others 26G), swap off.
   llama-server always gets -ngl 99 (never a CPU-only run).
 - Loads alternate between engines (A B C A B C ...). Each load: a warm-up request (discarded), then
@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HOME = Path.home()
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True)
-ap.add_argument("--engines", default="eomoe,llama,strata")
+ap.add_argument("--engines", default="eomoe,llama")
 ap.add_argument("--loads", type=int, default=2)
 ap.add_argument("--runs", type=int, default=5)
 ap.add_argument("--ctx", type=int, default=8192)
@@ -32,7 +32,6 @@ ap.add_argument("--llama-flags", action="append", help="one llama-server config 
 ap.add_argument("--eomoe", default=str(ROOT / "target/release/eomoe"))
 ap.add_argument("--eomoe-flags", default="", help="extra eomoe serve args, e.g. '--parallel 1' to match llama-server -np 1")
 ap.add_argument("--llama", default=str(HOME / ".local/share/local-code-llm/build/bin/llama-server"))
-ap.add_argument("--strata", default=str(HOME / ".local/share/eomoe/bench/rustingstrata/rustingstrata"))
 ap.add_argument("--strata-cpp", default=str(HOME / ".local/share/eomoe/bench/strata-cpp"),
                 help="plain Strata (Niko1221/Strata): engine/, src/ (the repo), venv/, packs/<--strata-pack>/tokenizer")
 ap.add_argument("--strata-pack", default="", help="tokenizer pack name under strata-cpp/packs (terminal/tools/strata_tokenizer.py)")
@@ -59,9 +58,6 @@ def configs():
             for f in a.llama_flags or ["-ot exps=CPU"]:
                 out.append((f"llama.cpp {f}", "llama-server", a.mem or "18G", [a.llama, "-m", M, "-ngl", "99", "-fa", "on", "-c", str(a.ctx),
                             "--port", str(PORT), "--jinja", "--alias", "local-code", *f.split()]))
-        elif e == "strata":
-            out.append(("rustingstrata", "rustingstrata", a.mem or "26G", [a.strata, "serve", "--model", M, "--gpu", "--ctx", str(a.ctx),
-                        "--mtp", "0", "--addr", f"127.0.0.1:{PORT}"]))
         elif e == "strata-cpp":
             S = Path(a.strata_cpp)
             for i, (mtp, f) in enumerate((m, f) for m in a.strata_mtp.split(",") for f in a.strata_flags or [""]):

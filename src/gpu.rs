@@ -109,6 +109,7 @@ fn g8_kb(ty: GgmlType) -> usize {
 /// dense matrices (Qwen4 4 -> 8 token tiles per launch). Gemma 4 keeps 512: the ubatch moves its
 /// attention's position splits, and its long gate has no headroom.
 const UBATCH: usize = 1024;
+const UBATCH_GEMMA: usize = 512;
 /// Tokens' worth of rows per MoE pass (and its gather / down buffers): 512 whatever the ubatch, so the
 /// expert kernels see the same rows per pass.
 const MOE_ROWS: usize = 512;
@@ -1161,7 +1162,7 @@ impl GpuModel {
         } else {
             kvt
         };
-        let (b, span) = if hp.n_expert == 1 { (n_ctx.min(256), n_ctx.min(SPAN_DENSE)) } else { (n_ctx.min(if hp.gemma.is_some() { 512 } else { UBATCH }), n_ctx.min(SPAN)) };
+        let (b, span) = if hp.n_expert == 1 { (n_ctx.min(256), n_ctx.min(SPAN_DENSE)) } else { (n_ctx.min(if hp.gemma.is_some() { UBATCH_GEMMA } else { UBATCH }), n_ctx.min(SPAN)) };
         let mb = b.min(MOE_ROWS);
         let ring = if ring_l.contains(&true) {
             let n_ring = ring_l.iter().filter(|&&r| r).count();
@@ -1546,6 +1547,7 @@ impl GpuModel {
             return launch!(self, self.k.gemm_bf16, (m.n_rows.div_ceil(64) as u32, ntok.div_ceil(64) as u32, 1), 256, [p, rb, k, x, y, n, ti]);
         }
         if m.ty == GgmlType::BF16 && m.k <= 1024 && m.k.is_multiple_of(8) && m.row_bytes.is_multiple_of(16) && m.p.is_multiple_of(16) {
+            debug_assert_eq!(x % 16, 0, "mm_bf16_w reads x as float4");
             return launch!(self, self.k.mm_bf16_w, (m.n_rows.div_ceil(8) as u32, ntok as u32, 1), 256, [p, rb, k, x, y, n]);
         }
         if m.ty == GgmlType::BF16 {
@@ -2501,7 +2503,7 @@ impl GpuModel {
             let mut ptr = vec![0u64; n_expert];
             // Cached ubatches go through the cache policy and run as one wave; larger spans
             // bypass it (as in the oracle): resident experts are read in place (wave 0), misses
-            // are streamed through the staging halves in waves of `half`, alternating halves.
+            // are streamed through a ring of staging blocks of `half` experts each.
             let cached = t <= cache_max;
             // Bulk spans route nearly every expert (8+ rows each on average), so they stream every
             // expert not resident: known before the router, so the next layer uploads early.
@@ -2513,7 +2515,7 @@ impl GpuModel {
                 let ids: Vec<u32> = sels[0].iter().flatten().map(|&(e, _)| e as u32).collect();
                 self.stream.wait(&self.pf_ready).expect("wait"); // the prefetch's slots are written
                 // Hybrid: split the misses so PCIe (upload, then GPU) and the CPU finish together.
-                let admit = if self.hybrid {
+                let admit = if self.hybrid && n_expert > 1 { // a dense FFN (one "expert") always uploads
                     let mut seen = vec![false; n_expert];
                     let miss = ids.iter().filter(|&&ex| !std::mem::replace(&mut seen[ex as usize], true) && self.groups[gi].cache.slot(li, ex as usize).is_none()).count();
                     miss * ADMIT_NUM / ADMIT_DEN
@@ -2880,10 +2882,6 @@ impl GpuModel {
     }
 }
 
-/// Bytes of one layer's routing for a span of `t` tokens in MoE passes of `b` tokens' rows (`MOE_ROWS` at most) (see
-/// `forward_span`): per pass, gidx | off | crow | cw (4 bytes each; off has t + 1 entries),
-/// padding to 8, then wp (8 bytes per row). Passes: at most one partial per wave plus
-/// t * kk / (b * kk) full ones.
 impl GpuModel {
     /// A bulk span's streamed experts: every one of layer li's experts not resident, in id order.
     fn bulk_miss(&self, li: usize, n_expert: usize) -> Vec<usize> {
@@ -2902,6 +2900,10 @@ impl GpuModel {
     }
 }
 
+/// Bytes of one layer's routing for a span of `t` tokens in MoE passes of up to `b` tokens' rows
+/// (`b` is at most `MOE_ROWS`; see `forward_span`): per pass, gidx | off | crow | cw (4 bytes each;
+/// off has t + 1 entries), padding to 8, then wp (8 bytes per row). Passes: the resident wave, the
+/// waves of `half` (each split at most once by the ring), plus t / b full ones.
 fn meta_bytes(t: usize, b: usize, kk: usize, n_expert: usize, half: usize) -> usize {
     // Waves split past a gap of `half` unrouted experts at most double.
     let passes = 1 + 2 * n_expert.div_ceil(half) + t.div_ceil(b);
