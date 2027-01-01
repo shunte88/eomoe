@@ -3041,3 +3041,5 @@ Next targets: Qwen4 prefill and decode (Strata's code is MIT, so its kernels can
 Gates (gates121): 58/58, clippy clean.
 
 eomoe re-bench (`tools/bench.py`, 2 loads x 3 runs; the four dense models after the fix above, 1 x 3), prefill / decode tok/s: Qwen3.8-Flash-Next 862 / 25.4, Ling-3.0-flash 994 / 49.3, Qwen4 1634 / 63.3, Qwen3.6 1794 / 78.9, Qwen3-Coder-30B 1674 / 78.0, gpt-oss-20b 2486 / 51.1, GLM-4.7-Flash 1156 / 39.5, Qwen3-Coder-Next 1242 / 50.5, Nemotron 3.5 Bolt 809 / 33.9, Nemotron 3 Nano 819 / 34.9, Flint 1912 / 57.5, Bonsai 797 / 27.5, Qwen3.8-27B 474 / 6.9, gemma-4-26B-A4B 1416 / 58.7, Gemma 4 31B 401 / 2.3, Glimmer 536 / 12.2, Qwen3-14B 1064 / 10.4. Against tuned llama.cpp: 32 of 34 lead, 1 tie (Gemma 4 31B decode), 1 trails (Qwen3.8-27B decode 6.9 vs 7.3). Plain Strata still leads Qwen4 (2410 / 80.0) and Glimmer prefill (735).
+
+RELEASED 2027-01-01: tag v0.9.6 at acfc9c9, Release and CI workflows green (linux x86_64, linux aarch64, windows x86_64, SHA256SUMS), release notes applied. Reddit draft /data2/reddit/r010127.txt. Next: Qwen4 prefill and decode vs plain Strata (2410 / 80), then Glimmer prefill (735).
